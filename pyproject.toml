@@ -1,0 +1,18 @@
+[project]
+name = "surf"
+version = "0.1.0"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "matplotlib",
+    "numba",
+    "numpy",
+    "scikit-learn",
+    "umap-learn",
+]
+
+[tool.uv]
+package = false
+
+[tool.pyrefly]
+search-path = ["figures"]

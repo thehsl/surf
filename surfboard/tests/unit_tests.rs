@@ -1,0 +1,213 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use surfboard::annotate::build_output_records;
+use surfboard::chains::{correct_transcripts, valid_orf};
+use surfboard::cwt::{CwtKernels, PERIODS, W0, build_kernel, morlet_integral};
+use surfboard::gff3::{Transcript, merge, parse_attributes, parse_gff3, write_gff3};
+use surfboard::logreg::{SiteFeatures, compute_mean_inv_std, fit_and_decision_function};
+use surfboard::seq::{
+    LUT, TextWriter, build_tx_seqs, is_stop_codon, read_fasta, revcomp, to_genomic_interval,
+    to_tx_interval,
+};
+use surfboard::sites::{build_candidates, extract_seed_info, scan_motif_in_spans};
+
+fn temp_path(name: &str) -> PathBuf {
+    let mut p = std::env::temp_dir();
+    p.push(format!("surfboard_test_{}_{}", std::process::id(), name));
+    p
+}
+
+#[test]
+fn test_seq_basics_and_intervals() {
+    let seq: Vec<u8> = b"ACGTNacgt".iter().map(|&b| LUT[b as usize]).collect();
+    assert_eq!(seq, vec![0, 1, 2, 3, 4, 0, 1, 2, 3]);
+    assert_eq!(revcomp(&[0, 1, 2, 3, 4]), vec![4, 0, 1, 2, 3]);
+
+    assert!(is_stop_codon(3, 0, 0));
+    assert!(is_stop_codon(3, 0, 2));
+    assert!(is_stop_codon(3, 2, 0));
+    assert!(!is_stop_codon(0, 3, 2));
+
+    let glen = 1000;
+    for strand in [0u8, 1u8] {
+        let (ts, te) = to_tx_interval(120, 45, strand, glen);
+        let (gs, ge) = to_genomic_interval(ts, te, strand, glen);
+        assert_eq!((gs, ge), (120, 164));
+    }
+}
+
+#[test]
+fn test_fasta_and_gzip_roundtrip() {
+    let gz_path = temp_path("sample.fa.gz");
+    {
+        let mut tw = TextWriter::create(&gz_path).unwrap();
+        writeln!(tw.writer(), ">chr2 second").unwrap();
+        writeln!(tw.writer(), "ACGT ACGT").unwrap();
+        writeln!(tw.writer(), ">chr1 first").unwrap();
+        writeln!(tw.writer(), "ttaaNN").unwrap();
+        tw.finish().unwrap();
+    }
+    let genome = read_fasta(&gz_path).unwrap();
+    let _ = std::fs::remove_file(&gz_path);
+
+    assert_eq!(genome.order, vec!["chr2".to_owned(), "chr1".to_owned()]);
+    assert_eq!(genome.seqs["chr2"], vec![0, 1, 2, 3, 0, 1, 2, 3]);
+    assert_eq!(genome.seqs["chr1"], vec![3, 3, 0, 0, 4, 4]);
+}
+
+#[test]
+fn test_gff3_parse_merge_and_attributes() {
+    assert_eq!(
+        merge(&[(10, 20), (1, 5), (6, 9), (25, 30)]),
+        vec![(1, 20), (25, 30)]
+    );
+
+    let attrs = parse_attributes("123ID=tx%201;Parent=gene%3A1;Note=hello%2Bworld");
+    assert_eq!(attrs.get("ID").map(String::as_str), Some("tx 1"));
+    assert_eq!(attrs.get("Parent").map(String::as_str), Some("gene:1"));
+    assert_eq!(attrs.get("Note").map(String::as_str), Some("hello+world"));
+
+    let gff_path = temp_path("sample.gff3");
+    std::fs::write(
+        &gff_path,
+        "##gff-version 3\n\
+         chr1\tsrc\tgene\t1\t100\t.\t+\t.\tID=g1\n\
+         chr1\tsrc\tmRNA\t1\t100\t.\t+\t.\tID=t1;Parent=g1\n\
+         chr1\tsrc\tCDS\t1\t30\t.\t+\t0\tParent=t1\n\
+         chr1\tsrc\tCDS\t60\t100\t.\t+\t0\tParent=t1\n",
+    )
+    .unwrap();
+    let trs = parse_gff3(&gff_path).unwrap();
+    let _ = std::fs::remove_file(&gff_path);
+
+    assert_eq!(trs.len(), 1);
+    assert_eq!(trs[0].tid, "t1");
+    assert_eq!(trs[0].cds, vec![(1, 30), (60, 100)]);
+
+    assert_eq!(trs[0].exon, vec![(1, 30), (60, 100)]);
+}
+
+#[test]
+fn test_cwt_kernel_and_features() {
+    let k2 = build_kernel(PERIODS[0], W0, None);
+    let k3 = build_kernel(PERIODS[1], W0, None);
+    assert_eq!(k2.len(), 33);
+    assert_eq!(k3.len(), 49);
+
+    let pos = morlet_integral(0.2, 0.7, W0);
+    let neg = morlet_integral(-0.7, -0.2, W0);
+    assert!((pos.re - neg.re).abs() < 1e-12);
+    assert!((pos.im + neg.im).abs() < 1e-12);
+
+    let kernels = CwtKernels::defaults();
+    let all_n = vec![4u8; 100];
+    let mut feat = [1.0f32; 96];
+    kernels.eval_site_features_2bp(&all_n, 50, &mut feat);
+    assert!(feat.iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn test_logreg_onthefly_optimality() {
+    let mut dna = Vec::new();
+    for i in 0..400 {
+        if i % 4 == 0 {
+            dna.extend_from_slice(b"ATGATGATGATGATGATGATGATGATGATG");
+        } else {
+            dna.extend_from_slice(b"CCCCCCCCCCGTCCCCCCCCCCAGCCCCCC");
+        }
+    }
+    let codes: Vec<u8> = dna.iter().map(|&b| LUT[b as usize]).collect();
+    let spans = vec![(1i64, codes.len() as i64)];
+    let pos = scan_motif_in_spans(&codes, &spans, LUT[b'G' as usize], LUT[b'T' as usize]);
+    assert!(pos.len() >= 20);
+
+    let kernels = CwtKernels::defaults();
+    let d = kernels.site_feat_dim;
+    let y: Vec<bool> = (0..pos.len()).map(|i| i % 5 == 0).collect();
+    let n_pos = y.iter().filter(|&&b| b).count();
+    let n_neg = y.len() - n_pos;
+
+    let segments = [(codes.as_slice(), pos.as_slice(), 0usize)];
+    let mat = SiteFeatures {
+        segments: &segments,
+        kernels: &kernels,
+        n_samples: pos.len(),
+        d,
+    };
+
+    let (mu, inv_sd) = compute_mean_inv_std(&mat);
+    let post = fit_and_decision_function(&mat, &mu, &inv_sd, &y, n_pos, n_neg);
+    assert_eq!(post.len(), pos.len());
+
+    let sum_resid: f64 = post
+        .iter()
+        .zip(y.iter())
+        .map(|(&eta, &yi)| {
+            let p = 1.0 / (1.0 + (-eta).exp());
+            p - if yi { 1.0 } else { 0.0 }
+        })
+        .sum();
+    assert!(sum_resid.abs() < 1e-5, "sum_resid={sum_resid}");
+}
+
+#[test]
+fn test_valid_orf_spliced() {
+    let tx: Vec<u8> = b"ATGGCATAA".iter().map(|&b| LUT[b as usize]).collect();
+    assert!(valid_orf(&[(1, 4), (5, 9)], &tx));
+
+    let tx_bad: Vec<u8> = b"ATGTAAGCA".iter().map(|&b| LUT[b as usize]).collect();
+    assert!(!valid_orf(&[(1, 4), (5, 9)], &tx_bad));
+
+    assert!(!valid_orf(&[(1, 8)], &tx));
+}
+
+#[test]
+fn test_annotate_cds_phases_minus_strand_and_dedup() {
+    let mut tr1 = Transcript::new("chr1".into(), "-".into(), "g1".into(), "t1".into());
+    tr1.cds = vec![(10, 20), (30, 39)];
+    tr1.exon = tr1.cds.clone();
+
+    let mut tr2 = tr1.clone();
+    tr2.tid = "t2".into();
+
+    let records = build_output_records(&[tr1, tr2]);
+
+    assert_eq!(records.len(), 6);
+    let cds_recs: Vec<_> = records.iter().filter(|r| r.feature == "CDS").collect();
+    assert_eq!(cds_recs.len(), 2);
+
+    assert_eq!(cds_recs[0].start, 10);
+    assert_eq!(cds_recs[0].phase, "2");
+    assert_eq!(cds_recs[1].start, 30);
+    assert_eq!(cds_recs[1].phase, "0");
+
+    let out_gz = temp_path("out.gff3.gz");
+    write_gff3(&out_gz, &records, &[("chr1".to_owned(), 100)]).unwrap();
+    let parsed_back = parse_gff3(&out_gz).unwrap();
+    let _ = std::fs::remove_file(&out_gz);
+    assert_eq!(parsed_back.len(), 1);
+    assert_eq!(parsed_back[0].cds, vec![(10, 20), (30, 39)]);
+}
+
+#[test]
+fn test_end_to_end_pipeline_empty_sites() {
+    let fa = temp_path("e2e.fa");
+    std::fs::write(&fa, ">chr1\nATGGCCGCCGCCTAA\n").unwrap();
+    let genome = read_fasta(&fa).unwrap();
+    let _ = std::fs::remove_file(&fa);
+
+    let mut tr = Transcript::new("chr1".into(), "+".into(), "g1".into(), "t1".into());
+    tr.cds = vec![(1, 15)];
+    tr.exon = vec![(1, 15)];
+    let trs = vec![tr];
+
+    let tx_seqs = build_tx_seqs(&genome);
+    let (seed_sites, valid_pairs, merged) = extract_seed_info(&trs, &tx_seqs);
+    assert!(seed_sites.is_empty());
+    assert_eq!(valid_pairs, HashSet::new());
+    let cands = build_candidates(&genome, &tx_seqs, &seed_sites, &merged);
+    assert!(cands.is_empty());
+    let corrected = correct_transcripts(&trs, &cands, &valid_pairs, &tx_seqs);
+    assert_eq!(corrected.len(), 1);
+}
