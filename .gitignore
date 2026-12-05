@@ -5,10 +5,10 @@ build/
 dist/
 wheels/
 *.egg-info
+.ruff_cache/
 
 # Virtual environments
 .venv/
-.tools/
 
 # Big datasets
 data/whole_genome/
