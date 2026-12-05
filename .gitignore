@@ -16,3 +16,7 @@ data/whole_genome/
 # Plots
 *.svg
 *.png
+
+# LLM-related
+skills/
+AGENTS.md

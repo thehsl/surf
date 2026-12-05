@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import shutil
 import sys
 import tempfile
 from collections import defaultdict
@@ -18,7 +19,6 @@ import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 from cwt import build_kernel, next_fast_len, open_text, read_fasta
-from matplotlib.collections import LineCollection
 from matplotlib.patches import Rectangle
 from numpy.typing import NDArray
 
@@ -47,7 +47,6 @@ PLOT_NAMES: tuple[str, ...] = (
     "first-exons",
     "last-exons",
     "first-last-exons",
-    "details",
     "control-no-repeat",
     "control-aggt-no-repeat",
     "control-aggt-p1-no-repeat",
@@ -60,15 +59,14 @@ REPEAT_TYPES: frozenset[str] = frozenset(("repeat_region", "mobile_element"))
 BOUNDARIES: tuple[str, str] = ("start", "end")
 CONTROL_REPLICATES = 2
 ABS_RADIUS = 300
-WINDOW_RADIUS = 15
 PERIODS: tuple[float, ...] = (2.0, 3.0, 4.0)
 MAPPINGS: dict[str, NDArray[np.complex64]] = {
     "low-intron": np.array(
-        [1.0j, -1.0j - 1.0, 1.0, 0.0],
+        [1.0j, -1.0j, -1.0, 1.0, 0.0j],
         dtype=np.complex64,
     ),
-    "bp": np.array(
-        [1.0 + 0.0j, 0.0 + 1.0j, 0.0 - 1.0j, -1.0 + 0.0j, 0.0j],
+    "branch-point": np.array(
+        [1.0, 1.0j, -1.0j, -1.0, 0.0j],
         dtype=np.complex64,
     ),
 }
@@ -121,10 +119,6 @@ def merge_spans(spans: list[tuple[int, int]]) -> ArrayPair:
 class Contig:
     length: int
     plus: int
-    minus: int
-
-    def offset(self, strand: str) -> int:
-        return self.plus if strand == "+" else self.minus
 
     def bounds(self, start: int, end: int, strand: str) -> tuple[int, int]:
         if strand not in ("+", "-") or start < 1 or end < start or end > self.length:
@@ -138,8 +132,8 @@ def build_contigs(codes: dict[str, NDArray[np.uint8]]) -> dict[str, Contig]:
     offset = 0
     for name, seq in codes.items():
         length = len(seq)
-        contigs[name] = Contig(length, offset, offset + length)
-        offset += 2 * length
+        contigs[name] = Contig(length, offset)
+        offset += length
     return contigs
 
 
@@ -247,7 +241,7 @@ class CwtMatrix:
             np.asarray(np.fft.fft(kernel[::-1], n=n_fft), dtype=np.complex128)
             for kernel in kernels
         ]
-        total_rows = sum(2 * contig.length for contig in contigs.values())
+        total_rows = sum(contig.length for contig in contigs.values())
         target_dir.mkdir(parents=True, exist_ok=True)
         matrix = np.lib.format.open_memmap(
             target_dir / "surf-cwt.npy",
@@ -293,12 +287,17 @@ class CwtMatrix:
             for job in jobs:
                 compute_chunk(job)
 
-        for contig in contigs.values():
-            matrix[contig.minus : contig.minus + contig.length] = matrix[
-                contig.plus : contig.minus
-            ][::-1]
         matrix.flush()
         return cls(matrix, contigs, list(periods))
+
+    def slice_strand(
+        self, contig: Contig, strand: str, lo: int, hi: int
+    ) -> NDArray[np.float32]:
+        if strand == "+":
+            return self.matrix[contig.plus + lo : contig.plus + hi]
+        return self.matrix[
+            contig.plus + contig.length - hi : contig.plus + contig.length - lo
+        ][::-1]
 
     def aggregate_boundaries(
         self,
@@ -321,15 +320,14 @@ class CwtMatrix:
             batch = ordered[int(row_edges[row_index]) : int(row_edges[row_index + 1])]
             for name, start, end, strand in batch:
                 contig = self.contigs[name]
-                offset = contig.offset(strand)
                 first, last = contig.bounds(start, end, strand)
                 for boundary_index, center in ((0, first), (1, last - 1)):
                     left = center - radius
                     right = center + radius + 1
                     if 0 <= left and right <= contig.length:
-                        totals[row_index, boundary_index] += self.matrix[
-                            offset + left : offset + right
-                        ]
+                        totals[row_index, boundary_index] += self.slice_strand(
+                            contig, strand, left, right
+                        )
                         complete[boundary_index] += 1
                         continue
                     clipped_left = max(0, left)
@@ -337,9 +335,9 @@ class CwtMatrix:
                     if clipped_left >= clipped_right:
                         continue
                     dest = slice(clipped_left - left, clipped_right - left)
-                    totals[row_index, boundary_index, dest] += self.matrix[
-                        offset + clipped_left : offset + clipped_right
-                    ]
+                    totals[row_index, boundary_index, dest] += self.slice_strand(
+                        contig, strand, clipped_left, clipped_right
+                    )
                     counts[row_index, boundary_index, dest] += 1
             counts[row_index, 0] += complete[0]
             counts[row_index, 1] += complete[1]
@@ -402,7 +400,7 @@ class GenomeData:
             if ftype in REPEAT_TYPES and row[0] in self.contigs:
                 name, start, end = row[0], int(row[3]), int(row[4])
                 if start < 1 or end < start or end > self.contigs[name].length:
-                    raise ValueError(f"Invalid repeat interval: {name}:{start}-{end}")
+                    continue
                 off = self._global_offset(name)
                 rep_spans.append((off + start, off + end))
             attrs = gff_attributes(row[8])
@@ -457,9 +455,12 @@ class GenomeData:
                 resolved = [resolve_ancestors(parent) for parent in parents]
                 if any(rrna for _, rrna in resolved):
                     continue
-                iv = validate_interval(
-                    self.contigs, row[0], int(row[3]), int(row[4]), row[6], kind
-                )
+                s, e, st = int(row[3]), int(row[4]), row[6]
+                if row[0] not in self.contigs:
+                    raise ValueError(f"{kind} absent from CWT matrix: {row[0]}")
+                if st not in ("+", "-") or s < 1 or e < s or e > self.contigs[row[0]].length:
+                    continue
+                iv = (row[0], s, e, st)
                 all_intervals.add(iv)
                 for parent, (genes, _) in zip(parents, resolved, strict=True):
                     if genes:
@@ -750,13 +751,15 @@ class GenomeData:
             for index in valid_indices
         ]
 
-    def mutate_codes(self, seed: int) -> dict[str, NDArray[np.uint8]]:
+    def mutate_codes(
+        self, seed: int, *, inplace: bool = False
+    ) -> dict[str, NDArray[np.uint8]]:
         if not self.splice_sites:
             raise ValueError("No splice sites found")
         rng = np.random.default_rng(seed)
         mutated: dict[str, NDArray[np.uint8]] = {}
         for name in self.names:
-            arr = self.codes[name].copy()
+            arr = self.codes[name] if inplace else self.codes[name].copy()
             for index in self.splice_sites.get(name, ()):
                 current = int(arr[index])
                 if current < 4:
@@ -958,9 +961,9 @@ def prepare_roi_tasks(
         first, last = contig.bounds(start, end, strand)
         upstream_flank = min(flank, first)
         downstream_flank = min(flank, contig.length - last)
-        start_index = contig.offset(strand) + first - upstream_flank
-        end_index = contig.offset(strand) + last + downstream_flank
-        values = cwt.matrix[start_index:end_index]
+        start_index = first - upstream_flank
+        end_index = last + downstream_flank
+        values = cwt.slice_strand(contig, strand, start_index, end_index)
         if len(values) > 100000:
             raise ValueError("Use a region of at most 100,000 bp (including flanks)")
 
@@ -999,143 +1002,6 @@ def prepare_roi_tasks(
             )
         )
     return tasks
-
-
-def _render_details(
-    window_x: NDArray[np.float64],
-    values: NDArray[np.float64],
-    mean_values: NDArray[np.float64],
-    output: Path,
-) -> None:
-    landmark_labels = ("Start", "IS", "IE", "Stop")
-    window_count = len(landmark_labels)
-    figure, axes = plt.subplots(
-        2, 1, figsize=(19, 6), sharex=True, layout="constrained"
-    )
-    row_labels = (
-        "Mean CWT energy power",
-        "Derivative of mean power (per bp)",
-    )
-    for row, axis in enumerate(axes):
-        gene_lines = LineCollection(
-            [
-                np.column_stack((window_x[window], profile[window]))
-                for profile in values[:, row, :]
-                for window in range(window_count)
-            ],
-            colors="#b8b8b8",
-            linewidths=0.65,
-            alpha=0.35,
-            zorder=1,
-        )
-        axis.add_collection(gene_lines)
-        for window in range(window_count):
-            axis.plot(
-                window_x[window],
-                mean_values[row, window],
-                color="#245b78",
-                linewidth=2.0,
-                marker="o",
-                markersize=2.5,
-                label="Mean" if window == 0 else None,
-                zorder=3,
-            )
-        axis.set_ylabel(row_labels[row])
-        axis.grid(axis="y", color="#888888", alpha=0.2, linewidth=0.6)
-        axis.set_xlim(window_x[0, 0] - 2, window_x[-1, -1] + 2)
-        for window in range(window_count - 1):
-            break_pos = (window_x[window, -1] + window_x[window + 1, 0]) / 2
-            for offset in (-0.035, 0.035):
-                axis.plot(
-                    (break_pos + offset - 0.035, break_pos + offset + 0.035),
-                    (-0.025, 0.025),
-                    transform=axis.get_xaxis_transform(),
-                    color="#333333",
-                    linewidth=0.9,
-                    clip_on=False,
-                )
-
-    axes[0].legend(frameon=False, loc="best")
-    ticks = np.concatenate([window[[0, WINDOW_RADIUS, -1]] for window in window_x])
-    tick_labels = [
-        label
-        for landmark in landmark_labels
-        for label in (f"{-WINDOW_RADIUS}", f"{landmark}\n0", f"+{WINDOW_RADIUS}")
-    ]
-    axes[-1].set_xticks(ticks, tick_labels)
-    axes[-1].set_xlabel("Position relative to landmark (bp)")
-    output.mkdir(parents=True, exist_ok=True)
-    figure.savefig(output / "details.png", dpi=180)
-    plt.close(figure)
-
-
-def prepare_details_task(
-    transcripts: Sequence[TranscriptFeatures], cwt: CwtMatrix, output: Path
-) -> RenderTask:
-    window_offsets = np.arange(-WINDOW_RADIUS, WINDOW_RADIUS + 1)
-    window_size = len(window_offsets)
-    window_count = 4
-    window_gap = 8
-    window_x = np.array(
-        [
-            window_offsets + index * (window_size + window_gap)
-            for index in range(window_count)
-        ],
-        dtype=np.float64,
-    )
-    profiles: list[NDArray[np.float64]] = []
-
-    for exons, cds in transcripts:
-        if not exons:
-            continue
-        name, _, _, strand = exons[0]
-        contig = cwt.contigs[name]
-        exon_bounds = sorted(contig.bounds(s, e, st) for _, s, e, st in set(exons))
-        landmarks: list[int | None] = [None] * window_count
-        if len(exon_bounds) > 1:
-            if exon_bounds[0][1] < exon_bounds[1][0]:
-                landmarks[1] = exon_bounds[0][1]
-            if exon_bounds[-2][1] <= exon_bounds[-1][0] - 1:
-                landmarks[2] = exon_bounds[-1][0] - 1
-        if cds:
-            cds_bounds = sorted(contig.bounds(s, e, st) for _, s, e, st in set(cds))
-            landmarks[0] = cds_bounds[0][0]
-            landmarks[3] = cds_bounds[-1][1] - 1
-
-        profile = np.full((2, window_count, window_size), np.nan, dtype=np.float64)
-        offset = contig.offset(strand)
-        for window_index, landmark in enumerate(landmarks):
-            if landmark is None:
-                continue
-            positions = landmark + window_offsets
-            valid = (positions >= 0) & (positions < contig.length)
-            valid_pos = positions[valid]
-            power = cwt.matrix[offset + valid_pos].mean(axis=1).astype(np.float64)
-            if contig.length == 1:
-                derivative = np.zeros_like(power)
-            else:
-                left = np.maximum(valid_pos - 1, 0)
-                right = np.minimum(valid_pos + 1, contig.length - 1)
-                derivative = (
-                    cwt.matrix[offset + right].mean(axis=1)
-                    - cwt.matrix[offset + left].mean(axis=1)
-                ) / (right - left)
-            profile[0, window_index, valid] = power
-            profile[1, window_index, valid] = derivative
-        profiles.append(profile)
-
-    if not profiles:
-        raise ValueError("No transcript features found for details plot")
-
-    values = np.stack(profiles)
-    valid_counts = np.isfinite(values).sum(axis=0)
-    mean_values = np.divide(
-        np.nansum(values, axis=0),
-        valid_counts,
-        out=np.full(values.shape[1:], np.nan, dtype=np.float64),
-        where=valid_counts > 0,
-    )
-    return (_render_details, (window_x, values, mean_values, output))
 
 
 def queue_plots(
@@ -1198,10 +1064,6 @@ def queue_plots(
             continue
 
         assert genome is not None
-        if plot_name == "details":
-            tasks.append(prepare_details_task(genome.transcript_features, cwt, output))
-            continue
-
         if plot_name == "first-last-exons":
             first_exons = genome.exon_sets["first-last-start"]
             last_exons = genome.exon_sets["first-last-end"]
@@ -1303,17 +1165,17 @@ def run(args: argparse.Namespace) -> None:
         prefix=".cwt-work-", dir=args.out, ignore_cleanup_errors=True
     ) as tmpdir:
         work = Path(tmpdir)
-        for plot_group, plot_codes, target_dir in (
-            (original_plots, codes, args.cwt or (work / "original")),
-            (
-                mutated_plots,
-                genome.mutate_codes(args.seed) if mutated_plots and genome else None,
-                work / "mutated",
-            ),
+        for is_mutated, plot_group, target_dir in (
+            (False, original_plots, args.cwt or (work / "original")),
+            (True, mutated_plots, work / "mutated"),
         ):
             if not plot_group:
                 continue
-            assert plot_codes is not None
+            if is_mutated:
+                assert genome is not None
+                plot_codes = genome.mutate_codes(args.seed, inplace=True)
+            else:
+                plot_codes = codes
             print(f"Plotting {', '.join(plot_group)}", file=sys.stderr, flush=True)
             cwt = CwtMatrix.compute(
                 plot_codes, contigs, periods, base, target_dir, args.chunk, args.threads
@@ -1324,8 +1186,10 @@ def run(args: argparse.Namespace) -> None:
                 )
             finally:
                 cwt.close()
+                if not is_mutated and args.cwt is None:
+                    shutil.rmtree(target_dir, ignore_errors=True)
 
-    worker_count = min(len(tasks), args.threads)
+    worker_count = min(len(tasks), args.threads, 4)
     if worker_count > 1:
         with ProcessPoolExecutor(max_workers=worker_count) as pool:
             list(pool.map(_run_task, tasks))
@@ -1382,7 +1246,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-f", "--flank", type=nonnegative_int, default=10)
     parser.add_argument("--pixels", type=positive_int, default=1600)
     parser.add_argument("--periods", nargs="+", type=float, default=PERIODS)
-    parser.add_argument("--dpi", type=positive_int, default=160)
+    parser.add_argument("--dpi", type=positive_int, default=330)
     parser.add_argument(
         "--mapping",
         choices=tuple(MAPPINGS),
