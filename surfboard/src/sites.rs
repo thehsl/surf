@@ -226,15 +226,7 @@ pub fn build_candidates(
             offset += tx_pos.len();
         }
 
-        let mat = SiteFeatures {
-            segments: &segments,
-            kernels: &kernels,
-            n_samples: total_n,
-            d,
-        };
-
         let mut role_seeds: Vec<(Role, Vec<bool>, bool)> = Vec::with_capacity(roles.len());
-        let mut need_stats = false;
         for role in roles {
             let mut all_seed = Vec::with_capacity(total_n);
             let mut n_pos = 0usize;
@@ -252,19 +244,26 @@ pub fn build_candidates(
                 }
             }
             let fits = n_pos >= 2 && (total_n - n_pos) >= 2;
-            if fits {
-                need_stats = true;
-            }
             role_seeds.push((role, all_seed, fits));
         }
 
-        let (mu, inv_sd) = if need_stats {
-            compute_mean_inv_std(&mat)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        for (role, all_seed, _) in role_seeds {
+        for (role, all_seed, fits) in role_seeds {
+            let pos_offset = match role {
+                Role::Donor => 0,
+                Role::Acceptor => 1,
+            };
+            let mat = SiteFeatures {
+                segments: &segments,
+                kernels: &kernels,
+                n_samples: total_n,
+                d,
+                pos_offset,
+            };
+            let (mu, inv_sd) = if fits {
+                compute_mean_inv_std(&mat)
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let (keep, scores) = fit_and_score(&mat, &mu, &inv_sd, &all_seed);
             let mut row_off = 0usize;
             for (seqid, strand, tx_pos) in &scanned {

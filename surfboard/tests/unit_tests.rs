@@ -102,7 +102,7 @@ fn test_cwt_kernel_and_features() {
 
     let kernels = CwtKernels::defaults();
     let all_n = vec![4u8; 100];
-    let mut feat = [1.0f32; 96];
+    let mut feat = vec![1.0f32; kernels.site_feat_dim];
     kernels.eval_site_features_2bp(&all_n, 50, &mut feat);
     assert!(feat.iter().all(|&v| v == 0.0));
 }
@@ -134,6 +134,7 @@ fn test_logreg_onthefly_optimality() {
         kernels: &kernels,
         n_samples: pos.len(),
         d,
+        pos_offset: 0,
     };
 
     let (mu, inv_sd) = compute_mean_inv_std(&mat);

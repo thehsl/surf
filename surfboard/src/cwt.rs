@@ -136,7 +136,7 @@ impl CwtKernels {
         let channels = 12 * n_kernels;
         let e_channels = n_kernels * n_maps;
 
-        let site_feat_dim = 2 * channels + 4 * e_channels;
+        let site_feat_dim = 18;
         Self {
             kernels,
             max_radius: max_radius as i64,
@@ -209,36 +209,40 @@ impl CwtKernels {
     #[inline]
     pub fn eval_site_features_2bp(&self, tx: &[u8], tx_pos: i64, out: &mut [f32]) {
         debug_assert_eq!(self.n_kernels, 2);
-        debug_assert_eq!(out.len(), 96);
+        debug_assert_eq!(out.len(), 18);
 
+        const MAPS: [usize; 3] = [0, 2, 4];
         let p = tx_pos - 1;
-        let mut raw = [[0.0f32; 24]; 4];
-        let mut energy = [[0.0f32; 12]; 4];
+        let len = tx.len() as i64;
+        let k2 = &self.kernels[0];
+        let k3 = &self.kernels[1];
 
-        for w in 0..4usize {
-            let oriented = p + (w as i64 - 1);
-            self.eval_pos(tx, oriented, &mut raw[w]);
-            for k in 0..2 {
-                let re_base = k * 12;
-                let im_base = re_base + 6;
-                let e_base = k * 6;
-                for m in 0..6 {
-                    let re = raw[w][re_base + m];
-                    let im = raw[w][im_base + m];
-                    energy[w][e_base + m] = re * re + im * im;
-                }
+        let mut p2_0 = [0.0f32; 12];
+        let mut p3_0 = [0.0f32; 12];
+
+        let eval_one = |pos: i64, k: &KernelEntry, buf: &mut [f32; 12]| {
+            if pos >= -self.max_radius && pos < len + self.max_radius {
+                Self::eval_kernel(tx, pos, k, buf);
             }
-        }
+        };
 
-        out[0..24].copy_from_slice(&raw[1]);
-        out[24..48].copy_from_slice(&raw[2]);
+        eval_one(p, k2, &mut p2_0);
+        eval_one(p, k3, &mut p3_0);
 
-        out[48..60].copy_from_slice(&energy[1]);
-        out[60..72].copy_from_slice(&energy[2]);
+        for (i, &m) in MAPS.iter().enumerate() {
+            let re2 = p2_0[m];
+            let im2 = p2_0[6 + m];
+            let re3 = p3_0[m];
+            let im3 = p3_0[6 + m];
 
-        for c in 0..12 {
-            out[72 + c] = (energy[2][c] - energy[0][c]) * 0.5;
-            out[84 + c] = (energy[3][c] - energy[1][c]) * 0.5;
+            out[i] = re2;
+            out[3 + i] = im2;
+
+            out[6 + i] = re3;
+            out[9 + i] = im3;
+
+            out[12 + i] = re2 * re2 + im2 * im2;
+            out[15 + i] = re3 * re3 + im3 * im3;
         }
     }
 }
