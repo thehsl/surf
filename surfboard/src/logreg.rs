@@ -101,6 +101,7 @@ pub struct SiteFeatures<'a> {
     pub kernels: &'a CwtKernels,
     pub n_samples: usize,
     pub d: usize,
+    pub pos_offset: i64,
 }
 
 impl<'a> SiteFeatures<'a> {
@@ -120,7 +121,7 @@ impl<'a> SiteFeatures<'a> {
             for r in row..take_end {
                 let local = r - off;
                 self.kernels
-                    .eval_site_features_2bp(tx, pos[local], &mut feat);
+                    .eval_site_features_2bp(tx, pos[local] + self.pos_offset, &mut feat);
                 f(r, &feat);
             }
             row = take_end;
