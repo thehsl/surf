@@ -136,7 +136,7 @@ impl CwtKernels {
         let channels = 12 * n_kernels;
         let e_channels = n_kernels * n_maps;
 
-        let site_feat_dim = 18;
+        let site_feat_dim = 30;
         Self {
             kernels,
             max_radius: max_radius as i64,
@@ -209,7 +209,7 @@ impl CwtKernels {
     #[inline]
     pub fn eval_site_features_2bp(&self, tx: &[u8], tx_pos: i64, out: &mut [f32]) {
         debug_assert_eq!(self.n_kernels, 2);
-        debug_assert_eq!(out.len(), 18);
+        debug_assert_eq!(out.len(), 30);
 
         const MAPS: [usize; 3] = [0, 2, 4];
         let p = tx_pos - 1;
@@ -234,6 +234,10 @@ impl CwtKernels {
             let im2 = p2_0[6 + m];
             let re3 = p3_0[m];
             let im3 = p3_0[6 + m];
+            let e2 = re2 * re2 + im2 * im2;
+            let e3 = re3 * re3 + im3 * im3;
+            let inv_a2 = if e2 > 1e-12 { 1.0 / e2.sqrt() } else { 0.0 };
+            let inv_a3 = if e3 > 1e-12 { 1.0 / e3.sqrt() } else { 0.0 };
 
             out[i] = re2;
             out[3 + i] = im2;
@@ -241,8 +245,14 @@ impl CwtKernels {
             out[6 + i] = re3;
             out[9 + i] = im3;
 
-            out[12 + i] = re2 * re2 + im2 * im2;
-            out[15 + i] = re3 * re3 + im3 * im3;
+            out[12 + i] = e2;
+            out[15 + i] = e3;
+
+            out[18 + i] = re2 * inv_a2;
+            out[21 + i] = im2 * inv_a2;
+
+            out[24 + i] = re3 * inv_a3;
+            out[27 + i] = im3 * inv_a3;
         }
     }
 }
