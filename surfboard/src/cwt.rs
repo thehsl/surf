@@ -1,4 +1,4 @@
-pub const PERIODS: &[f64] = &[2.0, 3.0];
+pub const PERIODS: &[f64] = &[2.0, 3.0, 4.0, 5.0, 6.0];
 pub const W0: f64 = 6.0;
 pub const MORLET_LIMIT: f64 = 8.0;
 
@@ -136,7 +136,7 @@ impl CwtKernels {
         let channels = 12 * n_kernels;
         let e_channels = n_kernels * n_maps;
 
-        let site_feat_dim = 30;
+        let site_feat_dim = 6 * n_kernels;
         Self {
             kernels,
             max_radius: max_radius as i64,
@@ -208,51 +208,24 @@ impl CwtKernels {
 
     #[inline]
     pub fn eval_site_features_2bp(&self, tx: &[u8], tx_pos: i64, out: &mut [f32]) {
-        debug_assert_eq!(self.n_kernels, 2);
-        debug_assert_eq!(out.len(), 30);
+        debug_assert_eq!(out.len(), self.site_feat_dim);
 
         const MAPS: [usize; 3] = [0, 2, 4];
         let p = tx_pos - 1;
         let len = tx.len() as i64;
-        let k2 = &self.kernels[0];
-        let k3 = &self.kernels[1];
+        if p < -self.max_radius || p >= len + self.max_radius {
+            out.fill(0.0);
+            return;
+        }
 
-        let mut p2_0 = [0.0f32; 12];
-        let mut p3_0 = [0.0f32; 12];
-
-        let eval_one = |pos: i64, k: &KernelEntry, buf: &mut [f32; 12]| {
-            if pos >= -self.max_radius && pos < len + self.max_radius {
-                Self::eval_kernel(tx, pos, k, buf);
+        let mut buf = [0.0f32; 12];
+        for (ki, k) in self.kernels.iter().enumerate() {
+            Self::eval_kernel(tx, p, k, &mut buf);
+            let base = ki * 6;
+            for (i, &m) in MAPS.iter().enumerate() {
+                out[base + i] = buf[m];
+                out[base + 3 + i] = buf[6 + m];
             }
-        };
-
-        eval_one(p, k2, &mut p2_0);
-        eval_one(p, k3, &mut p3_0);
-
-        for (i, &m) in MAPS.iter().enumerate() {
-            let re2 = p2_0[m];
-            let im2 = p2_0[6 + m];
-            let re3 = p3_0[m];
-            let im3 = p3_0[6 + m];
-            let e2 = re2 * re2 + im2 * im2;
-            let e3 = re3 * re3 + im3 * im3;
-            let inv_a2 = if e2 > 1e-12 { 1.0 / e2.sqrt() } else { 0.0 };
-            let inv_a3 = if e3 > 1e-12 { 1.0 / e3.sqrt() } else { 0.0 };
-
-            out[i] = re2;
-            out[3 + i] = im2;
-
-            out[6 + i] = re3;
-            out[9 + i] = im3;
-
-            out[12 + i] = e2;
-            out[15 + i] = e3;
-
-            out[18 + i] = re2 * inv_a2;
-            out[21 + i] = im2 * inv_a2;
-
-            out[24 + i] = re3 * inv_a3;
-            out[27 + i] = im3 * inv_a3;
         }
     }
 }

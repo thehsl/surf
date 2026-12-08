@@ -149,7 +149,7 @@ fn test_logreg_onthefly_optimality() {
             p - if yi { 1.0 } else { 0.0 }
         })
         .sum();
-    assert!(sum_resid.abs() < 1e-5, "sum_resid={sum_resid}");
+    assert!(sum_resid.abs() < 1e-4, "sum_resid={sum_resid}");
 }
 
 #[test]

@@ -25,14 +25,15 @@ from sklearn.preprocessing import StandardScaler
 SEED = 0
 MAX_SAMPLES = 50
 FIT_SAMPLES = 5000
+PERIODS: tuple[float, ...] = (2.0, 3.0, 4.0, 5.0, 6.0)
 INDEP_MAPS = (0, 2, 4)
 BATCH_SIZE = 50_000
 
 DATASETS: tuple[tuple[str, str, str, str], ...] = (
-    ("arabidopsis", "A. thaliana", "data/truth.arabidopsis.chr5.fasta", "data/truth.arabidopsis.chr5.gff3"),
-    ("rice", "O. sativa", "data/truth.rice.chr5.fasta", "data/truth.rice.chr5.gff3"),
+    ("arabidopsis", "A. thaliana", "data/whole_genome/arabidopsis.fasta", "data/whole_genome/arabidopsis.gff3"),
+    ("rice", "O. sativa", "data/whole_genome/rice.fasta", "data/whole_genome/rice.gff3"),
     ("fly", "D. melanogaster", "data/whole_genome/fly.fasta", "data/whole_genome/fly.gff3"),
-    ("human", "H. sapiens", "data/truth.human.chr21.fasta", "data/truth.human.chr21.gff3"),
+    ("human", "H. sapiens", "data/whole_genome/human.fasta", "data/whole_genome/human.gff3"),
 )
 
 SITE_SPECS: tuple[tuple[str, str, int, int, int], ...] = (
@@ -48,7 +49,9 @@ CLASS_STYLES: tuple[tuple[int, str, str, str, int, float, float], ...] = (
 )
 
 
-def read_cds_transcripts(path: str | Path) -> list[tuple[str, str, list[tuple[int, int]]]]:
+def read_cds_transcripts(
+    path: str | Path,
+) -> dict[str, list[tuple[str, list[tuple[int, int]]]]]:
     transcripts: dict[str, dict[str, object]] = defaultdict(
         lambda: {"seqid": "", "strand": "", "cds": []}
     )
@@ -62,6 +65,9 @@ def read_cds_transcripts(path: str | Path) -> list[tuple[str, str, list[tuple[in
             if len(fields) != 9 or fields[2] != "CDS":
                 continue
             seqid, _, _, a, b, _, strand, _, attributes = fields
+            a_i, b_i = int(a), int(b)
+            if a_i > b_i:
+                continue
             for piece in attributes.split(";"):
                 if piece.startswith("Parent="):
                     for parent in piece[7:].split(","):
@@ -71,19 +77,18 @@ def read_cds_transcripts(path: str | Path) -> list[tuple[str, str, list[tuple[in
                             entry["strand"] = strand
                             cds_list = entry["cds"]
                             assert isinstance(cds_list, list)
-                            cds_list.append((int(a) - 1, int(b)))
-    out: list[tuple[str, str, list[tuple[int, int]]]] = []
+                            cds_list.append((a_i - 1, b_i))
+    by_contig: dict[str, list[tuple[str, list[tuple[int, int]]]]] = defaultdict(list)
     for entry in transcripts.values():
         cds_list = entry["cds"]
         assert isinstance(cds_list, list)
         if cds_list:
-            out.append((str(entry["seqid"]), str(entry["strand"]), sorted(cds_list)))
-    return out
+            by_contig[str(entry["seqid"])].append((str(entry["strand"]), sorted(cds_list)))
+    return by_contig
 
 
 def build_tx_masks(
-    transcripts: list[tuple[str, str, list[tuple[int, int]]]],
-    contig: str,
+    transcripts: list[tuple[str, list[tuple[int, int]]]],
     length: int,
 ) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], tuple[np.ndarray, np.ndarray]]:
     pos_masks = {
@@ -91,8 +96,8 @@ def build_tx_masks(
         for name, _, _, _, _ in SITE_SPECS
     }
     gene_masks = (np.zeros(length, dtype=bool), np.zeros(length, dtype=bool))
-    for seqid, strand, spans in transcripts:
-        if seqid != contig or strand not in ("+", "-"):
+    for strand, spans in transcripts:
+        if strand not in ("+", "-"):
             continue
         if strand == "+":
             s_idx = 0
@@ -115,52 +120,30 @@ def build_tx_masks(
 
 
 def extract_sym30(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    d = len(PERIODS) * 6
     if len(positions) == 0:
-        return np.empty((0, 30), dtype=np.float32)
+        return np.empty((0, d), dtype=np.float32)
 
-    k2, k3 = build_kernel(2.0, W0), build_kernel(3.0, W0)
-    r2, r3 = len(k2) // 2, len(k3) // 2
-    k2_rev, k3_rev = k2[::-1], k3[::-1]
-    off2 = np.arange(-r2, r2 + 1, dtype=np.int64)
-    off3 = np.arange(-r3, r3 + 1, dtype=np.int64)
+    kernels = [build_kernel(p, W0) for p in PERIODS]
+    radii = [len(k) // 2 for k in kernels]
     maps3 = MAPPINGS[:, INDEP_MAPS]
 
-    pad = r3 + 1
+    pad = max(radii) + 1
     padded = np.pad(seq, pad, mode="constant", constant_values=4)
     n = len(positions)
-    out = np.empty((n, 30), dtype=np.float32)
+    out = np.empty((n, d), dtype=np.float32)
 
-    for start in range(0, n, BATCH_SIZE):
-        end = min(n, start + BATCH_SIZE)
-        pos_b = positions[start:end]
-
-        def eval_3maps(k_rev: np.ndarray, off: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            c = pos_b + pad
+    for ki, (k, r) in enumerate(zip(kernels, radii, strict=True)):
+        k_rev = k[::-1]
+        off = np.arange(-r, r + 1, dtype=np.int64)
+        base = ki * 6
+        for start in range(0, n, BATCH_SIZE):
+            end = min(n, start + BATCH_SIZE)
+            c = positions[start:end] + pad
             win = padded[c[:, None] + off[None, :]]
             resp = np.tensordot(maps3[win], k_rev, axes=([1], [0]))
-            return resp.real.astype(np.float32), resp.imag.astype(np.float32)
-
-        re2_0, im2_0 = eval_3maps(k2_rev, off2)
-        re3_0, im3_0 = eval_3maps(k3_rev, off3)
-        e2 = re2_0 * re2_0 + im2_0 * im2_0
-        e3 = re3_0 * re3_0 + im3_0 * im3_0
-        inv_a2 = np.where(e2 > 1e-12, 1.0 / np.sqrt(np.maximum(e2, 1e-12)), 0.0).astype(
-            np.float32
-        )
-        inv_a3 = np.where(e3 > 1e-12, 1.0 / np.sqrt(np.maximum(e3, 1e-12)), 0.0).astype(
-            np.float32
-        )
-
-        out[start:end, 0:3] = re2_0
-        out[start:end, 3:6] = im2_0
-        out[start:end, 6:9] = re3_0
-        out[start:end, 9:12] = im3_0
-        out[start:end, 12:15] = e2
-        out[start:end, 15:18] = e3
-        out[start:end, 18:21] = re2_0 * inv_a2
-        out[start:end, 21:24] = im2_0 * inv_a2
-        out[start:end, 24:27] = re3_0 * inv_a3
-        out[start:end, 27:30] = im3_0 * inv_a3
+            out[start:end, base : base + 3] = resp.real.astype(np.float32)
+            out[start:end, base + 3 : base + 6] = resp.imag.astype(np.float32)
 
     return out
 
@@ -190,11 +173,35 @@ def load_4class_dataset(
     seed: int = SEED,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     codes = read_fasta(fasta)
-    contig = next(iter(codes))
-    seq_fwd = codes[contig]
-    seq_rev = COMPLEMENT[seq_fwd[::-1]]
-    tx_seqs = (seq_fwd, seq_rev)
-    pos_masks, gene_masks = build_tx_masks(read_cds_transcripts(gff), contig, len(seq_fwd))
+    tx_by_contig = read_cds_transcripts(gff)
+    motif_tables = {
+        name: (
+            LUT[np.frombuffer(motif.encode("ascii"), dtype=np.uint8)][None, :],
+            np.array([len(motif)], dtype=np.int64),
+            center_offset,
+        )
+        for name, motif, center_offset, _pos_id, _neg_id in SITE_SPECS
+    }
+
+    pos_items: dict[str, list[tuple[str, int, np.ndarray]]] = {n: [] for n, *_ in SITE_SPECS}
+    neg_items: dict[str, list[tuple[str, int, np.ndarray]]] = {n: [] for n, *_ in SITE_SPECS}
+
+    for contig, seq_fwd in codes.items():
+        txs = tx_by_contig.get(contig)
+        if not txs:
+            continue
+        seq_rev = COMPLEMENT[seq_fwd[::-1]]
+        tx_seqs = (seq_fwd, seq_rev)
+        pos_masks, gene_masks = build_tx_masks(txs, len(seq_fwd))
+        for name, (table, lengths, center_offset) in motif_tables.items():
+            for s_idx, tx in enumerate(tx_seqs):
+                centers = np.flatnonzero(_motif_mask(tx, table, lengths)) + center_offset
+                is_pos = pos_masks[name][s_idx][centers]
+                is_neg = gene_masks[s_idx][centers] & ~is_pos
+                if is_pos.any():
+                    pos_items[name].append((contig, s_idx, centers[is_pos]))
+                if is_neg.any():
+                    neg_items[name].append((contig, s_idx, centers[is_neg]))
 
     rng = np.random.default_rng(seed)
     X_fit_parts: list[np.ndarray] = []
@@ -202,23 +209,33 @@ def load_4class_dataset(
     X_eval_parts: list[np.ndarray] = []
     y_eval_parts: list[np.ndarray] = []
 
-    def append_class(items: list[tuple[int, np.ndarray]], cls_id: int) -> None:
-        total = sum(len(c) for _, c in items)
+    def append_class(items: list[tuple[str, int, np.ndarray]], cls_id: int) -> None:
+        total = sum(len(c) for _, _, c in items)
         if total == 0:
             return
         fit_idx, eval_idx = split_fit_eval(total, rng, fit_samples, max_samples)
-        s_ids = np.concatenate([np.full(len(c), s, dtype=np.int8) for s, c in items])
-        coords = np.concatenate([c for _, c in items])
+        c_names = np.concatenate([np.full(len(c), ct, dtype=object) for ct, _, c in items])
+        s_ids = np.concatenate([np.full(len(c), s, dtype=np.int8) for _, s, c in items])
+        coords = np.concatenate([c for _, _, c in items])
 
         def gather(idxs: np.ndarray) -> np.ndarray:
+            sel_ct = c_names[idxs]
             sel_s = s_ids[idxs]
             sel_c = coords[idxs]
             parts = []
-            for s_idx, tx in enumerate(tx_seqs):
-                m = sel_s == s_idx
-                if m.any():
-                    parts.append(extract_sym30(tx, sel_c[m]))
-            return np.concatenate(parts, axis=0) if parts else np.empty((0, 30), dtype=np.float32)
+            for contig in dict.fromkeys(sel_ct):
+                seq_fwd = codes[contig]
+                m_ct = sel_ct == contig
+                for s_idx in (0, 1):
+                    m = m_ct & (sel_s == s_idx)
+                    if m.any():
+                        tx = seq_fwd if s_idx == 0 else COMPLEMENT[seq_fwd[::-1]]
+                        parts.append(extract_sym30(tx, sel_c[m]))
+            return (
+                np.concatenate(parts, axis=0)
+                if parts
+                else np.empty((0, len(PERIODS) * 6), dtype=np.float32)
+            )
 
         Xf = gather(fit_idx)
         Xe = gather(eval_idx)
@@ -229,22 +246,9 @@ def load_4class_dataset(
             X_eval_parts.append(Xe)
             y_eval_parts.append(np.full(len(Xe), cls_id, dtype=np.int8))
 
-    for name, motif, center_offset, pos_cls_id, neg_cls_id in SITE_SPECS:
-        motif_bytes = motif.encode("ascii")
-        table = LUT[np.frombuffer(motif_bytes, dtype=np.uint8)][None, :]
-        lengths = np.array([len(motif_bytes)], dtype=np.int64)
-
-        pos_items: list[tuple[int, np.ndarray]] = []
-        neg_items: list[tuple[int, np.ndarray]] = []
-        for s_idx, tx in enumerate(tx_seqs):
-            centers = np.flatnonzero(_motif_mask(tx, table, lengths)) + center_offset
-            is_pos = pos_masks[name][s_idx][centers]
-            is_neg = gene_masks[s_idx][centers] & ~is_pos
-            pos_items.append((s_idx, centers[is_pos]))
-            neg_items.append((s_idx, centers[is_neg]))
-
-        append_class(pos_items, pos_cls_id)
-        append_class(neg_items, neg_cls_id)
+    for name, _motif, _off, pos_cls_id, neg_cls_id in SITE_SPECS:
+        append_class(pos_items[name], pos_cls_id)
+        append_class(neg_items[name], neg_cls_id)
 
     return (
         np.concatenate(X_fit_parts, axis=0),
@@ -260,11 +264,10 @@ def plot_species(
     max_samples: int = MAX_SAMPLES,
     fit_samples: int = FIT_SAMPLES,
 ) -> None:
-    fig, axes = plt.subplots(2, 2, figsize=(11.5, 10.5), facecolor="white", dpi=220)
-    flat_axes = axes.ravel()
+    n_sp = len(datasets)
+    fig, axes = plt.subplots(2, n_sp, figsize=(3.8 * n_sp, 7.6), facecolor="white", dpi=220)
 
-    for idx, (key, disp, fasta, gff) in enumerate(datasets):
-        ax = flat_axes[idx]
+    for col, (key, disp, fasta, gff) in enumerate(datasets):
         X_fit, y_fit, X_eval, y_eval = load_4class_dataset(
             Path(fasta),
             Path(gff),
@@ -276,7 +279,7 @@ def plot_species(
         X_fit_s = scaler.fit_transform(X_fit)
         X_eval_s = scaler.transform(X_eval)
 
-        lda = LinearDiscriminantAnalysis(n_components=2)
+        lda = LinearDiscriminantAnalysis(n_components=3)
         lda.fit(X_fit_s, y_fit)
         emb = np.asarray(lda.transform(X_eval_s))
         evr = lda.explained_variance_ratio_
@@ -284,28 +287,31 @@ def plot_species(
         n_neg = int((y_eval < 2).sum())
         print(
             f"{key}: fit={len(y_fit):,}, eval={len(y_eval):,} (pos={n_pos:,}, neg={n_neg:,}), "
-            f"evr=({evr[0]:.3f}, {evr[1]:.3f})"
+            f"evr=({evr[0]:.3f}, {evr[1]:.3f}, {evr[2]:.3f})"
         )
 
-        ax.set_facecolor("white")
-        for cls_id, _label, color, marker, zo, alpha, pt_s in CLASS_STYLES:
-            sel = y_eval == cls_id
-            if sel.any():
-                ax.scatter(
-                    emb[sel, 0],
-                    emb[sel, 1],
-                    facecolors=to_rgba(color, 0.24),
-                    marker=marker,
-                    s=pt_s,
-                    edgecolors=to_rgba(color, 0.9),
-                    linewidths=1.3,
-                    zorder=zo,
-                )
-        ax.set_title(disp, fontsize=11, fontstyle="italic", color="#000000")
-        ax.set_xlabel(f"LD1 ({evr[0] * 100:.1f}%)", fontsize=9)
-        ax.set_ylabel(f"LD2 ({evr[1] * 100:.1f}%)", fontsize=9)
-        ax.set_xticks([])
-        ax.set_yticks([])
+        for row, (xi, yi) in enumerate(((0, 1), (1, 2))):
+            ax = axes[row, col]
+            ax.set_facecolor("white")
+            for cls_id, _label, color, marker, zo, _alpha, pt_s in CLASS_STYLES:
+                sel = y_eval == cls_id
+                if sel.any():
+                    ax.scatter(
+                        emb[sel, xi],
+                        emb[sel, yi],
+                        facecolors=to_rgba(color, 0.24),
+                        marker=marker,
+                        s=pt_s * 0.65,
+                        edgecolors=to_rgba(color, 0.9),
+                        linewidths=1.1,
+                        zorder=zo,
+                    )
+            if row == 0:
+                ax.set_title(disp, fontsize=11, fontstyle="italic", color="#000000")
+            ax.set_xlabel(f"LD{xi + 1} ({evr[xi] * 100:.1f}%)", fontsize=9)
+            ax.set_ylabel(f"LD{yi + 1} ({evr[yi] * 100:.1f}%)", fontsize=9)
+            ax.set_xticks([])
+            ax.set_yticks([])
 
     handles = [
         Line2D(
