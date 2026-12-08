@@ -14,14 +14,15 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
-from cwt import LUT, MAPPINGS, W0, _motif_mask, build_kernel, open_text, read_fasta
+from cwt import COMPLEMENT, LUT, MAPPINGS, W0, _motif_mask, build_kernel, open_text, read_fasta
+from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
-from sklearn.metrics import accuracy_score, silhouette_score
 from sklearn.preprocessing import StandardScaler
 
 SEED = 0
-MAX_SAMPLES = 1000
+MAX_SAMPLES = 50
+FIT_SAMPLES = 5000
 INDEP_MAPS = (0, 2, 4)
 BATCH_SIZE = 50_000
 
@@ -33,20 +34,16 @@ DATASETS: tuple[tuple[str, str, str, str], ...] = (
     ("mouse", "M. musculus", "data/truth.mouse.chr19.fasta", "data/truth.mouse.chr19.gff3"),
 )
 
-# (name, motif, strand, center_offset, cls_id)
 SITE_SPECS: tuple[tuple[str, str, int, int, int], ...] = (
-    ("GT", "GT", 0, 0, 1),
-    ("AC", "AC", 1, 1, 2),
-    ("AG", "AG", 0, 1, 3),
-    ("CT", "CT", 1, 0, 4),
+    ("GT", "GT", 0, 2, 0),
+    ("AG", "AG", 1, 3, 1),
 )
 
 CLASS_STYLES: tuple[tuple[int, str, str, str, int, float, float], ...] = (
-    (0, "negative", "#b8bec8", "o", 1, 0.20, 3.5),
-    (1, "donor (+)", "#de600f", "^", 3, 0.55, 6.0),
-    (2, "donor (-)", "#d5206d", "v", 3, 0.55, 6.0),
-    (3, "acceptor (+)", "#339cd1", "s", 3, 0.55, 6.0),
-    (4, "acceptor (-)", "#169243", "D", 3, 0.55, 6.0),
+    (0, "donor neg", "#d5206d", "o", 1, 1.0, 56.0),
+    (1, "acceptor neg", "#169243", "o", 1, 1.0, 56.0),
+    (2, "donor", "#de600f", "^", 3, 1.0, 96.0),
+    (3, "acceptor", "#339cd1", "s", 3, 1.0, 96.0),
 )
 
 
@@ -83,38 +80,43 @@ def read_cds_transcripts(path: str | Path) -> list[tuple[str, str, list[tuple[in
     return out
 
 
-def build_masks(
+def build_tx_masks(
     transcripts: list[tuple[str, str, list[tuple[int, int]]]],
     contig: str,
     length: int,
-) -> tuple[dict[str, np.ndarray], tuple[np.ndarray, np.ndarray]]:
-    pos_masks = {name: np.zeros(length, dtype=bool) for name, _, _, _, _ in SITE_SPECS}
+) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], tuple[np.ndarray, np.ndarray]]:
+    pos_masks = {
+        name: (np.zeros(length, dtype=bool), np.zeros(length, dtype=bool))
+        for name, _, _, _, _ in SITE_SPECS
+    }
     gene_masks = (np.zeros(length, dtype=bool), np.zeros(length, dtype=bool))
     for seqid, strand, spans in transcripts:
         if seqid != contig or strand not in ("+", "-"):
             continue
-        s_idx = 0 if strand == "+" else 1
-        g_lo = max(0, spans[0][0])
-        g_hi = min(length, spans[-1][1])
+        if strand == "+":
+            s_idx = 0
+            tx_spans = spans
+        else:
+            s_idx = 1
+            tx_spans = sorted((length - b, length - a) for a, b in spans)
+        g_lo = max(0, tx_spans[0][0])
+        g_hi = min(length, tx_spans[-1][1])
         if g_hi > g_lo:
             gene_masks[s_idx][g_lo:g_hi] = True
-        for (_, left), (right, _) in pairwise(spans):
+        for (_, left), (right, _) in pairwise(tx_spans):
             if left >= right:
                 continue
-            if strand == "+":
-                if 0 <= left < length:
-                    pos_masks["GT"][left] = True
-                if 0 <= right - 1 < length:
-                    pos_masks["AG"][right - 1] = True
-            else:
-                if 0 <= right - 1 < length:
-                    pos_masks["AC"][right - 1] = True
-                if 0 <= left < length:
-                    pos_masks["CT"][left] = True
+            if 0 <= left < length:
+                pos_masks["GT"][s_idx][left] = True
+            if 0 <= right - 1 < length:
+                pos_masks["AG"][s_idx][right - 1] = True
     return pos_masks, gene_masks
 
 
-def extract_sym30_forward(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
+def extract_sym30(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    if len(positions) == 0:
+        return np.empty((0, 30), dtype=np.float32)
+
     k2, k3 = build_kernel(2.0, W0), build_kernel(3.0, W0)
     r2, r3 = len(k2) // 2, len(k3) // 2
     k2_rev, k3_rev = k2[::-1], k3[::-1]
@@ -137,122 +139,187 @@ def extract_sym30_forward(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
             resp = np.tensordot(maps3[win], k_rev, axes=([1], [0]))
             return resp.real.astype(np.float32), resp.imag.astype(np.float32)
 
-        re2, im2 = eval_3maps(k2_rev, off2)
-        re3, im3 = eval_3maps(k3_rev, off3)
-        e2 = re2 * re2 + im2 * im2
-        e3 = re3 * re3 + im3 * im3
-        inv_a2 = np.where(e2 > 1e-12, 1.0 / np.sqrt(np.maximum(e2, 1e-12)), 0.0).astype(np.float32)
-        inv_a3 = np.where(e3 > 1e-12, 1.0 / np.sqrt(np.maximum(e3, 1e-12)), 0.0).astype(np.float32)
+        re2_0, im2_0 = eval_3maps(k2_rev, off2)
+        re3_0, im3_0 = eval_3maps(k3_rev, off3)
+        e2 = re2_0 * re2_0 + im2_0 * im2_0
+        e3 = re3_0 * re3_0 + im3_0 * im3_0
+        inv_a2 = np.where(e2 > 1e-12, 1.0 / np.sqrt(np.maximum(e2, 1e-12)), 0.0).astype(
+            np.float32
+        )
+        inv_a3 = np.where(e3 > 1e-12, 1.0 / np.sqrt(np.maximum(e3, 1e-12)), 0.0).astype(
+            np.float32
+        )
 
-        out[start:end, 0:3] = re2
-        out[start:end, 3:6] = im2
-        out[start:end, 6:9] = re3
-        out[start:end, 9:12] = im3
+        out[start:end, 0:3] = re2_0
+        out[start:end, 3:6] = im2_0
+        out[start:end, 6:9] = re3_0
+        out[start:end, 9:12] = im3_0
         out[start:end, 12:15] = e2
         out[start:end, 15:18] = e3
-        out[start:end, 18:21] = re2 * inv_a2
-        out[start:end, 21:24] = im2 * inv_a2
-        out[start:end, 24:27] = re3 * inv_a3
-        out[start:end, 27:30] = im3 * inv_a3
+        out[start:end, 18:21] = re2_0 * inv_a2
+        out[start:end, 21:24] = im2_0 * inv_a2
+        out[start:end, 24:27] = re3_0 * inv_a3
+        out[start:end, 27:30] = im3_0 * inv_a3
 
     return out
 
 
-def load_5class_dataset(
+def split_fit_eval(
+    n: int,
+    rng: np.random.Generator,
+    fit_samples: int,
+    eval_samples: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if n == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty
+    perm = rng.permutation(n)
+    if n >= fit_samples + eval_samples:
+        return perm[:fit_samples], perm[fit_samples : fit_samples + eval_samples]
+    n_fit = min(fit_samples, max(1, n * fit_samples // (fit_samples + eval_samples)))
+    n_eval = min(eval_samples, n - n_fit)
+    return perm[:n_fit], perm[n_fit : n_fit + n_eval]
+
+
+def load_4class_dataset(
     fasta: Path,
     gff: Path,
     max_samples: int = MAX_SAMPLES,
+    fit_samples: int = FIT_SAMPLES,
     seed: int = SEED,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     codes = read_fasta(fasta)
     contig = next(iter(codes))
-    seq = codes[contig]
-    pos_masks, gene_masks = build_masks(read_cds_transcripts(gff), contig, len(seq))
+    seq_fwd = codes[contig]
+    seq_rev = COMPLEMENT[seq_fwd[::-1]]
+    tx_seqs = (seq_fwd, seq_rev)
+    pos_masks, gene_masks = build_tx_masks(read_cds_transcripts(gff), contig, len(seq_fwd))
 
     rng = np.random.default_rng(seed)
-    coord_parts: list[np.ndarray] = []
-    label_parts: list[np.ndarray] = []
+    X_fit_parts: list[np.ndarray] = []
+    y_fit_parts: list[np.ndarray] = []
+    X_eval_parts: list[np.ndarray] = []
+    y_eval_parts: list[np.ndarray] = []
 
-    for name, motif, strand, center_offset, cls_id in SITE_SPECS:
+    def append_class(items: list[tuple[int, np.ndarray]], cls_id: int) -> None:
+        total = sum(len(c) for _, c in items)
+        if total == 0:
+            return
+        fit_idx, eval_idx = split_fit_eval(total, rng, fit_samples, max_samples)
+        s_ids = np.concatenate([np.full(len(c), s, dtype=np.int8) for s, c in items])
+        coords = np.concatenate([c for _, c in items])
+
+        def gather(idxs: np.ndarray) -> np.ndarray:
+            sel_s = s_ids[idxs]
+            sel_c = coords[idxs]
+            parts = []
+            for s_idx, tx in enumerate(tx_seqs):
+                m = sel_s == s_idx
+                if m.any():
+                    parts.append(extract_sym30(tx, sel_c[m]))
+            return np.concatenate(parts, axis=0) if parts else np.empty((0, 30), dtype=np.float32)
+
+        Xf = gather(fit_idx)
+        Xe = gather(eval_idx)
+        if len(Xf):
+            X_fit_parts.append(Xf)
+            y_fit_parts.append(np.full(len(Xf), cls_id, dtype=np.int8))
+        if len(Xe):
+            X_eval_parts.append(Xe)
+            y_eval_parts.append(np.full(len(Xe), cls_id, dtype=np.int8))
+
+    for name, motif, center_offset, pos_cls_id, neg_cls_id in SITE_SPECS:
         motif_bytes = motif.encode("ascii")
         table = LUT[np.frombuffer(motif_bytes, dtype=np.uint8)][None, :]
         lengths = np.array([len(motif_bytes)], dtype=np.int64)
-        centers = np.flatnonzero(_motif_mask(seq, table, lengths)) + center_offset
 
-        is_pos = pos_masks[name][centers]
-        is_neg = gene_masks[strand][centers] & ~is_pos
+        pos_items: list[tuple[int, np.ndarray]] = []
+        neg_items: list[tuple[int, np.ndarray]] = []
+        for s_idx, tx in enumerate(tx_seqs):
+            centers = np.flatnonzero(_motif_mask(tx, table, lengths)) + center_offset
+            is_pos = pos_masks[name][s_idx][centers]
+            is_neg = gene_masks[s_idx][centers] & ~is_pos
+            pos_items.append((s_idx, centers[is_pos]))
+            neg_items.append((s_idx, centers[is_neg]))
 
-        pos_c = centers[is_pos]
-        neg_c = centers[is_neg]
-        if len(pos_c) > max_samples:
-            pos_c = rng.choice(pos_c, size=max_samples, replace=False)
-        if len(neg_c) > max_samples:
-            neg_c = rng.choice(neg_c, size=max_samples, replace=False)
-        if len(pos_c):
-            coord_parts.append(pos_c)
-            label_parts.append(np.full(len(pos_c), cls_id, dtype=np.int8))
-        if len(neg_c):
-            coord_parts.append(neg_c)
-            label_parts.append(np.zeros(len(neg_c), dtype=np.int8))
+        append_class(pos_items, pos_cls_id)
+        append_class(neg_items, neg_cls_id)
 
-    coords = np.concatenate(coord_parts)
-    y = np.concatenate(label_parts)
-    X = extract_sym30_forward(seq, coords)
-    return X, y
+    return (
+        np.concatenate(X_fit_parts, axis=0),
+        np.concatenate(y_fit_parts),
+        np.concatenate(X_eval_parts, axis=0),
+        np.concatenate(y_eval_parts),
+    )
 
 
 def plot_species(
     datasets: Sequence[tuple[str, str, str, str]],
     output: Path,
     max_samples: int = MAX_SAMPLES,
+    fit_samples: int = FIT_SAMPLES,
 ) -> None:
     fig, axes = plt.subplots(2, 3, figsize=(16, 10.5), facecolor="white", dpi=220)
     flat_axes = axes.ravel()
 
     for idx, (key, disp, fasta, gff) in enumerate(datasets):
         ax = flat_axes[idx]
-        X, y = load_5class_dataset(Path(fasta), Path(gff), max_samples=max_samples, seed=SEED)
-        X_s = StandardScaler().fit_transform(X)
-
-        lda = LinearDiscriminantAnalysis(
-            n_components=2,
-            priors=[0.2, 0.2, 0.2, 0.2, 0.2],
+        X_fit, y_fit, X_eval, y_eval = load_4class_dataset(
+            Path(fasta),
+            Path(gff),
+            max_samples=max_samples,
+            fit_samples=fit_samples,
+            seed=SEED,
         )
-        emb = lda.fit_transform(X_s, y)
-        acc = float(accuracy_score(y, lda.predict(X_s)))
-        sil = float(silhouette_score(emb, y, sample_size=min(5000, len(y)), random_state=SEED))
-        var = lda.explained_variance_ratio_
-        n_pos = int((y > 0).sum())
-        n_neg = int((y == 0).sum())
+        scaler = StandardScaler()
+        X_fit_s = scaler.fit_transform(X_fit)
+        X_eval_s = scaler.transform(X_eval)
+
+        lda = LinearDiscriminantAnalysis(n_components=2)
+        lda.fit(X_fit_s, y_fit)
+        emb = np.asarray(lda.transform(X_eval_s))
+        evr = lda.explained_variance_ratio_
+        n_pos = int((y_eval >= 2).sum())
+        n_neg = int((y_eval < 2).sum())
         print(
-            f"{key}: n={len(y):,} (pos={n_pos:,}, neg={n_neg:,}), "
-            f"LD1={var[0]*100:.1f}%, LD2={var[1]*100:.1f}%, "
-            f"acc={acc*100:.1f}%, sil={sil:.3f}"
+            f"{key}: fit={len(y_fit):,}, eval={len(y_eval):,} (pos={n_pos:,}, neg={n_neg:,}), "
+            f"evr=({evr[0]:.3f}, {evr[1]:.3f})"
         )
 
         ax.set_facecolor("white")
         for cls_id, _label, color, marker, zo, alpha, pt_s in CLASS_STYLES:
-            sel = y == cls_id
+            sel = y_eval == cls_id
             if sel.any():
                 ax.scatter(
                     emb[sel, 0],
                     emb[sel, 1],
-                    c=color,
+                    facecolors=to_rgba(color, 0.24),
                     marker=marker,
                     s=pt_s,
-                    alpha=alpha,
-                    linewidths=0,
+                    edgecolors=to_rgba(color, 0.9),
+                    linewidths=1.3,
                     zorder=zo,
-                    rasterized=True,
                 )
-        ax.set_title(f"{disp}  (sil={sil:.3f})", fontsize=11, fontstyle="italic", color="#000000")
+        ax.set_title(disp, fontsize=11, fontstyle="italic", color="#000000")
+        ax.set_xlabel(f"LD1 ({evr[0] * 100:.1f}%)", fontsize=9)
+        ax.set_ylabel(f"LD2 ({evr[1] * 100:.1f}%)", fontsize=9)
         ax.set_xticks([])
         ax.set_yticks([])
 
     legend_ax = flat_axes[len(datasets)]
     legend_ax.axis("off")
     handles = [
-        Line2D([], [], marker=marker, linestyle="", markersize=8, color=color, label=label)
+        Line2D(
+            [],
+            [],
+            marker=marker,
+            linestyle="",
+            markersize=9,
+            markerfacecolor=to_rgba(color, 0.24),
+            markeredgecolor=to_rgba(color, 0.9),
+            markeredgewidth=1.3,
+            label=label,
+        )
         for _cls, label, color, marker, _zo, _a, _s in CLASS_STYLES
     ]
     legend_ax.legend(handles=handles, loc="center", frameon=False, fontsize=12)
@@ -266,11 +333,12 @@ def plot_species(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", type=Path, default=Path("lda_ss_5class"))
+    parser.add_argument("--output", type=Path, default=Path("lda_ss_4class"))
     parser.add_argument("--max-samples", type=int, default=MAX_SAMPLES)
+    parser.add_argument("--fit-samples", type=int, default=FIT_SAMPLES)
     args = parser.parse_args()
 
-    plot_species(DATASETS, args.output, max_samples=args.max_samples)
+    plot_species(DATASETS, args.output, max_samples=args.max_samples, fit_samples=args.fit_samples)
     return 0
 
 
