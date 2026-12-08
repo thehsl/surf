@@ -18,41 +18,12 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
+from cwt import LUT, build_kernel
 from numpy.typing import NDArray
 
 plt.rcParams["svg.fonttype"] = "none"
 
-LUT = np.full(256, 4, dtype=np.uint8)
-for _code, _value in zip(b"ACGTacgt", (0, 1, 2, 3, 0, 1, 2, 3), strict=True):
-    LUT[_code] = _value
-
-W0 = 6.0
-MORLET_LIMIT = 8.0
-DEFAULT_PERIODS: tuple[float, ...] = (3.0, 4.0)
-NODES = np.array(
-    [
-        0.09501250983763744,
-        0.2816035507792589,
-        0.4580167776572274,
-        0.6178762444026438,
-        0.7554044083550030,
-        0.8656312023878318,
-        0.9445750230732324,
-        0.9894009349916499,
-    ]
-)
-WEIGHTS = np.array(
-    [
-        0.1894506104550685,
-        0.1826034150449236,
-        0.1691565193950025,
-        0.1495959888165767,
-        0.1246289712555339,
-        0.0951585116824928,
-        0.0622535239386479,
-        0.0271524594117541,
-    ]
-)
+DEFAULT_PERIODS: tuple[float, ...] = (3.0, 2.0)
 
 LOW_INTRON_MAPPING = np.array(
     [1.0j, -1.0j, -1.0, 1.0, 0.0j],
@@ -60,57 +31,17 @@ LOW_INTRON_MAPPING = np.array(
 )
 
 SPECIES: tuple[tuple[str, str], ...] = (
-    ("arabidopsis", "A. thaliana"),
-    ("rice", "O. sativa"),
-    ("celegans", "C. elegans"),
-    ("fly", "D. melanogaster"),
-    ("human", "H. sapiens"),
+    ("arabidopsis", "At"),
+    ("rice", "Os"),
+    ("celegans", "Ce"),
+    ("fly", "Dm"),
+    ("human", "Hs"),
 )
 
-EXON_COLOR = "#de600f"
-INTRON_COLOR = "#339cd1"
-INTERGENIC_COLOR = "#787d87"
+EXON_COLOR = "#3393c4"
+INTRON_COLOR = "#238d43"
+INTERGENIC_COLOR = "#c72168"
 GRID_COLOR = "#888888"
-
-
-def morlet_integral(lower: float, upper: float, w0: float = W0) -> complex:
-    lower, upper = max(lower, -MORLET_LIMIT), min(upper, MORLET_LIMIT)
-    if lower >= upper:
-        return 0.0
-    squared = w0 * w0
-    norm_squared = -math.expm1(-squared) + 2.0 * math.exp(-0.75 * squared) * math.expm1(
-        -0.25 * squared
-    )
-    norm = 1.0 / math.sqrt(math.sqrt(math.pi) * norm_squared)
-    correction = math.exp(-0.5 * squared)
-    segments = math.ceil((upper - lower) * 2.0)
-    step = (upper - lower) / segments
-    integral = 0.0
-    for segment in range(segments):
-        middle = lower + (segment + 0.5) * step
-        left = middle - NODES * step / 2.0
-        right = middle + NODES * step / 2.0
-        integral += (
-            WEIGHTS
-            * (step / 2.0)
-            * (
-                np.exp(-0.5 * left**2) * (np.exp(-1j * w0 * left) - correction)
-                + np.exp(-0.5 * right**2) * (np.exp(-1j * w0 * right) - correction)
-            )
-        ).sum()
-    return norm * integral
-
-
-def build_kernel(period: float, w0: float = W0) -> NDArray[np.complex128]:
-    dilation = period * w0 / (2.0 * math.pi)
-    natural = math.ceil(MORLET_LIMIT * dilation + 0.5)
-    kernel = np.zeros(2 * natural + 1, dtype=np.complex128)
-    for tap in range(len(kernel)):
-        displacement = tap - natural
-        kernel[tap] = math.sqrt(dilation) * morlet_integral(
-            (displacement - 0.5) / dilation, (displacement + 0.5) / dilation, w0
-        )
-    return kernel
 
 
 def iter_fasta(path: Path) -> Iterator[tuple[str, NDArray[np.uint8]]]:
@@ -414,11 +345,11 @@ def plot_bars(
     ]
 
     n_panels = len(periods)
-    fig_w = 7.6 if n_panels == 1 else 7.2 * n_panels
+    fig_w = 3.2 * n_panels + 0.6
     fig, axes = plt.subplots(
         1,
         n_panels,
-        figsize=(fig_w, 4.2),
+        figsize=(fig_w, 5.8),
         sharey=True,
         dpi=180,
         facecolor="white",
@@ -426,50 +357,77 @@ def plot_bars(
     )
     axes_flat = axes[0]
 
-    y_max = max(
+    x_max = max(
         float(r[key])
         for grp in panel_rows
         for r in grp
         for key in ("exon_mean_energy", "intron_mean_energy", "intergenic_mean_energy")
     )
-    y_hi = math.ceil((y_max + 0.03) * 10.0) / 10.0
-    if y_hi <= 1.0 and y_hi > 0.8:
-        y_hi = 1.0
-    yticks = np.round(np.arange(0.0, y_hi + 1e-9, 0.2), 2)
+    x_hi = math.ceil((x_max + 0.03) * 10.0) / 10.0
+    if x_hi <= 1.0 and x_hi > 0.8:
+        x_hi = 1.0
+    xticks = np.round(np.arange(0.0, x_hi + 1e-9, 0.2), 2)
+    species_labels = dict(SPECIES)
 
-    bar_w = 0.24
+    bar_h = 0.24
     for idx, (ax, grp) in enumerate(zip(axes_flat, panel_rows, strict=True)):
-        x = np.arange(len(grp), dtype=np.float64)
-        labels = [str(r["display_name"]) for r in grp]
+        y = np.arange(len(grp), dtype=np.float64)
+        labels = [species_labels.get(str(r["species"]), str(r["display_name"])) for r in grp]
         exon_vals = np.array([float(r["exon_mean_energy"]) for r in grp])
         intron_vals = np.array([float(r["intron_mean_energy"]) for r in grp])
         inter_vals = np.array([float(r["intergenic_mean_energy"]) for r in grp])
 
         ax.set_facecolor("white")
-        ax.bar(x - bar_w, exon_vals, width=bar_w, color=EXON_COLOR, zorder=3)
-        ax.bar(x, intron_vals, width=bar_w, color=INTRON_COLOR, zorder=3)
-        ax.bar(x + bar_w, inter_vals, width=bar_w, color=INTERGENIC_COLOR, zorder=3)
+        ax.barh(
+            y - bar_h,
+            exon_vals,
+            height=bar_h,
+            color=EXON_COLOR,
+            edgecolor="#000000",
+            linewidth=1.0,
+            zorder=3,
+        )
+        ax.barh(
+            y,
+            intron_vals,
+            height=bar_h,
+            color=INTRON_COLOR,
+            edgecolor="#000000",
+            linewidth=1.0,
+            zorder=3,
+        )
+        ax.barh(
+            y + bar_h,
+            inter_vals,
+            height=bar_h,
+            color=INTERGENIC_COLOR,
+            edgecolor="#000000",
+            linewidth=1.0,
+            zorder=3,
+        )
 
-        ax.set_ylim(0.0, y_hi)
-        ax.set_yticks(yticks)
-        if idx == 0:
-            ax.tick_params(axis="y", labelsize=9.5, colors="#000000")
+        ax.set_xlim(x_hi + 0.05, 0.0)
+        ax.set_xticks(xticks)
+        ax.set_xticklabels([f"{v:.1f}" for v in xticks], fontsize=10.0, color="#000000")
+        ax.tick_params(axis="x", length=3, colors="#000000", pad=4)
+
+        ax.set_yticks(y)
+        ax.yaxis.tick_right()
+        if idx == n_panels - 1:
+            ax.set_yticklabels(labels, fontsize=11.0, color="#000000", fontstyle="italic")
+            ax.tick_params(axis="y", length=0, pad=6, labelright=True, labelleft=False)
         else:
-            ax.tick_params(axis="y", length=0)
+            ax.tick_params(axis="y", length=0, labelright=False, labelleft=False)
 
-        ax.set_xticks(x)
-        ax.set_xticklabels(labels, fontsize=9.0, color="#000000", fontstyle="italic")
-        ax.tick_params(axis="x", length=0, pad=6)
-
-        ax.grid(axis="y", color=GRID_COLOR, alpha=0.2, linewidth=0.6, zorder=1)
-        ax.set_axisbelow(True)
         ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-        ax.spines["left"].set_color("#000000")
+        ax.spines["left"].set_visible(False)
+        ax.spines["right"].set_color("#000000")
+        ax.spines["right"].set_linewidth(1.1)
         ax.spines["bottom"].set_color("#000000")
+        ax.spines["bottom"].set_linewidth(1.1)
 
     if n_panels > 1:
-        fig.subplots_adjust(wspace=0.10)
+        fig.subplots_adjust(wspace=0.18)
 
     output_svg.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_svg, format="svg", facecolor="white", bbox_inches="tight")
@@ -519,7 +477,7 @@ def main() -> int:
     parser.add_argument(
         "--output-png",
         type=Path,
-        default=Path("whole_genome_region_energy.png"),
+        default=None,
     )
     args = parser.parse_args()
 

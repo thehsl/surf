@@ -193,7 +193,7 @@ def write_gtf(transcripts: list[Transcript], path: Path) -> None:
             spans = transcript.spans.get("CDS") or transcript.spans.get("exon")
             if not spans:
                 continue
-            gid = transcript.gid.replace('"', "")
+            gid = transcript.gid.replace('"', "").replace(";", "_")
             for start, end in spans:
                 handle.write(
                     f"{transcript.seqid}\t.\texon\t{start}\t{end}\t.\t"

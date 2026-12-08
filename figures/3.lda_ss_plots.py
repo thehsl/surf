@@ -13,6 +13,8 @@ import matplotlib
 matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
+
+plt.rcParams["svg.fonttype"] = "none"
 import numpy as np
 from cwt import COMPLEMENT, LUT, MAPPINGS, W0, _motif_mask, build_kernel, open_text, read_fasta
 from matplotlib.colors import to_rgba
@@ -29,9 +31,8 @@ BATCH_SIZE = 50_000
 DATASETS: tuple[tuple[str, str, str, str], ...] = (
     ("arabidopsis", "A. thaliana", "data/truth.arabidopsis.chr5.fasta", "data/truth.arabidopsis.chr5.gff3"),
     ("rice", "O. sativa", "data/truth.rice.chr5.fasta", "data/truth.rice.chr5.gff3"),
-    ("celegans", "C. elegans", "data/truth.elegans.chrI.fasta", "data/truth.elegans.chrI.gff3"),
+    ("fly", "D. melanogaster", "data/whole_genome/fly.fasta", "data/whole_genome/fly.gff3"),
     ("human", "H. sapiens", "data/truth.human.chr21.fasta", "data/truth.human.chr21.gff3"),
-    ("mouse", "M. musculus", "data/truth.mouse.chr19.fasta", "data/truth.mouse.chr19.gff3"),
 )
 
 SITE_SPECS: tuple[tuple[str, str, int, int, int], ...] = (
@@ -259,7 +260,7 @@ def plot_species(
     max_samples: int = MAX_SAMPLES,
     fit_samples: int = FIT_SAMPLES,
 ) -> None:
-    fig, axes = plt.subplots(2, 3, figsize=(16, 10.5), facecolor="white", dpi=220)
+    fig, axes = plt.subplots(2, 2, figsize=(11.5, 10.5), facecolor="white", dpi=220)
     flat_axes = axes.ravel()
 
     for idx, (key, disp, fasta, gff) in enumerate(datasets):
@@ -306,8 +307,6 @@ def plot_species(
         ax.set_xticks([])
         ax.set_yticks([])
 
-    legend_ax = flat_axes[len(datasets)]
-    legend_ax.axis("off")
     handles = [
         Line2D(
             [],
@@ -322,12 +321,22 @@ def plot_species(
         )
         for _cls, label, color, marker, _zo, _a, _s in CLASS_STYLES
     ]
-    legend_ax.legend(handles=handles, loc="center", frameon=False, fontsize=12)
+    fig.legend(
+        handles=handles,
+        loc="lower center",
+        ncol=len(CLASS_STYLES),
+        frameon=False,
+        fontsize=12,
+        bbox_to_anchor=(0.5, 0.0),
+    )
 
-    fig.tight_layout(pad=0.8)
+    fig.tight_layout(pad=0.8, rect=(0.0, 0.04, 1.0, 1.0))
+    out_svg = output.with_suffix(".svg")
     out_png = output.with_suffix(".png")
+    fig.savefig(out_svg, format="svg", facecolor="white", bbox_inches="tight")
     fig.savefig(out_png, dpi=220, facecolor="white", bbox_inches="tight")
     plt.close(fig)
+    print(f"wrote {out_svg}")
     print(f"wrote {out_png}")
 
 
