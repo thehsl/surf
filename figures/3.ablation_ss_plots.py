@@ -15,7 +15,19 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.colors import to_rgba
 import numpy as np
-from cwt import COMPLEMENT, LUT, MAPPINGS, W0, _motif_mask, build_kernel, open_text, read_fasta
+from cwt import (
+    COMPLEMENT,
+    HAAR_HALF_WIDTHS,
+    LUT,
+    MAPPINGS,
+    MORLET_PERIODS,
+    W0,
+    _motif_mask,
+    build_haar_kernel,
+    build_kernel,
+    open_text,
+    read_fasta,
+)
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.preprocessing import StandardScaler
@@ -25,9 +37,12 @@ plt.rcParams["svg.fonttype"] = "none"
 SEED = 0
 FIT_SAMPLES = 5000
 EVAL_SAMPLES = 5000
-PERIODS: tuple[float, ...] = (2.0, 3.0, 4.0, 5.0, 6.0)
 INDEP_MAPS = (0, 2, 4)
 BATCH_SIZE = 50_000
+N_MORLET = len(MORLET_PERIODS)
+N_HAAR = len(HAAR_HALF_WIDTHS)
+N_KERNELS = N_MORLET + N_HAAR
+FEAT_DIM = N_KERNELS * 6
 
 DATASETS: tuple[tuple[str, str, str, str, str], ...] = (
     ("arabidopsis", "At", "data/whole_genome/arabidopsis.fasta", "data/whole_genome/arabidopsis.gff3", "#de600f"),
@@ -42,21 +57,26 @@ SITE_SPECS: tuple[tuple[str, str, str, int], ...] = (
 )
 
 
-def _without_period(drop_idx: int | None) -> list[int]:
+def _without_kernels(drop_idxs: set[int]) -> list[int]:
     cols: list[int] = []
-    for ki in range(len(PERIODS)):
-        if ki != drop_idx:
+    for ki in range(N_KERNELS):
+        if ki not in drop_idxs:
             cols.extend(range(ki * 6, (ki + 1) * 6))
     return cols
 
 
 ABLATION_GROUPS: tuple[tuple[str, list[int]], ...] = (
-    ("-2 bp", _without_period(0)),
-    ("-3 bp", _without_period(1)),
-    ("-4 bp", _without_period(2)),
-    ("-5 bp", _without_period(3)),
-    ("-6 bp", _without_period(4)),
-    ("-0", _without_period(None)),
+    *(
+        (f"-M{int(p)}", _without_kernels({i}))
+        for i, p in enumerate(MORLET_PERIODS)
+    ),
+    *(
+        (f"-H{h}", _without_kernels({N_MORLET + i}))
+        for i, h in enumerate(HAAR_HALF_WIDTHS)
+    ),
+    ("-Morlet", _without_kernels(set(range(N_MORLET)))),
+    ("-Haar", _without_kernels(set(range(N_MORLET, N_KERNELS)))),
+    ("Full", _without_kernels(set())),
 )
 
 
@@ -127,12 +147,14 @@ def build_tx_masks(
     return pos_masks, gene_masks
 
 
-def extract_sym30(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
-    d = len(PERIODS) * 6
+def extract_cwt60(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    d = FEAT_DIM
     if len(positions) == 0:
         return np.empty((0, d), dtype=np.float32)
 
-    kernels = [build_kernel(p, W0) for p in PERIODS]
+    kernels = [build_kernel(p, W0) for p in MORLET_PERIODS] + [
+        build_haar_kernel(h) for h in HAAR_HALF_WIDTHS
+    ]
     radii = [len(k) // 2 for k in kernels]
     maps3 = MAPPINGS[:, INDEP_MAPS]
 
@@ -234,11 +256,11 @@ def load_binary_site_datasets(
                         m = m_ct & (sel_s == s_idx)
                         if m.any():
                             tx = seq_fwd if s_idx == 0 else COMPLEMENT[seq_fwd[::-1]]
-                            parts.append(extract_sym30(tx, sel_c[m]))
+                            parts.append(extract_cwt60(tx, sel_c[m]))
                 return (
                     np.concatenate(parts, axis=0)
                     if parts
-                    else np.empty((0, len(PERIODS) * 6), dtype=np.float32)
+                    else np.empty((0, FEAT_DIM), dtype=np.float32)
                 )
 
             return gather(fit_idx), gather(eval_idx)
@@ -290,7 +312,7 @@ def plot_ablation(
                 row_str.append(f"{g_name}={auc:.4f}")
             print(f"{key:<12} {site_key}: " + "  ".join(row_str))
 
-    fig, axes = plt.subplots(1, 2, figsize=(11.2, 4.3), sharey=True, facecolor="white", dpi=220)
+    fig, axes = plt.subplots(1, 2, figsize=(15.5, 4.5), sharey=True, facecolor="white", dpi=220)
     x = np.arange(n_grp, dtype=np.float64)
     bar_w = 0.18
     offsets = (np.arange(n_sp) - (n_sp - 1) / 2.0) * bar_w
@@ -310,11 +332,11 @@ def plot_ablation(
                 label=rf"$\it{{{code}}}$",
                 zorder=3,
             )
-        ax.set_ylim(0.70, 1.00)
-        ax.set_yticks([0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00])
+        ax.set_ylim(0.80, 1.00)
+        ax.set_yticks([0.80, 0.85, 0.90, 0.95, 1.00])
         ax.tick_params(axis="y", labelsize=10, colors="#000000")
         ax.set_xticks(x)
-        ax.set_xticklabels([g[0] for g in ABLATION_GROUPS], fontsize=9.5, color="#000000")
+        ax.set_xticklabels([g[0] for g in ABLATION_GROUPS], fontsize=8.5, color="#000000", rotation=30, ha="right")
         ax.tick_params(axis="x", length=0, pad=6)
         ax.set_title(title, fontsize=12, color="#000000", pad=8)
         if ax_idx == 0:
@@ -345,6 +367,61 @@ def plot_ablation(
     plt.close(fig)
     print(f"wrote {out_svg}")
     print(f"wrote {out_png}")
+
+    delta_groups = ABLATION_GROUPS[:-1]
+    x_d = np.arange(len(delta_groups), dtype=np.float64)
+    fig, axes = plt.subplots(1, 2, figsize=(15.0, 4.5), sharey=False, facecolor="white", dpi=220)
+    for ax_idx, (ax, (site_key, title, _motif, _off)) in enumerate(
+        zip(axes, SITE_SPECS, strict=True)
+    ):
+        ax.set_facecolor("white")
+        deltas = aucs[site_key][:, :-1] - aucs[site_key][:, -1:]
+        for sp_idx, (_key, code, _fa, _gff, color) in enumerate(datasets):
+            ax.bar(
+                x_d + offsets[sp_idx],
+                deltas[sp_idx],
+                width=bar_w,
+                facecolor=to_rgba(color, 0.24),
+                edgecolor=color,
+                linewidth=1.1,
+                label=rf"$\it{{{code}}}$",
+                zorder=3,
+            )
+        ax.axhline(0.0, color="#000000", lw=0.9, zorder=2)
+        ax.set_ylim(-0.042, 0.004) if site_key == "GT" else ax.set_ylim(-0.16, 0.01)
+        ax.tick_params(axis="y", labelsize=10, colors="#000000")
+        ax.set_xticks(x_d)
+        ax.set_xticklabels(
+            [g[0] for g in delta_groups], fontsize=8.5, color="#000000", rotation=30, ha="right"
+        )
+        ax.tick_params(axis="x", length=0, pad=6)
+        ax.set_title(title, fontsize=12, color="#000000", pad=8)
+        if ax_idx == 0:
+            ax.set_ylabel(r"$\Delta$AUROC (vs. Full)", fontsize=11, color="#000000")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color("#000000")
+        ax.spines["bottom"].set_color("#000000")
+        ax.grid(axis="y", color="#888888", alpha=0.2, lw=0.6, zorder=1)
+        ax.set_axisbelow(True)
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        ncol=n_sp,
+        frameon=False,
+        fontsize=11,
+        bbox_to_anchor=(0.5, 1.03),
+    )
+    fig.tight_layout(pad=1.0, rect=(0.0, 0.0, 1.0, 0.94))
+    delta_out = output.with_name(f"{output.stem}_delta")
+    fig.savefig(delta_out.with_suffix(".svg"), format="svg", facecolor="white", bbox_inches="tight")
+    fig.savefig(delta_out.with_suffix(".png"), dpi=220, facecolor="white", bbox_inches="tight")
+    plt.close(fig)
+    print(f"wrote {delta_out.with_suffix('.svg')}")
+    print(f"wrote {delta_out.with_suffix('.png')}")
 
 
 def main() -> int:

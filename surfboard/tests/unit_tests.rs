@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use surfboard::annotate::build_output_records;
 use surfboard::chains::{correct_transcripts, valid_orf};
-use surfboard::cwt::{CwtKernels, PERIODS, W0, build_kernel, morlet_integral};
+use surfboard::cwt::{CwtKernels, MORLET_PERIODS, W0, build_morlet_kernel, morlet_integral};
 use surfboard::gff3::{Transcript, merge, parse_attributes, parse_gff3, write_gff3};
 use surfboard::logreg::{SiteFeatures, compute_mean_inv_std, fit_and_decision_function};
 use surfboard::seq::{
@@ -90,8 +90,8 @@ fn test_gff3_parse_merge_and_attributes() {
 
 #[test]
 fn test_cwt_kernel_and_features() {
-    let k2 = build_kernel(PERIODS[0], W0, None);
-    let k3 = build_kernel(PERIODS[1], W0, None);
+    let k2 = build_morlet_kernel(MORLET_PERIODS[0], W0, None);
+    let k3 = build_morlet_kernel(MORLET_PERIODS[1], W0, None);
     assert_eq!(k2.len(), 33);
     assert_eq!(k3.len(), 49);
 

@@ -18,7 +18,7 @@ from typing import Any, Literal
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
-from cwt import build_kernel, next_fast_len, open_text, read_fasta
+from cwt import build_haar_kernel, build_kernel, next_fast_len, open_text, read_fasta
 from matplotlib.patches import Rectangle
 from numpy.typing import NDArray
 
@@ -229,10 +229,16 @@ class CwtMatrix:
         target_dir: Path,
         chunk: int,
         threads: int,
+        wavelet: str = "morlet",
     ) -> CwtMatrix:
-        if not periods or any(not math.isfinite(p) or p < 2 for p in periods):
-            raise ValueError("CWT periods must be at least 2 bp")
-        kernels = [build_kernel(period) for period in periods]
+        if not periods or any(not math.isfinite(p) or p < 1 for p in periods):
+            raise ValueError("CWT scales must be positive finite numbers")
+        if wavelet == "haar":
+            kernels = [build_haar_kernel(int(round(hw))) for hw in periods]
+        else:
+            if any(p < 2 for p in periods):
+                raise ValueError("Morlet CWT periods must be at least 2 bp")
+            kernels = [build_kernel(period) for period in periods]
         radii = [len(kernel) // 2 for kernel in kernels]
         max_radius = max(radii)
         effective_chunk = min(chunk, max(c.length for c in contigs.values()))
@@ -825,7 +831,7 @@ def _render_abs(
         )
         figure.colorbar(image, ax=image_axis, pad=0.01)
         image_axis.set(
-            title="Surf CWT energy",
+            title=f"Surf CWT energy ({widths[scale_index]:g} bp)",
             ylabel="Interval rank" if scale_index == 0 else "",
             ylim=extent[2:],
         )
@@ -1178,7 +1184,14 @@ def run(args: argparse.Namespace) -> None:
                 plot_codes = codes
             print(f"Plotting {', '.join(plot_group)}", file=sys.stderr, flush=True)
             cwt = CwtMatrix.compute(
-                plot_codes, contigs, periods, base, target_dir, args.chunk, args.threads
+                plot_codes,
+                contigs,
+                periods,
+                base,
+                target_dir,
+                args.chunk,
+                args.threads,
+                wavelet=args.wavelet,
             )
             try:
                 tasks.extend(
@@ -1246,6 +1259,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-f", "--flank", type=nonnegative_int, default=10)
     parser.add_argument("--pixels", type=positive_int, default=1600)
     parser.add_argument("--periods", nargs="+", type=float, default=PERIODS)
+    parser.add_argument(
+        "--wavelet",
+        choices=("morlet", "haar"),
+        default="morlet",
+    )
     parser.add_argument("--dpi", type=positive_int, default=330)
     parser.add_argument(
         "--mapping",

@@ -14,7 +14,19 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
-from cwt import COMPLEMENT, LUT, MAPPINGS, W0, _motif_mask, build_kernel, open_text, read_fasta
+from cwt import (
+    COMPLEMENT,
+    HAAR_HALF_WIDTHS,
+    LUT,
+    MAPPINGS,
+    MORLET_PERIODS,
+    W0,
+    _motif_mask,
+    build_haar_kernel,
+    build_kernel,
+    open_text,
+    read_fasta,
+)
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score, roc_curve
 from sklearn.preprocessing import StandardScaler
@@ -24,9 +36,9 @@ plt.rcParams["svg.fonttype"] = "none"
 SEED = 0
 FIT_SAMPLES = 5000
 EVAL_SAMPLES = 5000
-PERIODS: tuple[float, ...] = (2.0, 3.0, 4.0, 5.0, 6.0)
 INDEP_MAPS = (0, 2, 4)
 BATCH_SIZE = 50_000
+FEAT_DIM = (len(MORLET_PERIODS) + len(HAAR_HALF_WIDTHS)) * 6
 
 DATASETS: tuple[tuple[str, str, str, str, str], ...] = (
     ("arabidopsis", "A. thaliana", "data/whole_genome/arabidopsis.fasta", "data/whole_genome/arabidopsis.gff3", "#de600f"),
@@ -108,12 +120,14 @@ def build_tx_masks(
     return pos_masks, gene_masks
 
 
-def extract_sym30(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
-    d = len(PERIODS) * 6
+def extract_cwt60(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    d = FEAT_DIM
     if len(positions) == 0:
         return np.empty((0, d), dtype=np.float32)
 
-    kernels = [build_kernel(p, W0) for p in PERIODS]
+    kernels = [build_kernel(p, W0) for p in MORLET_PERIODS] + [
+        build_haar_kernel(h) for h in HAAR_HALF_WIDTHS
+    ]
     radii = [len(k) // 2 for k in kernels]
     maps3 = MAPPINGS[:, INDEP_MAPS]
 
@@ -215,11 +229,11 @@ def load_binary_site_datasets(
                         m = m_ct & (sel_s == s_idx)
                         if m.any():
                             tx = seq_fwd if s_idx == 0 else COMPLEMENT[seq_fwd[::-1]]
-                            parts.append(extract_sym30(tx, sel_c[m]))
+                            parts.append(extract_cwt60(tx, sel_c[m]))
                 return (
                     np.concatenate(parts, axis=0)
                     if parts
-                    else np.empty((0, len(PERIODS) * 6), dtype=np.float32)
+                    else np.empty((0, FEAT_DIM), dtype=np.float32)
                 )
 
             return gather(fit_idx), gather(eval_idx)

@@ -15,7 +15,7 @@ import matplotlib.pyplot as plt
 
 plt.rcParams["svg.fonttype"] = "none"
 import numpy as np
-from cwt import LUT, MORLET_LIMIT, W0, build_kernel
+from cwt import LUT, MORLET_LIMIT, W0, build_haar_kernel, build_kernel
 from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
@@ -61,6 +61,18 @@ def continuous_morlet(t: np.ndarray, period: float, w0: float = W0) -> np.ndarra
     correction = math.exp(-0.5 * squared)
     psi = norm * np.exp(-0.5 * u * u) * (np.exp(-1j * w0 * u) - correction)
     return np.where(np.abs(u) <= MORLET_LIMIT, psi / math.sqrt(dilation), 0.0 + 0.0j)
+
+
+def continuous_haar(t: np.ndarray, half_width: int, kernel: np.ndarray) -> np.ndarray:
+    h = float(half_width)
+    re = np.where((t > -h) & (t < 0.0), 1.0, np.where((t > 0.0) & (t < h), -1.0, 0.0))
+    eps = 0.25
+    im = (1.0 / (2.0 * math.pi)) * np.log(
+        ((t - h) ** 2 + eps * eps) * ((t + h) ** 2 + eps * eps) / ((t * t + eps * eps) ** 2)
+    )
+    psi = re + 1j * im
+    norm_scale = float(np.max(np.abs(kernel.real))) / max(float(np.max(np.abs(re))), 1e-12)
+    return psi * norm_scale
 
 
 def compute_convolution_energy(
@@ -168,20 +180,10 @@ def draw_wavelet_overlay(
     period: float,
     w0: float,
     kernel: np.ndarray,
+    wavelet: str = "morlet",
 ) -> None:
     x_center = float(x[center_idx])
     radius = len(kernel) // 2
-
-    t_cont = np.linspace(-half_span, half_span, 2000)
-    psi_cont = continuous_morlet(-(t_cont - x_center), period, w0)
-    ax.plot(
-        t_cont,
-        psi_cont.real,
-        psi_cont.imag,
-        color=WAVELET_COLOR,
-        lw=2.0,
-        zorder=10,
-    )
 
     tap_x: list[float] = []
     tap_re: list[float] = []
@@ -194,6 +196,20 @@ def draw_wavelet_overlay(
             tap_re.append(float(kv.real))
             tap_im.append(float(kv.imag))
 
+    t_cont = np.linspace(-half_span, half_span, 2000)
+    psi_cont = (
+        continuous_haar(-(t_cont - x_center), int(round(period)), kernel)
+        if wavelet == "haar"
+        else continuous_morlet(-(t_cont - x_center), period, w0)
+    )
+    ax.plot(
+        t_cont,
+        psi_cont.real,
+        psi_cont.imag,
+        color=WAVELET_COLOR,
+        lw=2.0,
+        zorder=10,
+    )
     ax.plot(
         tap_x,
         tap_re,
@@ -239,6 +255,7 @@ def plot_genome_signal_conv(
     positions: Sequence[int],
     output: Path,
     dpi: int,
+    wavelet: str = "morlet",
 ) -> None:
     seq, codes = encode_sequence(sequence)
     n = len(seq)
@@ -252,7 +269,7 @@ def plot_genome_signal_conv(
             )
 
     sig = LOW_INTRON_MAPPING[codes]
-    kernel = build_kernel(period, w0)
+    kernel = build_haar_kernel(int(round(period))) if wavelet == "haar" else build_kernel(period, w0)
     conv, energy = compute_convolution_energy(sig, kernel)
 
     x = np.arange(n, dtype=np.float64) - (n - 1) / 2.0
@@ -266,7 +283,7 @@ def plot_genome_signal_conv(
         ax3d = fig.add_subplot(len(indices), 1, snapshot, projection="3d")
         assert isinstance(ax3d, Axes3D)
         draw_genome_signal(ax3d, seq, sig, x, half_span)
-        draw_wavelet_overlay(ax3d, x, half_span, center_idx, period, w0, kernel)
+        draw_wavelet_overlay(ax3d, x, half_span, center_idx, period, w0, kernel, wavelet=wavelet)
         w = conv[center_idx]
         e = float(energy[center_idx])
         print(
@@ -299,6 +316,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=W0,
     )
     parser.add_argument(
+        "--wavelet",
+        choices=("morlet", "haar"),
+        default="morlet",
+    )
+    parser.add_argument(
         "--positions",
         nargs=2,
         type=int,
@@ -327,6 +349,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.positions,
         args.output,
         args.dpi,
+        wavelet=args.wavelet,
     )
 
 

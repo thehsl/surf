@@ -1,0 +1,18 @@
+experiment,condition,p2,p3,p4,p5,p6
+matched_pwm,Doublet (k=2),0.453786,0.671942,0.784260,0.840139,0.878209
+matched_pwm,Triplet (k=3),0.402481,0.807209,0.802060,0.859818,0.879974
+matched_pwm,Quartet (k=4),0.401781,0.685007,1.010724,0.883211,0.892797
+matched_pwm,Random i.i.d. (k=1),0.405248,0.685056,0.807352,0.863526,0.902927
+random_genetic_codes,Doublet (k=2) [original],0.532551,0.598282,0.706034,0.765441,0.803798
+random_genetic_codes,Doublet (k=2) [codon-shuffled],0.532368,0.595785,0.704631,0.766752,0.795213
+random_genetic_codes,Doublet (k=2) [base-shuffled],0.387096,0.640955,0.767408,0.832736,0.867948
+random_genetic_codes,Triplet (k=3) [original],0.383308,0.706606,0.765822,0.844373,0.892051
+random_genetic_codes,Triplet (k=3) [codon-shuffled],0.382603,0.704108,0.770663,0.837128,0.877056
+random_genetic_codes,Triplet (k=3) [base-shuffled],0.401191,0.670001,0.794763,0.863443,0.900588
+random_genetic_codes,Quartet (k=4) [original],0.402801,0.683723,0.823521,0.858172,0.894768
+random_genetic_codes,Quartet (k=4) [codon-shuffled],0.403651,0.681620,0.819779,0.862587,0.900237
+random_genetic_codes,Quartet (k=4) [base-shuffled],0.407960,0.680578,0.800377,0.873316,0.908930
+real_arabidopsis_cds,Real CDS (At chr5),0.369031,0.715896,0.733587,0.798493,0.852933
+real_arabidopsis_cds,Real CDS (codon-shuffled),0.370165,0.687110,0.765494,0.834479,0.876132
+real_arabidopsis_cds,Synthetic Triplet (At PWM),0.400796,0.695143,0.787661,0.852005,0.891623
+real_arabidopsis_cds,Real CDS (base-shuffled),0.400429,0.673562,0.800159,0.857080,0.891100

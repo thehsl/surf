@@ -1,4 +1,5 @@
-pub const PERIODS: &[f64] = &[2.0, 3.0, 4.0, 5.0, 6.0];
+pub const MORLET_PERIODS: &[f64] = &[2.0, 3.0, 4.0, 5.0, 6.0];
+pub const HAAR_HALF_WIDTHS: &[usize] = &[2, 4, 8, 16, 32];
 pub const W0: f64 = 6.0;
 pub const MORLET_LIMIT: f64 = 8.0;
 
@@ -77,7 +78,7 @@ pub fn morlet_integral(lower: f64, upper: f64, w0: f64) -> Complex64 {
     }
 }
 
-pub fn build_kernel(period: f64, w0: f64, radius: Option<usize>) -> Vec<Complex64> {
+pub fn build_morlet_kernel(period: f64, w0: f64, radius: Option<usize>) -> Vec<Complex64> {
     let dilation = period * w0 / (2.0 * std::f64::consts::PI);
     let mut natural = (MORLET_LIMIT * dilation + 0.5).ceil() as usize;
     if let Some(r) = radius {
@@ -97,6 +98,60 @@ pub fn build_kernel(period: f64, w0: f64, radius: Option<usize>) -> Vec<Complex6
     kernel
 }
 
+pub fn build_haar_kernel(half_width: usize) -> Vec<Complex64> {
+    let r = (4 * half_width).max(16);
+    let len = 2 * r + 1;
+    let h = half_width as i64;
+    let r_i = r as i64;
+
+    let mut re = vec![0.0f64; len];
+    for (tap, slot) in re.iter_mut().enumerate() {
+        let t = tap as i64 - r_i;
+        if t >= -h && t < 0 {
+            *slot = 1.0;
+        } else if t > 0 && t <= h {
+            *slot = -1.0;
+        }
+    }
+
+    let mut im = vec![0.0f64; len];
+    let scale = 2.0 / std::f64::consts::PI;
+    for n in 0..len {
+        let mut s = 0.0f64;
+        for (m, &rv) in re.iter().enumerate() {
+            if rv == 0.0 {
+                continue;
+            }
+            let diff = n as isize - m as isize;
+            if diff != 0 && (diff & 1) != 0 {
+                s += rv / diff as f64;
+            }
+        }
+        im[n] = scale * s;
+    }
+
+    let inv_len = 1.0 / len as f64;
+    let mean_re: f64 = re.iter().sum::<f64>() * inv_len;
+    let mean_im: f64 = im.iter().sum::<f64>() * inv_len;
+    let mut norm_sq = 0.0f64;
+    for i in 0..len {
+        re[i] -= mean_re;
+        im[i] -= mean_im;
+        norm_sq += re[i] * re[i] + im[i] * im[i];
+    }
+    let inv_norm = if norm_sq > 0.0 {
+        1.0 / norm_sq.sqrt()
+    } else {
+        1.0
+    };
+    (0..len)
+        .map(|i| Complex64 {
+            re: re[i] * inv_norm,
+            im: im[i] * inv_norm,
+        })
+        .collect()
+}
+
 pub struct KernelEntry {
     pub radius: usize,
     pub rev_re: Vec<f64>,
@@ -114,11 +169,15 @@ pub struct CwtKernels {
 }
 
 impl CwtKernels {
-    pub fn new(periods: &[f64], w0: f64, radius: Option<usize>) -> Self {
-        let mut kernels = Vec::with_capacity(periods.len());
+    pub fn new(
+        morlet_periods: &[f64],
+        w0: f64,
+        radius: Option<usize>,
+        haar_half_widths: &[usize],
+    ) -> Self {
+        let mut kernels = Vec::with_capacity(morlet_periods.len() + haar_half_widths.len());
         let mut max_radius = 0usize;
-        for &period in periods {
-            let k = build_kernel(period, w0, radius);
+        let mut push_kernel = |k: Vec<Complex64>| {
             let r = k.len() / 2;
             if r > max_radius {
                 max_radius = r;
@@ -130,6 +189,12 @@ impl CwtKernels {
                 rev_re,
                 rev_im,
             });
+        };
+        for &period in morlet_periods {
+            push_kernel(build_morlet_kernel(period, w0, radius));
+        }
+        for &hw in haar_half_widths {
+            push_kernel(build_haar_kernel(hw));
         }
         let n_kernels = kernels.len();
         let n_maps = 6;
@@ -149,7 +214,7 @@ impl CwtKernels {
     }
 
     pub fn defaults() -> Self {
-        Self::new(PERIODS, W0, None)
+        Self::new(MORLET_PERIODS, W0, None, HAAR_HALF_WIDTHS)
     }
 
     #[inline]

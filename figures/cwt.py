@@ -15,6 +15,8 @@ for _code, _value in zip(b"ACGTacgt", (0, 1, 2, 3, 0, 1, 2, 3), strict=True):
 COMPLEMENT = np.array([3, 2, 1, 0, 4], np.uint8)
 
 PERIODS: tuple[float, ...] = (2, 3)
+MORLET_PERIODS: tuple[float, ...] = (2.0, 3.0, 4.0, 5.0, 6.0)
+HAAR_HALF_WIDTHS: tuple[int, ...] = (2, 4, 8, 16, 32)
 W0 = 6.0
 MORLET_LIMIT = 8.0
 NODES = np.array(
@@ -158,6 +160,28 @@ def build_kernel(
     return kernel
 
 
+def build_haar_kernel(half_width: int) -> np.ndarray:
+    r = max(4 * half_width, 16)
+    length = 2 * r + 1
+    t = np.arange(-r, r + 1, dtype=np.int64)
+    re = np.zeros(length, dtype=np.float64)
+    re[(t >= -half_width) & (t < 0)] = 1.0
+    re[(t > 0) & (t <= half_width)] = -1.0
+
+    nz = np.flatnonzero(re)
+    diff = np.arange(length, dtype=np.int64)[:, None] - nz[None, :]
+    odd = (diff != 0) & ((diff & 1) != 0)
+    im = (2.0 / math.pi) * np.where(odd, re[nz][None, :] / np.where(odd, diff, 1), 0.0).sum(axis=1)
+
+    re -= re.mean()
+    im -= im.mean()
+    kernel = re + 1j * im
+    norm = float(np.linalg.norm(kernel))
+    if norm > 0.0:
+        kernel /= norm
+    return kernel
+
+
 class CwtFeatureBank:
     def __init__(
         self,
@@ -273,9 +297,11 @@ def cwt_features(
 
 __all__ = [
     "COMPLEMENT",
+    "HAAR_HALF_WIDTHS",
     "LUT",
     "MAPPINGS",
     "MORLET_LIMIT",
+    "MORLET_PERIODS",
     "NODES",
     "PERIODS",
     "ROOTS",
@@ -283,6 +309,7 @@ __all__ = [
     "WEIGHTS",
     "CwtFeatureBank",
     "_motif_mask",
+    "build_haar_kernel",
     "build_kernel",
     "cwt_features",
     "morlet_integral",
