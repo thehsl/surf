@@ -102,6 +102,7 @@ fn decode_base_char(seq: &[u8], bp_1based: i64) -> char {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_cwt_track(
     ui: &mut egui::Ui,
     vp: &TrackViewport,
@@ -246,8 +247,8 @@ pub fn draw_cwt_track(
             Color32::from_rgb(185, 198, 218),
         );
 
-        if let Some(pos) = response.hover_pos() {
-            if plot_rect.contains(pos) && res.seqid == vp.seqid {
+        if let Some(pos) = response.hover_pos()
+            && plot_rect.contains(pos) && res.seqid == vp.seqid {
                 let bp = vp.x_to_bp(pos.x, plot_rect);
                 let bp_i = bp.floor() as i64;
                 let base = decode_base_char(seq, bp_i);
@@ -303,7 +304,6 @@ pub fn draw_cwt_track(
                     Color32::from_rgb(235, 242, 255),
                 );
             }
-        }
     } else {
         plot_painter.text(
             plot_rect.center(),

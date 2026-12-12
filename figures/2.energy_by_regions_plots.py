@@ -18,14 +18,15 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
-from cwt import LUT, build_kernel
+from cwt import LUT, build_haar_dwt_scaling, build_haar_dwt_wavelet
 from numpy.typing import NDArray
 
 plt.rcParams["svg.fonttype"] = "none"
 
-DEFAULT_PERIODS: tuple[float, ...] = (3.0, 2.0)
+DEFAULT_PERIODS: tuple[float, ...] = (4.0, 8.0)
+COMPONENTS: tuple[str, str] = ("detail", "approx")
 
-LOW_INTRON_MAPPING = np.array(
+MAPPING_0 = np.array(
     [1.0j, -1.0j, -1.0, 1.0, 0.0j],
     dtype=np.complex128,
 )
@@ -99,9 +100,11 @@ def parse_gff_intervals(
                     ident = value
                 elif k == "Parent":
                     parents = [p for p in value.split(",") if p]
-                elif k in ("gbkey", "biotype", "gene_biotype") and value == "rRNA":
-                    is_rrna = True
-                elif k in ("product", "description") and value.endswith("ribosomal RNA"):
+                elif (
+                    k in ("gbkey", "biotype", "gene_biotype") and value == "rRNA"
+                ) or (
+                    k in ("product", "description") and value.endswith("ribosomal RNA")
+                ):
                     is_rrna = True
 
             if ident:
@@ -169,7 +172,7 @@ def quantify_species(
     species: str,
     display_name: str,
     data_dir: Path,
-    periods: Sequence[float],
+    specs: Sequence[tuple[str, float]],
     threads: int,
 ) -> list[dict[str, float | int | str]]:
     t0 = time.perf_counter()
@@ -185,7 +188,12 @@ def quantify_species(
         flush=True,
     )
 
-    kernels = [build_kernel(p) for p in periods]
+    kernels = [
+        build_haar_dwt_scaling(max(1, round(p * 0.5)))
+        if comp == "approx"
+        else build_haar_dwt_wavelet(max(1, round(p * 0.5)))
+        for comp, p in specs
+    ]
     radii = [len(k) // 2 for k in kernels]
     max_radius = max(radii)
     n_fft = 1 << 18
@@ -194,8 +202,8 @@ def quantify_species(
         np.asarray(np.fft.fft(k[::-1], n=n_fft), dtype=np.complex128) for k in kernels
     ]
 
-    n_periods = len(periods)
-    total_sums = np.zeros((n_periods, 3), dtype=np.float64)
+    n_specs = len(specs)
+    total_sums = np.zeros((n_specs, 3), dtype=np.float64)
     total_counts = np.zeros(4, dtype=np.int64)
 
     with ThreadPoolExecutor(max_workers=threads) as pool:
@@ -219,23 +227,26 @@ def quantify_species(
 
             def process_chunk(
                 start: int,
+                length: int = length,
+                codes: NDArray[np.uint8] = codes,
+                region: NDArray[np.uint8] = region,
             ) -> tuple[NDArray[np.float64], NDArray[np.int64]]:
                 end = min(length, start + chunk_size)
                 seg_start = max(0, start - max_radius)
                 seg_end = min(length, end + max_radius)
-                signal = LOW_INTRON_MAPPING[codes[seg_start:seg_end]]
+                signal = MAPPING_0[codes[seg_start:seg_end]]
                 sig_fft = np.fft.fft(signal, n=n_fft)
                 reg = region[start:end]
                 counts = np.bincount(reg, minlength=4)[:4]
-                sums = np.empty((n_periods, 3), dtype=np.float64)
-                for p_idx, (radius, k_fft) in enumerate(
+                sums = np.empty((n_specs, 3), dtype=np.float64)
+                for s_idx, (radius, k_fft) in enumerate(
                     zip(radii, kernel_ffts, strict=True)
                 ):
                     conv = np.fft.ifft(sig_fft * k_fft)
                     offset = radius - seg_start
                     coeffs = conv[start + offset : end + offset]
                     energy = coeffs.real * coeffs.real + coeffs.imag * coeffs.imag
-                    sums[p_idx] = np.bincount(reg, weights=energy, minlength=4)[:3]
+                    sums[s_idx] = np.bincount(reg, weights=energy, minlength=4)[:3]
                 return sums, counts
 
             starts = range(0, length, chunk_size)
@@ -251,18 +262,18 @@ def quantify_species(
 
     elapsed = time.perf_counter() - t0
     results: list[dict[str, float | int | str]] = []
-    for p_idx, period in enumerate(periods):
+    for s_idx, (component, period) in enumerate(specs):
         intergenic_mean = (
-            float(total_sums[p_idx, 0] / total_counts[0]) if total_counts[0] else 0.0
+            float(total_sums[s_idx, 0] / total_counts[0]) if total_counts[0] else 0.0
         )
         intron_mean = (
-            float(total_sums[p_idx, 1] / total_counts[1]) if total_counts[1] else 0.0
+            float(total_sums[s_idx, 1] / total_counts[1]) if total_counts[1] else 0.0
         )
         exon_mean = (
-            float(total_sums[p_idx, 2] / total_counts[2]) if total_counts[2] else 0.0
+            float(total_sums[s_idx, 2] / total_counts[2]) if total_counts[2] else 0.0
         )
         print(
-            f"[{species} p={period:g}] done in {elapsed:.1f}s | "
+            f"[{species} {component} p={period:g}] done in {elapsed:.1f}s | "
             f"exon={exon_mean:.5f} ({total_counts[2]:,} bp), "
             f"intron={intron_mean:.5f} ({total_counts[1]:,} bp), "
             f"intergenic={intergenic_mean:.5f} ({total_counts[0]:,} bp), "
@@ -272,6 +283,7 @@ def quantify_species(
         )
         results.append(
             {
+                "component": component,
                 "period": float(period),
                 "species": species,
                 "display_name": display_name,
@@ -290,6 +302,7 @@ def quantify_species(
 def save_csv(rows: Sequence[dict[str, float | int | str]], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
+        "component",
         "period",
         "species",
         "display_name",
@@ -313,6 +326,7 @@ def load_csv(path: Path) -> list[dict[str, float | int | str]]:
         for row in csv.DictReader(handle):
             rows.append(
                 {
+                    "component": row.get("component") or "detail",
                     "period": float(row.get("period", 3.0)),
                     "species": row["species"],
                     "display_name": row["display_name"],
@@ -328,15 +342,21 @@ def load_csv(path: Path) -> list[dict[str, float | int | str]]:
     return rows
 
 
+def with_component_suffix(path: Path, component: str) -> Path:
+    return path.with_name(f"{path.stem}_{component}{path.suffix}")
+
+
 def plot_bars(
     rows: Sequence[dict[str, float | int | str]],
     periods: Sequence[float],
     output_svg: Path,
     output_png: Path | None,
+    component: str = "detail",
 ) -> None:
     by_period: dict[float, list[dict[str, float | int | str]]] = defaultdict(list)
     for row in rows:
-        by_period[float(row["period"])].append(row)
+        if str(row.get("component", "detail")) == component:
+            by_period[float(row["period"])].append(row)
 
     species_order = {sp: idx for idx, (sp, _) in enumerate(SPECIES)}
     panel_rows = [
@@ -364,9 +384,10 @@ def plot_bars(
         for key in ("exon_mean_energy", "intron_mean_energy", "intergenic_mean_energy")
     )
     x_hi = math.ceil((x_max + 0.03) * 10.0) / 10.0
-    if x_hi <= 1.0 and x_hi > 0.8:
+    if 0.8 < x_hi <= 1.0:
         x_hi = 1.0
-    xticks = np.round(np.arange(0.0, x_hi + 1e-9, 0.2), 2)
+    tick_step = 0.2 if x_hi <= 1.6 else (0.5 if x_hi <= 4.0 else 1.0)
+    xticks = np.round(np.arange(0.0, x_hi + 1e-9, tick_step), 2)
     species_labels = dict(SPECIES)
 
     bar_h = 0.24
@@ -449,6 +470,12 @@ def main() -> int:
         default=list(DEFAULT_PERIODS),
     )
     parser.add_argument(
+        "--components",
+        nargs="+",
+        choices=COMPONENTS,
+        default=list(COMPONENTS),
+    )
+    parser.add_argument(
         "-p",
         "--threads",
         type=int,
@@ -462,12 +489,12 @@ def main() -> int:
     parser.add_argument(
         "--from-csv",
         action="store_true",
-        help="Skip CWT computation and re-plot from existing CSV",
+        help="Skip Haar DWT computation and re-plot from existing CSV",
     )
     parser.add_argument(
         "--reuse-csv",
         action="store_true",
-        help="Reuse already-computed periods from existing CSV and only compute missing ones",
+        help="Reuse already-computed entries from existing CSV and only compute missing ones",
     )
     parser.add_argument(
         "--output-svg",
@@ -482,22 +509,37 @@ def main() -> int:
     args = parser.parse_args()
 
     periods = [float(p) for p in args.periods]
+    components = list(dict.fromkeys(args.components))
+    specs = [(comp, p) for comp in components for p in periods]
     if args.from_csv:
         rows = load_csv(args.csv)
     else:
         existing_rows = load_csv(args.csv) if (args.reuse_csv and args.csv.exists()) else []
-        existing_periods = {float(r["period"]) for r in existing_rows}
-        missing_periods = [p for p in periods if p not in existing_periods]
+        existing_specs = {
+            (str(r.get("component", "detail")), float(r["period"])) for r in existing_rows
+        }
+        missing_specs = [s for s in specs if s not in existing_specs]
         rows = list(existing_rows)
-        if missing_periods:
+        if missing_specs:
             for sp, disp in SPECIES:
                 rows.extend(
-                    quantify_species(sp, disp, args.data_dir, missing_periods, args.threads)
+                    quantify_species(sp, disp, args.data_dir, missing_specs, args.threads)
                 )
         save_csv(rows, args.csv)
 
-    plot_bars(rows, periods, args.output_svg, args.output_png)
-    print(f"wrote {args.output_svg}", file=sys.stderr)
+    for component in components:
+        out_svg = (
+            with_component_suffix(args.output_svg, component)
+            if len(components) > 1
+            else args.output_svg
+        )
+        out_png = (
+            with_component_suffix(args.output_png, component)
+            if (args.output_png is not None and len(components) > 1)
+            else args.output_png
+        )
+        plot_bars(rows, periods, out_svg, out_png, component=component)
+        print(f"wrote {out_svg}", file=sys.stderr)
     return 0
 
 

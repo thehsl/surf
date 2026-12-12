@@ -22,7 +22,7 @@ pub struct TrackViewport {
 
 impl TrackViewport {
     pub fn new(seqid: String, seq_len: i64) -> Self {
-        let initial_end = (seq_len as f64).min(20_000.0).max(100.0);
+        let initial_end = (seq_len as f64).clamp(100.0, 20_000.0);
         Self {
             seqid,
             seq_len,
@@ -128,7 +128,7 @@ pub fn format_coord_commas(pos: i64) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 && b != b'-' {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) && b != b'-' {
             out.push(',');
         }
         out.push(b as char);

@@ -18,7 +18,7 @@ pub fn valid_orf(tx_spans: &[Span], tx: &[u8]) -> bool {
             total_len += end - start;
         }
     }
-    if total_len < 6 || total_len % 3 != 0 {
+    if total_len < 6 || !total_len.is_multiple_of(3) {
         return false;
     }
 

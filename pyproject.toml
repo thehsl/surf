@@ -16,3 +16,6 @@ package = false
 
 [tool.pyrefly]
 search-path = ["figures"]
+
+[tool.pyright]
+extraPaths = ["figures"]

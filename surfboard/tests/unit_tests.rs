@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 use surfboard::annotate::build_output_records;
 use surfboard::chains::{correct_transcripts, valid_orf};
-use surfboard::cwt::{CwtKernels, MORLET_PERIODS, W0, build_morlet_kernel, morlet_integral};
+use surfboard::cwt::{
+    CwtKernels, HAAR_HALF_WIDTHS, build_haar_dwt_scaling, build_haar_dwt_wavelet,
+};
 use surfboard::gff3::{Transcript, merge, parse_attributes, parse_gff3, write_gff3};
 use surfboard::logreg::{SiteFeatures, compute_mean_inv_std, fit_and_decision_function};
 use surfboard::seq::{
@@ -90,17 +92,28 @@ fn test_gff3_parse_merge_and_attributes() {
 
 #[test]
 fn test_cwt_kernel_and_features() {
-    let k2 = build_morlet_kernel(MORLET_PERIODS[0], W0, None);
-    let k3 = build_morlet_kernel(MORLET_PERIODS[1], W0, None);
-    assert_eq!(k2.len(), 33);
-    assert_eq!(k3.len(), 49);
-
-    let pos = morlet_integral(0.2, 0.7, W0);
-    let neg = morlet_integral(-0.7, -0.2, W0);
-    assert!((pos.re - neg.re).abs() < 1e-12);
-    assert!((pos.im + neg.im).abs() < 1e-12);
+    for &hw in HAAR_HALF_WIDTHS {
+        let psi = build_haar_dwt_wavelet(hw);
+        let phi = build_haar_dwt_scaling(hw);
+        let expected_len = 2 * (hw + (hw / 2).max(1) - 1) + 1;
+        assert_eq!(psi.len(), expected_len);
+        assert_eq!(phi.len(), expected_len);
+        let norm_psi: f64 = psi.iter().map(|c| c.re * c.re + c.im * c.im).sum();
+        let norm_phi: f64 = phi.iter().map(|c| c.re * c.re + c.im * c.im).sum();
+        let dot_tree_a: f64 = psi.iter().zip(phi.iter()).map(|(a, b)| a.re * b.re).sum();
+        let dot_tree_b: f64 = psi.iter().zip(phi.iter()).map(|(a, b)| a.im * b.im).sum();
+        let sum_re: f64 = psi.iter().map(|c| c.re).sum();
+        let sum_im: f64 = psi.iter().map(|c| c.im).sum();
+        assert!((norm_psi - 1.0).abs() < 1e-12);
+        assert!((norm_phi - 1.0).abs() < 1e-12);
+        assert!(dot_tree_a.abs() < 1e-12);
+        assert!(dot_tree_b.abs() < 1e-12);
+        assert!(sum_re.abs() < 1e-12);
+        assert!(sum_im.abs() < 1e-12);
+    }
 
     let kernels = CwtKernels::defaults();
+    assert_eq!(kernels.site_feat_dim, 72);
     let all_n = vec![4u8; 100];
     let mut feat = vec![1.0f32; kernels.site_feat_dim];
     kernels.eval_site_features_2bp(&all_n, 50, &mut feat);

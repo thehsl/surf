@@ -266,7 +266,7 @@ pub fn compute_mean_inv_std(mat: &SiteFeatures<'_>) -> (Vec<f64>, Vec<f64>) {
     let n_samples = mat.n_samples;
     let d = mat.d;
     let block_rows = 4096usize;
-    let n_blocks = (n_samples + block_rows - 1) / block_rows;
+    let n_blocks = n_samples.div_ceil(block_rows);
 
     let (total_n, mu, m2) = (0..n_blocks)
         .into_par_iter()
@@ -336,7 +336,7 @@ fn eval_loss_only(
     let w_eff: Vec<f64> = (0..d).map(|j| w[j] * inv_sd[j]).collect();
     let b_eff: f64 = b - (0..d).map(|j| w_eff[j] * mu[j]).sum::<f64>();
     let block_rows = 4096usize;
-    let n_blocks = (n_samples + block_rows - 1) / block_rows;
+    let n_blocks = n_samples.div_ceil(block_rows);
 
     let data_loss: f64 = (0..n_blocks)
         .into_par_iter()

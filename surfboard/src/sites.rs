@@ -108,13 +108,11 @@ pub fn extract_seed_info(
             let a_pos = right - 2;
             if let (Some(d_motif), Some(a_motif)) =
                 (decode_motif_2(tx, d_pos), decode_motif_2(tx, a_pos))
-            {
-                if !d_motif.contains(&b'N') && !a_motif.contains(&b'N') {
+                && !d_motif.contains(&b'N') && !a_motif.contains(&b'N') {
                     seed_sites.insert((tr.seqid.clone(), strand, d_pos, Role::Donor, d_motif));
                     seed_sites.insert((tr.seqid.clone(), strand, a_pos, Role::Acceptor, a_motif));
                     valid_pairs.insert((d_motif, a_motif));
                 }
-            }
         }
     }
 

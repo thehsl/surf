@@ -129,9 +129,14 @@ pub fn build_output_records(transcripts: &[Transcript]) -> Vec<GffRecord> {
                 parent: Some(gid.clone()),
             });
 
+            type FeatureGroup<'a> = (
+                &'static str,
+                &'static str,
+                &'a [Span],
+                Option<&'a [&'static str]>,
+            );
             let phases = cds_phases(&m.cds, &strand);
-            let feature_groups: [(&'static str, &'static str, &[Span], Option<&[&'static str]>);
-                4] = [
+            let feature_groups: [FeatureGroup<'_>; 4] = [
                 ("exon", "exon", &m.exons, None),
                 ("five_prime_UTR", "utr5", &m.utr5, None),
                 ("CDS", "cds", &m.cds, Some(&phases)),

@@ -4,12 +4,13 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -18,7 +19,11 @@ from typing import Any, Literal
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
-from cwt import build_haar_kernel, build_kernel, next_fast_len, open_text, read_fasta
+from cwt import (
+    haar_dwt_scalogram,
+    open_text,
+    read_fasta,
+)
 from matplotlib.patches import Rectangle
 from numpy.typing import NDArray
 
@@ -52,20 +57,26 @@ PLOT_NAMES: tuple[str, ...] = (
     "control-aggt-p1-no-repeat",
     "control-gtag",
     "control-gtag-no-repeat",
+    "introns-non-rep",
     "regions",
 )
 PLOT_CHOICES: tuple[str, ...] = ("all", *PLOT_NAMES)
 REPEAT_TYPES: frozenset[str] = frozenset(("repeat_region", "mobile_element"))
 BOUNDARIES: tuple[str, str] = ("start", "end")
+COMPONENTS: tuple[str, str] = ("detail", "approx")
 CONTROL_REPLICATES = 2
 ABS_RADIUS = 300
-PERIODS: tuple[float, ...] = (2.0, 3.0, 4.0)
+PERIODS: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 32.0, 64.0)
 MAPPINGS: dict[str, NDArray[np.complex64]] = {
-    "low-intron": np.array(
+    "0": np.array(
         [1.0j, -1.0j, -1.0, 1.0, 0.0j],
         dtype=np.complex64,
     ),
-    "branch-point": np.array(
+    "1": np.array(
+        [1.0, 1.0j, -1.0, -1.0j, 0.0j],
+        dtype=np.complex64,
+    ),
+    "2": np.array(
         [1.0, 1.0j, -1.0j, -1.0, 0.0j],
         dtype=np.complex64,
     ),
@@ -227,72 +238,25 @@ class CwtMatrix:
         periods: tuple[float, ...],
         base: NDArray[np.complex64],
         target_dir: Path,
-        chunk: int,
-        threads: int,
-        wavelet: str = "morlet",
+        component: str = "detail",
     ) -> CwtMatrix:
         if not periods or any(not math.isfinite(p) or p < 1 for p in periods):
-            raise ValueError("CWT scales must be positive finite numbers")
-        if wavelet == "haar":
-            kernels = [build_haar_kernel(int(round(hw))) for hw in periods]
-        else:
-            if any(p < 2 for p in periods):
-                raise ValueError("Morlet CWT periods must be at least 2 bp")
-            kernels = [build_kernel(period) for period in periods]
-        radii = [len(kernel) // 2 for kernel in kernels]
-        max_radius = max(radii)
-        effective_chunk = min(chunk, max(c.length for c in contigs.values()))
-        n_fft = next_fast_len(effective_chunk + 4 * max_radius)
-        kernel_ffts = [
-            np.asarray(np.fft.fft(kernel[::-1], n=n_fft), dtype=np.complex128)
-            for kernel in kernels
-        ]
+            raise ValueError("Haar DWT scales must be positive finite numbers")
         total_rows = sum(contig.length for contig in contigs.values())
         target_dir.mkdir(parents=True, exist_ok=True)
         matrix = np.lib.format.open_memmap(
-            target_dir / "surf-cwt.npy",
+            target_dir / f"surf-cwt-{component}.npy",
             mode="w+",
             dtype=np.float32,
             shape=(total_rows, len(periods)),
         )
 
-        def compute_chunk(job: tuple[str, int]) -> None:
-            name, start = job
-            contig = contigs[name]
-            end = min(contig.length, start + effective_chunk)
-            seg_start = max(0, start - max_radius)
-            seg_end = min(contig.length, end + max_radius)
-            signal = base[codes_by_contig[name][seg_start:seg_end]].astype(
-                np.complex128
+        levels = len(periods)
+        for name, contig in contigs.items():
+            signal = base[codes_by_contig[name]].astype(np.complex128)
+            matrix[contig.plus : contig.plus + contig.length] = haar_dwt_scalogram(
+                signal, levels=levels, component=component
             )
-            sig_fft = np.asarray(np.fft.fft(signal, n=n_fft), dtype=np.complex128)
-            powers = np.empty((end - start, len(periods)), dtype=np.float32)
-            for scale_idx, (radius, kernel_fft) in enumerate(
-                zip(radii, kernel_ffts, strict=True)
-            ):
-                conv = np.asarray(
-                    np.fft.ifft(sig_fft * kernel_fft), dtype=np.complex128
-                )
-                offset = radius - seg_start
-                coeffs = conv[start + offset : end + offset]
-                powers[:, scale_idx] = (coeffs.real**2 + coeffs.imag**2).astype(
-                    np.float32
-                )
-            matrix[contig.plus + start : contig.plus + end] = powers
-
-        jobs = [
-            (name, start)
-            for name, contig in contigs.items()
-            for start in range(0, contig.length, effective_chunk)
-        ]
-        if threads > 1 and len(jobs) > 1:
-            with ThreadPoolExecutor(max_workers=threads) as pool:
-                for _ in pool.map(compute_chunk, jobs):
-                    pass
-        else:
-            for job in jobs:
-                compute_chunk(job)
-
         matrix.flush()
         return cls(matrix, contigs, list(periods))
 
@@ -369,10 +333,12 @@ class GenomeData:
         gff: Path,
         contigs: dict[str, Contig],
         codes: dict[str, NDArray[np.uint8]],
+        representative_models: set[str] | None = None,
     ) -> None:
         self.gff = gff
         self.contigs = contigs
         self.codes = codes
+        self.representative_models = representative_models
         self.names = list(contigs)
         self.name_to_id = {name: index for index, name in enumerate(self.names)}
         self.c_lens = np.array(
@@ -397,9 +363,12 @@ class GenomeData:
         gene_ids: set[str] = set()
         rrna_ids: set[str] = set()
         parents_by_id: dict[str, list[str]] = {}
+        tx_rep_flag: dict[str, bool] = {}
         exon_rows: list[tuple[list[str], list[str]]] = []
         cds_rows: list[tuple[list[str], list[str]]] = []
         rep_spans: list[tuple[int, int]] = []
+        rep_models = self.representative_models
+        tair_model_re = re.compile(r"AT[1-5MC]G\d+\.\d+")
 
         for row in gff_records(self.gff):
             ftype = row[2]
@@ -427,6 +396,22 @@ class GenomeData:
                     gene_ids.add(ident)
                 if is_rrna:
                     rrna_ids.add(ident)
+                if rep_models is not None:
+                    candidates = [
+                        ident,
+                        attrs.get("Name", ""),
+                        attrs.get("transcript_id", ""),
+                    ]
+                    if orig := attrs.get("orig_transcript_id", ""):
+                        candidates.append(orig)
+                        if match := tair_model_re.search(orig):
+                            candidates.append(match.group(0))
+                    if any(cand in rep_models for cand in candidates if cand):
+                        tx_rep_flag[ident] = True
+                elif "tag" in attrs:
+                    tags = {t.strip() for t in attrs["tag"].split(",")}
+                    if "MANE Select" in tags or "RefSeq Select" in tags:
+                        tx_rep_flag[ident] = True
             if not is_rrna:
                 if ftype == "exon":
                     exon_rows.append((row, parents))
@@ -487,8 +472,10 @@ class GenomeData:
         first_last_start: set[Interval] = set()
         first_last_end: set[Interval] = set()
         introns: set[Interval] = set()
+        tx_introns: dict[str, set[Interval]] = {}
+        gene_txs: dict[str, list[str]] = defaultdict(list)
 
-        for raw_exons in tx_exons.values():
+        for parent, raw_exons in tx_exons.items():
             exons = sorted(set(raw_exons), key=lambda x: (x[1], x[2]))
             name, _, _, strand = exons[0]
             plus = strand == "+"
@@ -502,15 +489,22 @@ class GenomeData:
             sites[name].update(
                 site - 1 for site in terminal_sites if 1 <= site <= length
             )
+            cur_introns: set[Interval] = set()
             for (_, _, e0, _), (_, s1, _, _) in pairwise(exons):
                 lo, hi = e0 + 1, s1 - 1
                 if hi >= lo:
-                    introns.add((name, lo, hi, strand))
+                    iv = (name, lo, hi, strand)
+                    introns.add(iv)
+                    cur_introns.add(iv)
                     sites[name].update(
                         site - 1
                         for site in (lo, lo + 1, hi - 1, hi)
                         if lo <= site <= hi and 1 <= site <= length
                     )
+            tx_introns[parent] = cur_introns
+            genes, _ = resolve_ancestors(parent)
+            for gene_id in genes:
+                gene_txs[gene_id].append(parent)
             f_pos = exons[0][1] if plus else exons[-1][2]
             l_pos = exons[-1][2] if plus else exons[0][1]
             first_match = [x for x in exons if (x[1] if plus else x[2]) == f_pos]
@@ -539,10 +533,25 @@ class GenomeData:
             excl[True, False] = merge_spans(exon_spans + rep_spans)
             excl[True, True] = merge_spans(exon_spans + intron_spans + rep_spans)
 
+        rep_introns: set[Interval] = set()
+        non_rep_candidates: set[Interval] = set()
+        for tids in gene_txs.values():
+            rep_tids = [t for t in tids if tx_rep_flag.get(t, False)]
+            if not rep_tids:
+                continue
+            g_rep: set[Interval] = set()
+            for t in rep_tids:
+                g_rep.update(tx_introns[t])
+            rep_introns.update(g_rep)
+            for t in tids:
+                non_rep_candidates.update(tx_introns[t] - g_rep)
+        introns_non_rep = non_rep_candidates - rep_introns
+
         return (
             {
                 "exons": sort_intervals(intervals),
                 "introns": sort_intervals(introns),
+                "introns-non-rep": sort_intervals(introns_non_rep),
                 "single-exons": sort_intervals(single_exons),
                 "first-exons": sort_intervals(first_exons),
                 "last-exons": sort_intervals(last_exons),
@@ -831,7 +840,6 @@ def _render_abs(
         )
         figure.colorbar(image, ax=image_axis, pad=0.01)
         image_axis.set(
-            title=f"Surf CWT energy ({widths[scale_index]:g} bp)",
             ylabel="Interval rank" if scale_index == 0 else "",
             ylim=extent[2:],
         )
@@ -944,7 +952,6 @@ def _render_roi(
     ):
         label.set_horizontalalignment(alignment)
     bottom_axis.tick_params(axis="x", labelsize=8, pad=6)
-    figure.suptitle(f"{name}:{start:,}-{end:,} ({strand}) | Surf CWT")
     strand_name = "plus" if strand == "+" else "minus"
     output.mkdir(parents=True, exist_ok=True)
     figure.savefig(output / f"{name}_{start:06d}_{end:06d}_{strand_name}.png", dpi=dpi)
@@ -1016,6 +1023,7 @@ def queue_plots(
     genome: GenomeData | None,
     region_intervals: Sequence[Interval] | None,
     args: argparse.Namespace,
+    component: str = "detail",
 ) -> list[RenderTask]:
     repeat_free_names = [name for name in names if "no-repeat" in name]
     if repeat_free_names and (genome is None or not genome.has_repeats):
@@ -1053,7 +1061,7 @@ def queue_plots(
             )
 
     for plot_name in names:
-        output = args.out / plot_name
+        output = args.out / plot_name / component
         if plot_name == "regions":
             assert region_intervals is not None
             tasks.extend(
@@ -1146,19 +1154,36 @@ def run(args: argparse.Namespace) -> None:
     if "regions" in requested and not args.regions:
         raise ValueError("regions plot requires -r/--region")
     selected = (
-        [name for name in PLOT_NAMES if name != "regions" or args.regions]
+        [
+            name
+            for name in PLOT_NAMES
+            if (name != "regions" or args.regions)
+            and (name != "introns-non-rep" or args.representative_models)
+        ]
         if "all" in requested
         else [name for name in PLOT_NAMES if name in requested]
     )
     if any(name != "regions" for name in selected) and not args.gff:
         raise ValueError("-P/--plots requires -g/--gff")
 
+    representative_models: set[str] | None = None
+    if args.representative_models:
+        representative_models = {
+            line.strip().split()[0]
+            for line in open_text(args.representative_models)
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+
     codes = read_fasta(args.fasta)
     contigs = build_contigs(codes)
     region_intervals = (
         parse_regions(args.regions, contigs) if "regions" in selected else None
     )
-    genome = GenomeData(args.gff, contigs, codes) if args.gff else None
+    genome = (
+        GenomeData(args.gff, contigs, codes, representative_models=representative_models)
+        if args.gff
+        else None
+    )
     periods = tuple(args.periods)
     base = MAPPINGS[args.mapping]
 
@@ -1182,25 +1207,35 @@ def run(args: argparse.Namespace) -> None:
                 plot_codes = genome.mutate_codes(args.seed, inplace=True)
             else:
                 plot_codes = codes
-            print(f"Plotting {', '.join(plot_group)}", file=sys.stderr, flush=True)
-            cwt = CwtMatrix.compute(
-                plot_codes,
-                contigs,
-                periods,
-                base,
-                target_dir,
-                args.chunk,
-                args.threads,
-                wavelet=args.wavelet,
-            )
-            try:
-                tasks.extend(
-                    queue_plots(plot_group, cwt, genome, region_intervals, args)
+            for component in COMPONENTS:
+                print(
+                    f"Plotting {', '.join(plot_group)} ({component})",
+                    file=sys.stderr,
+                    flush=True,
                 )
-            finally:
-                cwt.close()
-                if not is_mutated and args.cwt is None:
-                    shutil.rmtree(target_dir, ignore_errors=True)
+                cwt = CwtMatrix.compute(
+                    plot_codes,
+                    contigs,
+                    periods,
+                    base,
+                    target_dir,
+                    component=component,
+                )
+                try:
+                    tasks.extend(
+                        queue_plots(
+                            plot_group,
+                            cwt,
+                            genome,
+                            region_intervals,
+                            args,
+                            component=component,
+                        )
+                    )
+                finally:
+                    cwt.close()
+            if not is_mutated and args.cwt is None:
+                shutil.rmtree(target_dir, ignore_errors=True)
 
     worker_count = min(len(tasks), args.threads, 4)
     if worker_count > 1:
@@ -1244,9 +1279,9 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="REGION",
     )
     parser.add_argument("-g", "--gff", type=Path)
+    parser.add_argument("--representative-models", type=Path)
     parser.add_argument("-o", "--out", type=Path, default=Path("plots"))
     parser.add_argument("-c", "--cwt", type=Path)
-    parser.add_argument("--chunk", type=positive_int, default=65536)
     parser.add_argument(
         "-p",
         "--threads",
@@ -1259,16 +1294,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-f", "--flank", type=nonnegative_int, default=10)
     parser.add_argument("--pixels", type=positive_int, default=1600)
     parser.add_argument("--periods", nargs="+", type=float, default=PERIODS)
-    parser.add_argument(
-        "--wavelet",
-        choices=("morlet", "haar"),
-        default="morlet",
-    )
     parser.add_argument("--dpi", type=positive_int, default=330)
     parser.add_argument(
         "--mapping",
         choices=tuple(MAPPINGS),
-        default="low-intron",
+        default="0",
     )
     return parser
 

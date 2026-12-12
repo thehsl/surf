@@ -14,28 +14,16 @@ sys.path.insert(0, str(ROOT / "figures"))
 
 import cwt
 
-TEST_CASES: tuple[tuple[float, float, int | None], ...] = (
-    (2.0, 6.0, None),
-    (3.0, 6.0, None),
-    (6.0, 6.0, None),
-    (12.0, 6.0, None),
-    (3.0, 6.0, 10),
-    (6.0, 6.0, 20),
-)
-
+TEST_HALF_WIDTHS: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
 TOL = 1e-14
 
 
 def run_rust_kernels(
-    cases: tuple[tuple[float, float, int | None], ...],
-) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    half_widths: tuple[int, ...],
+) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
     surfboard_path = (ROOT / "surfboard").resolve()
     waveread_path = (ROOT / "waveread").resolve()
-    case_lines = []
-    for period, w0, radius in cases:
-        r_expr = "None" if radius is None else f"Some({radius}usize)"
-        case_lines.append(f"        ({period!r}_f64, {w0!r}_f64, {r_expr}),")
-    cases_code = "\n".join(case_lines)
+    hw_code = ", ".join(f"{h}usize" for h in half_widths)
 
     main_rs = f"""\
 fn dump(tag: &str, idx: usize, k: &[surfboard::cwt::Complex64]) {{
@@ -46,14 +34,14 @@ fn dump(tag: &str, idx: usize, k: &[surfboard::cwt::Complex64]) {{
 }}
 
 fn main() {{
-    let cases: &[(f64, f64, Option<usize>)] = &[
-{cases_code}
-    ];
-    for (idx, &(period, w0, radius)) in cases.iter().enumerate() {{
-        let sb = surfboard::cwt::build_kernel(period, w0, radius);
-        let wr = waveread::cwt_engine::build_kernel(period, w0, radius);
-        dump("SURFBOARD", idx, &sb);
-        dump("WAVEREAD", idx, &wr);
+    let half_widths: &[usize] = &[{hw_code}];
+    for (idx, &hw) in half_widths.iter().enumerate() {{
+        let sb_psi = surfboard::cwt::build_haar_dwt_wavelet(hw);
+        let sb_phi = surfboard::cwt::build_haar_dwt_scaling(hw);
+        let wr_psi = waveread::cwt_engine::build_haar_kernel((2 * hw) as f64, None);
+        dump("SB_PSI", idx, &sb_psi);
+        dump("SB_PHI", idx, &sb_phi);
+        dump("WR_PSI", idx, &wr_psi);
     }}
 }}
 """
@@ -84,57 +72,51 @@ waveread = {{ path = "{waveread_path}" }}
             text=True,
         )
 
-    sb_kernels: list[np.ndarray] = []
-    wr_kernels: list[np.ndarray] = []
+    sb_psi: list[np.ndarray] = []
+    sb_phi: list[np.ndarray] = []
+    wr_psi: list[np.ndarray] = []
     lines = iter(result.stdout.splitlines())
     for line in lines:
-        if line.startswith(("SURFBOARD ", "WAVEREAD ")):
+        if line.startswith(("SB_PSI ", "SB_PHI ", "WR_PSI ")):
             tag, _, length_str = line.split()
             length = int(length_str)
             arr = np.empty(length, dtype=np.complex128)
             for i in range(length):
                 re_s, im_s = next(lines).split()
                 arr[i] = complex(float(re_s), float(im_s))
-            if tag == "SURFBOARD":
-                sb_kernels.append(arr)
+            if tag == "SB_PSI":
+                sb_psi.append(arr)
+            elif tag == "SB_PHI":
+                sb_phi.append(arr)
             else:
-                wr_kernels.append(arr)
-    assert len(sb_kernels) == len(cases) and len(wr_kernels) == len(cases), (
-        f"Expected {len(cases)} kernels each, got sb={len(sb_kernels)}, wr={len(wr_kernels)}"
-    )
-    return sb_kernels, wr_kernels
+                wr_psi.append(arr)
+    return sb_psi, sb_phi, wr_psi
 
 
 def main() -> None:
-    sb_kernels, wr_kernels = run_rust_kernels(TEST_CASES)
+    sb_psi_list, sb_phi_list, wr_psi_list = run_rust_kernels(TEST_HALF_WIDTHS)
 
     all_ok = True
-    for (period, w0, radius), sb_k, wr_k in zip(
-        TEST_CASES, sb_kernels, wr_kernels, strict=True
+    for hw, sb_psi, sb_phi, wr_psi in zip(
+        TEST_HALF_WIDTHS, sb_psi_list, sb_phi_list, wr_psi_list, strict=True
     ):
-        py_k = cwt.build_kernel(period, w0, radius)
-        if not (py_k.shape == sb_k.shape == wr_k.shape):
-            print(
-                f"[FAIL] period={period}, w0={w0}, radius={radius}: "
-                f"shape mismatch py={py_k.shape} sb={sb_k.shape} wr={wr_k.shape}"
-            )
-            all_ok = False
-            continue
-        diff_sb = float(np.max(np.abs(py_k - sb_k)))
-        diff_wr = float(np.max(np.abs(py_k - wr_k)))
-        diff_rs = float(np.max(np.abs(sb_k - wr_k)))
-        ok = diff_sb <= TOL and diff_wr <= TOL and diff_rs == 0.0
-        status = "OK" if ok else "FAIL"
+        py_psi = cwt.build_haar_dwt_wavelet(hw)
+        py_phi = cwt.build_haar_dwt_scaling(hw)
+        diff_psi = float(np.max(np.abs(py_psi - sb_psi[::-1])))
+        diff_phi = float(np.max(np.abs(py_phi - sb_phi[::-1])))
+        diff_wr = float(np.max(np.abs(sb_psi - wr_psi)))
+        ok = diff_psi <= TOL and diff_phi <= TOL and diff_wr == 0.0
         if not ok:
             all_ok = False
+        status = "OK" if ok else "FAIL"
         print(
-            f"[{status}] period={period:<4} w0={w0:<3} radius={radius!s:<4} "
-            f"len={len(py_k):<4} py-sb={diff_sb:.3e} py-wr={diff_wr:.3e} sb-wr={diff_rs:.3e}"
+            f"[{status}] hw={hw:<3} len={len(py_psi):<3} "
+            f"psi={diff_psi:.3e} phi={diff_phi:.3e} sb-wr={diff_wr:.3e}"
         )
 
     if not all_ok:
         raise SystemExit(1)
-    print(f"All {len(TEST_CASES)} wavelet parity checks passed (tol={TOL:.0e}).")
+    print(f"All {len(TEST_HALF_WIDTHS)} Haar DWT parity checks passed (tol={TOL:.0e}).")
 
 
 if __name__ == "__main__":

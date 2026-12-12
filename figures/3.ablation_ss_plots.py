@@ -13,21 +13,19 @@ import matplotlib
 matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
-from matplotlib.colors import to_rgba
 import numpy as np
 from cwt import (
     COMPLEMENT,
     HAAR_HALF_WIDTHS,
     LUT,
     MAPPINGS,
-    MORLET_PERIODS,
-    W0,
     _motif_mask,
-    build_haar_kernel,
-    build_kernel,
+    build_haar_dwt_scaling,
+    build_haar_dwt_wavelet,
     open_text,
     read_fasta,
 )
+from matplotlib.colors import to_rgba
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.preprocessing import StandardScaler
@@ -39,16 +37,14 @@ FIT_SAMPLES = 5000
 EVAL_SAMPLES = 5000
 INDEP_MAPS = (0, 2, 4)
 BATCH_SIZE = 50_000
-N_MORLET = len(MORLET_PERIODS)
 N_HAAR = len(HAAR_HALF_WIDTHS)
-N_KERNELS = N_MORLET + N_HAAR
+N_KERNELS = 2 * N_HAAR
 FEAT_DIM = N_KERNELS * 6
 
 DATASETS: tuple[tuple[str, str, str, str, str], ...] = (
     ("arabidopsis", "At", "data/whole_genome/arabidopsis.fasta", "data/whole_genome/arabidopsis.gff3", "#de600f"),
     ("rice", "Os", "data/whole_genome/rice.fasta", "data/whole_genome/rice.gff3", "#169243"),
     ("fly", "Dm", "data/whole_genome/fly.fasta", "data/whole_genome/fly.gff3", "#339cd1"),
-    ("human", "Hs", "data/whole_genome/human.fasta", "data/whole_genome/human.gff3", "#d5206d"),
 )
 
 SITE_SPECS: tuple[tuple[str, str, str, int], ...] = (
@@ -67,15 +63,11 @@ def _without_kernels(drop_idxs: set[int]) -> list[int]:
 
 ABLATION_GROUPS: tuple[tuple[str, list[int]], ...] = (
     *(
-        (f"-M{int(p)}", _without_kernels({i}))
-        for i, p in enumerate(MORLET_PERIODS)
-    ),
-    *(
-        (f"-H{h}", _without_kernels({N_MORLET + i}))
+        (f"-H{h}", _without_kernels({2 * i, 2 * i + 1}))
         for i, h in enumerate(HAAR_HALF_WIDTHS)
     ),
-    ("-Morlet", _without_kernels(set(range(N_MORLET)))),
-    ("-Haar", _without_kernels(set(range(N_MORLET, N_KERNELS)))),
+    ("-Haar ψ", _without_kernels({2 * i for i in range(N_HAAR)})),
+    ("-Haar φ", _without_kernels({2 * i + 1 for i in range(N_HAAR)})),
     ("Full", _without_kernels(set())),
 )
 
@@ -147,13 +139,15 @@ def build_tx_masks(
     return pos_masks, gene_masks
 
 
-def extract_cwt60(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
+def extract_features(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
     d = FEAT_DIM
     if len(positions) == 0:
         return np.empty((0, d), dtype=np.float32)
 
-    kernels = [build_kernel(p, W0) for p in MORLET_PERIODS] + [
-        build_haar_kernel(h) for h in HAAR_HALF_WIDTHS
+    kernels = [
+        k
+        for h in HAAR_HALF_WIDTHS
+        for k in (build_haar_dwt_wavelet(h), build_haar_dwt_scaling(h))
     ]
     radii = [len(k) // 2 for k in kernels]
     maps3 = MAPPINGS[:, INDEP_MAPS]
@@ -164,14 +158,13 @@ def extract_cwt60(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
     out = np.empty((n, d), dtype=np.float32)
 
     for ki, (k, r) in enumerate(zip(kernels, radii, strict=True)):
-        k_rev = k[::-1]
         off = np.arange(-r, r + 1, dtype=np.int64)
         base = ki * 6
         for start in range(0, n, BATCH_SIZE):
             end = min(n, start + BATCH_SIZE)
             c = positions[start:end] + pad
             win = padded[c[:, None] + off[None, :]]
-            resp = np.tensordot(maps3[win], k_rev, axes=([1], [0]))
+            resp = np.tensordot(maps3[win], k, axes=([1], [0]))
             out[start:end, base : base + 3] = resp.real.astype(np.float32)
             out[start:end, base + 3 : base + 6] = resp.imag.astype(np.float32)
 
@@ -256,7 +249,7 @@ def load_binary_site_datasets(
                         m = m_ct & (sel_s == s_idx)
                         if m.any():
                             tx = seq_fwd if s_idx == 0 else COMPLEMENT[seq_fwd[::-1]]
-                            parts.append(extract_cwt60(tx, sel_c[m]))
+                            parts.append(extract_features(tx, sel_c[m]))
                 return (
                     np.concatenate(parts, axis=0)
                     if parts
@@ -338,7 +331,6 @@ def plot_ablation(
         ax.set_xticks(x)
         ax.set_xticklabels([g[0] for g in ABLATION_GROUPS], fontsize=8.5, color="#000000", rotation=30, ha="right")
         ax.tick_params(axis="x", length=0, pad=6)
-        ax.set_title(title, fontsize=12, color="#000000", pad=8)
         if ax_idx == 0:
             ax.set_ylabel("AUROC", fontsize=11, color="#000000")
         ax.spines["top"].set_visible(False)
@@ -388,14 +380,14 @@ def plot_ablation(
                 zorder=3,
             )
         ax.axhline(0.0, color="#000000", lw=0.9, zorder=2)
-        ax.set_ylim(-0.042, 0.004) if site_key == "GT" else ax.set_ylim(-0.16, 0.01)
+        y_lo = min(-0.042, float(np.min(deltas)) * 1.12)
+        ax.set_ylim(y_lo, 0.006 if site_key == "GT" else 0.01)
         ax.tick_params(axis="y", labelsize=10, colors="#000000")
         ax.set_xticks(x_d)
         ax.set_xticklabels(
             [g[0] for g in delta_groups], fontsize=8.5, color="#000000", rotation=30, ha="right"
         )
         ax.tick_params(axis="x", length=0, pad=6)
-        ax.set_title(title, fontsize=12, color="#000000", pad=8)
         if ax_idx == 0:
             ax.set_ylabel(r"$\Delta$AUROC (vs. Full)", fontsize=11, color="#000000")
         ax.spines["top"].set_visible(False)

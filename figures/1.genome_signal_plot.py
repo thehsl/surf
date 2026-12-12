@@ -18,9 +18,9 @@ from cwt import LUT
 from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
-DEFAULT_SEQUENCE = "ATCTACGTTGGGACG"
+DEFAULT_SEQUENCE = "CGAATGCTAGATCTACGTTGGGACGCTAGTCATAC"
 
-LOW_INTRON_MAPPING = np.array(
+MAPPING_0 = np.array(
     [1.0j, -1.0j, -1.0, 1.0, 0.0j],
     dtype=np.complex128,
 )
@@ -51,7 +51,7 @@ def plot_genome_signal(
     dpi: int,
 ) -> None:
     seq, codes = encode_sequence(sequence)
-    sig = LOW_INTRON_MAPPING[codes]
+    sig = MAPPING_0[codes]
     n = len(seq)
     x = np.arange(n, dtype=np.float64) - (n - 1) / 2.0
     half_span = n / 2.0 + 0.5
@@ -143,10 +143,10 @@ def plot_genome_signal(
     ax.set_zlim(-1.15, 1.15)
     ax.set_xticks(x)
     ax.set_yticks([-1.0, 0.0, 1.0])
-    ax.set_zticks([-1.0, 0.0, 1.0])
+    ax.zaxis.set_ticks([-1.0, 0.0, 1.0])
     ax.set_xticklabels([])
     ax.set_yticklabels([])
-    ax.set_zticklabels([])
+    ax.zaxis.set_ticklabels([])
     ax.set_box_aspect((2.4, 1.0, 1.0))
     ax.view_init(elev=22, azim=-73)
 

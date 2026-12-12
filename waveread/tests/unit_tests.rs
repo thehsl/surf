@@ -48,7 +48,6 @@ fn test_cwt_periods_and_grid_direct_vs_fft() {
         period_max: 24.0,
         num_scales: 16,
         spacing: ScaleSpacing::Log,
-        w0: 6.0,
         max_radius: None,
         mapping: MappingMode::All6EnergySum,
         value_mode: ValueMode::Magnitude,

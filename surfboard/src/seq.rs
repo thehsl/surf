@@ -92,7 +92,7 @@ impl TextReader {
                     )
                 })?;
             let stdout = child.stdout.take().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::Other, "failed to capture gzip stdout")
+                io::Error::other("failed to capture gzip stdout")
             })?;
             Ok(Self {
                 inner: Box::new(BufReader::with_capacity(1 << 20, stdout)),
@@ -116,8 +116,7 @@ impl TextReader {
         if let Some(mut child) = self.child.take() {
             let status = child.wait()?;
             if !status.success() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
+                return Err(io::Error::other(
                     format!("gzip decompression failed with status {status}"),
                 ));
             }
@@ -149,7 +148,7 @@ impl TextWriter {
                     )
                 })?;
             let stdin = child.stdin.take().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::Other, "failed to capture gzip stdin")
+                io::Error::other("failed to capture gzip stdin")
             })?;
             Ok(Self {
                 inner: Some(Box::new(BufWriter::with_capacity(1 << 20, stdin))),
@@ -174,8 +173,7 @@ impl TextWriter {
         if let Some(mut child) = self.child.take() {
             let status = child.wait()?;
             if !status.success() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
+                return Err(io::Error::other(
                     format!("gzip compression failed with status {status}"),
                 ));
             }

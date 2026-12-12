@@ -4,94 +4,15 @@ use std::thread;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use surfboard::cwt::Complex64;
+use surfboard::cwt::{Complex64, build_haar_dwt_wavelet};
 use surfboard::seq::COMPLEMENT;
 
-pub const MORLET_LIMIT: f64 = 8.0;
-
-const NODES: [f64; 8] = [
-    0.09501250983763744,
-    0.2816035507792589,
-    0.4580167776572274,
-    0.6178762444026438,
-    0.7554044083550030,
-    0.8656312023878318,
-    0.9445750230732324,
-    0.9894009349916499,
-];
-
-const WEIGHTS: [f64; 8] = [
-    0.1894506104550685,
-    0.1826034150449236,
-    0.1691565193950025,
-    0.1495959888165767,
-    0.1246289712555339,
-    0.0951585116824928,
-    0.0622535239386479,
-    0.0271524594117541,
-];
-
-pub fn morlet_integral(lower: f64, upper: f64, w0: f64) -> Complex64 {
-    let lower = lower.max(-MORLET_LIMIT);
-    let upper = upper.min(MORLET_LIMIT);
-    if lower >= upper {
-        return Complex64::ZERO;
+pub fn build_haar_kernel(period: f64, max_radius: Option<usize>) -> Vec<Complex64> {
+    let mut half_width = (period * 0.5).round().max(1.0) as usize;
+    if let Some(r) = max_radius {
+        half_width = half_width.min(r.max(1));
     }
-    let squared = w0 * w0;
-    let norm_squared =
-        -(-squared).exp_m1() + 2.0 * (-0.75 * squared).exp() * (-0.25 * squared).exp_m1();
-    let norm = 1.0 / (std::f64::consts::PI.sqrt() * norm_squared).sqrt();
-    let correction = (-0.5 * squared).exp();
-    let segments = ((upper - lower) * 2.0).ceil() as usize;
-    let step = (upper - lower) / segments as f64;
-    let half_step = step * 0.5;
-    let mut sum_re = 0.0f64;
-    let mut sum_im = 0.0f64;
-
-    for segment in 0..segments {
-        let middle = lower + (segment as f64 + 0.5) * step;
-        for k in 0..8 {
-            let delta = NODES[k] * half_step;
-            let left = middle - delta;
-            let right = middle + delta;
-            let el = (-0.5 * left * left).exp();
-            let er = (-0.5 * right * right).exp();
-            let wl = w0 * left;
-            let wr = w0 * right;
-            let (sl, cl) = wl.sin_cos();
-            let (sr, cr) = wr.sin_cos();
-            let term_re = el * (cl - correction) + er * (cr - correction);
-            let term_im = -el * sl - er * sr;
-            let w = WEIGHTS[k] * half_step;
-            sum_re += w * term_re;
-            sum_im += w * term_im;
-        }
-    }
-
-    Complex64 {
-        re: norm * sum_re,
-        im: norm * sum_im,
-    }
-}
-
-pub fn build_kernel(period: f64, w0: f64, radius: Option<usize>) -> Vec<Complex64> {
-    let dilation = period * w0 / (2.0 * std::f64::consts::PI);
-    let mut natural = (MORLET_LIMIT * dilation + 0.5).ceil() as usize;
-    if let Some(r) = radius {
-        natural = natural.min(r);
-    }
-    let len = 2 * natural + 1;
-    let sqrt_d = dilation.sqrt();
-    let mut kernel = Vec::with_capacity(len);
-    for tap in 0..len {
-        let disp = tap as f64 - natural as f64;
-        let val = morlet_integral((disp - 0.5) / dilation, (disp + 0.5) / dilation, w0);
-        kernel.push(Complex64 {
-            re: sqrt_d * val.re,
-            im: sqrt_d * val.im,
-        });
-    }
-    kernel
+    build_haar_dwt_wavelet(half_width)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,8 +24,6 @@ pub enum ScaleSpacing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MappingMode {
     All6EnergySum,
-    Bp,
-    LowIntron,
     Canonical(usize),
 }
 
@@ -112,21 +31,17 @@ impl MappingMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::All6EnergySum => "All 6 mappings (Σ|W|²)",
-            Self::Bp => "bp (A=1, C=i, G=-i, T=-1)",
-            Self::LowIntron => "low-intron (A=i, C=-i, G=-1, T=1)",
-            Self::Canonical(0) => "Map 0 (1, i, -1, -i)",
-            Self::Canonical(1) => "Map 1 (1, i, -i, -1)",
-            Self::Canonical(2) => "Map 2 (1, -1, i, -i)",
-            Self::Canonical(3) => "Map 3 (1, -1, -i, i)",
-            Self::Canonical(4) => "Map 4 (1, -i, i, -1)",
-            Self::Canonical(_) => "Map 5 (1, -i, -1, i)",
+            Self::Canonical(0) => "Map 0 (A=i, C=-i, G=-1, T=1)",
+            Self::Canonical(1) => "Map 1 (A=1, C=i, G=-1, T=-i)",
+            Self::Canonical(2) => "Map 2 (A=1, C=i, G=-i, T=-1)",
+            Self::Canonical(3) => "Map 3 (A=-i, C=i, G=-1, T=1)",
+            Self::Canonical(4) => "Map 4 (A=1, C=-i, G=-1, T=i)",
+            Self::Canonical(_) => "Map 5 (A=1, C=-i, G=i, T=-1)",
         }
     }
 
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 7] = [
         Self::All6EnergySum,
-        Self::Bp,
-        Self::LowIntron,
         Self::Canonical(0),
         Self::Canonical(1),
         Self::Canonical(2),
@@ -171,7 +86,6 @@ pub struct CwtParams {
     pub period_max: f64,
     pub num_scales: usize,
     pub spacing: ScaleSpacing,
-    pub w0: f64,
     pub max_radius: Option<usize>,
     pub mapping: MappingMode,
     pub value_mode: ValueMode,
@@ -186,7 +100,6 @@ impl Default for CwtParams {
             period_max: 32.0,
             num_scales: 32,
             spacing: ScaleSpacing::Log,
-            w0: 6.0,
             max_radius: Some(512),
             mapping: MappingMode::All6EnergySum,
             value_mode: ValueMode::Magnitude,
@@ -215,13 +128,12 @@ impl CwtParams {
             .collect()
     }
 
-    fn kernel_key(&self) -> (u64, u64, usize, ScaleSpacing, u64, Option<usize>) {
+    fn kernel_key(&self) -> (u64, u64, usize, ScaleSpacing, Option<usize>) {
         (
             self.period_min.to_bits(),
             self.period_max.to_bits(),
             self.num_scales,
             self.spacing,
-            self.w0.to_bits(),
             self.max_radius,
         )
     }
@@ -236,7 +148,7 @@ struct CachedKernel {
 }
 
 struct KernelCache {
-    key: (u64, u64, usize, ScaleSpacing, u64, Option<usize>),
+    key: (u64, u64, usize, ScaleSpacing, Option<usize>),
     kernels: Vec<CachedKernel>,
 }
 
@@ -246,7 +158,7 @@ impl KernelCache {
         let kernels: Vec<CachedKernel> = periods
             .into_par_iter()
             .map(|period| {
-                let k = build_kernel(period, params.w0, params.max_radius);
+                let k = build_haar_kernel(period, params.max_radius);
                 let radius = k.len() / 2;
                 let rev_re = k.iter().rev().map(|c| c.re).collect();
                 let rev_im = k.iter().rev().map(|c| c.im).collect();
@@ -365,11 +277,11 @@ fn eval_buckets_direct(
             let base_start = pos0 - r;
             let lo = (-base_start).max(0) as usize;
             let hi = (len - base_start).min(k.orig.len() as i64).max(0) as usize;
-            for i in lo..hi {
+            for (i, c) in k.orig.iter().enumerate().take(hi).skip(lo) {
                 let idx = (base_start + i as i64) as usize;
                 let b = COMPLEMENT[codes[idx] as usize] as usize;
-                re[b] += k.orig[i].re;
-                im[b] += k.orig[i].im;
+                re[b] += c.re;
+                im[b] += c.im;
             }
         }
     }
@@ -407,24 +319,14 @@ fn combine_buckets(re: [f64; 4], im: [f64; 4], mapping: MappingMode, value_mode:
                 + i5 * i5)
                 / 6.0
         }
-        MappingMode::Bp => {
-            let r = re[0] - im[1] + im[2] - re[3];
-            let i = im[0] + re[1] - re[2] - im[3];
-            r * r + i * i
-        }
-        MappingMode::LowIntron => {
-            let r = -im[0] + im[1] - re[2] + re[3];
-            let i = re[0] - re[1] - im[2] + im[3];
-            r * r + i * i
-        }
         MappingMode::Canonical(col) => {
             let (r, i) = match col {
-                0 => (re[0] - im[1] - re[2] + im[3], im[0] + re[1] - im[2] - re[3]),
-                1 => (re[0] - im[1] + im[2] - re[3], im[0] + re[1] - re[2] - im[3]),
-                2 => (re[0] - re[1] - im[2] + im[3], im[0] - im[1] + re[2] - re[3]),
-                3 => (re[0] - re[1] + im[2] - im[3], im[0] - im[1] - re[2] + re[3]),
-                4 => (re[0] + im[1] - im[2] - re[3], im[0] - re[1] + re[2] - im[3]),
-                _ => (re[0] + im[1] - re[2] - im[3], im[0] - re[1] - im[2] + re[3]),
+                0 => (-im[0] + im[1] - re[2] + re[3], re[0] - re[1] - im[2] + im[3]),
+                1 => (re[0] - im[1] - re[2] + im[3], im[0] + re[1] - im[2] - re[3]),
+                2 => (re[0] - im[1] + im[2] - re[3], im[0] + re[1] - re[2] - im[3]),
+                3 => (im[0] - im[1] - re[2] + re[3], -re[0] + re[1] - im[2] + im[3]),
+                4 => (re[0] + im[1] - re[2] - im[3], im[0] - re[1] - im[2] + re[3]),
+                _ => (re[0] + im[1] - im[2] - re[3], im[0] - re[1] + re[2] - im[3]),
             };
             r * r + i * i
         }
@@ -471,7 +373,7 @@ fn compute_scale_row(
             eval_window_fft(codes, win_start0, win_len, k, params)
         };
 
-        for col in 0..width_px {
+        for (col, slot) in row.iter_mut().enumerate().take(width_px) {
             let c_start = view_start + col as f64 * bp_per_px;
             let c_end = c_start + bp_per_px;
             let lo =
@@ -479,15 +381,15 @@ fn compute_scale_row(
             let hi = ((c_end.ceil() as i64 - 1) - win_start0).clamp(lo as i64, win_len as i64 - 1)
                 as usize;
             if lo == hi {
-                row[col] = per_base[lo];
+                *slot = per_base[lo];
             } else {
                 match params.pooling {
                     PoolMode::Mean => {
                         let sum: f32 = per_base[lo..=hi].iter().sum();
-                        row[col] = sum / (hi - lo + 1) as f32;
+                        *slot = sum / (hi - lo + 1) as f32;
                     }
                     PoolMode::Max => {
-                        row[col] = per_base[lo..=hi]
+                        *slot = per_base[lo..=hi]
                             .iter()
                             .copied()
                             .fold(f32::NEG_INFINITY, f32::max);
@@ -500,7 +402,7 @@ fn compute_scale_row(
 
     let sub_samples = if is_preview { 1usize } else { 3usize };
     let seq_len = codes.len() as i64;
-    for col in 0..width_px {
+    for (col, slot) in row.iter_mut().enumerate().take(width_px) {
         let mut acc = match params.pooling {
             PoolMode::Mean => 0.0f32,
             PoolMode::Max => f32::NEG_INFINITY,
@@ -518,7 +420,7 @@ fn compute_scale_row(
             }
             cnt += 1;
         }
-        row[col] = match params.pooling {
+        *slot = match params.pooling {
             PoolMode::Mean => {
                 if cnt > 0 {
                     acc / cnt as f32
@@ -575,7 +477,7 @@ fn eval_window_fft(
 
     for base in 0u8..4u8 {
         sig.fill(Complex64::ZERO);
-        for i in 0..seg_len {
+        for (i, slot) in sig.iter_mut().enumerate().take(seg_len) {
             let g_idx = seg_start + i as i64;
             if g_idx >= 0 && g_idx < seq_len {
                 let raw = codes[g_idx as usize];
@@ -584,7 +486,7 @@ fn eval_window_fft(
                     CwtStrand::ReverseComplement => COMPLEMENT[raw as usize],
                 };
                 if oriented == base {
-                    sig[i].re = 1.0;
+                    slot.re = 1.0;
                 }
             }
         }
@@ -681,11 +583,10 @@ fn compute_cwt_grid_with_cache(
         .kernels
         .par_iter()
         .map(|k| {
-            if let Some((latest, generation)) = cancel_gen {
-                if latest.load(Ordering::Relaxed) != generation {
+            if let Some((latest, generation)) = cancel_gen
+                && latest.load(Ordering::Relaxed) != generation {
                     return None;
                 }
-            }
             Some(compute_scale_row(
                 codes, view_start, view_end, width_px, k, params, is_preview,
             ))
@@ -778,11 +679,10 @@ impl CwtWorker {
                     req.is_preview,
                     k_cache,
                     Some((&latest_for_thread, req.generation)),
-                ) {
-                    if res_tx.send(result).is_ok() {
+                )
+                    && res_tx.send(result).is_ok() {
                         egui_ctx.request_repaint();
                     }
-                }
             }
         });
 

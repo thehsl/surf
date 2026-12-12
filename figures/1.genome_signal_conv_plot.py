@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -15,15 +14,19 @@ import matplotlib.pyplot as plt
 
 plt.rcParams["svg.fonttype"] = "none"
 import numpy as np
-from cwt import LUT, MORLET_LIMIT, W0, build_haar_kernel, build_kernel
+from cwt import (
+    LUT,
+    build_haar_dwt_scaling,
+    build_haar_dwt_wavelet,
+)
 from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
-DEFAULT_SEQUENCE = "ATCTACGTTGGGACG"
-DEFAULT_PERIOD = 3.0
-DEFAULT_POSITIONS: tuple[int, int] = (6, 11)
+DEFAULT_SEQUENCE = "CGAATGCTAGATCTACGTTGGGACGCTAGTCATAC"
+DEFAULT_PERIOD = 2.0
+DEFAULT_POSITIONS: tuple[int, int] = (12, 24)
 
-LOW_INTRON_MAPPING = np.array(
+MAPPING_0 = np.array(
     [1.0j, -1.0j, -1.0, 1.0, 0.0j],
     dtype=np.complex128,
 )
@@ -50,29 +53,28 @@ def encode_sequence(seq: str) -> tuple[str, np.ndarray]:
     return clean, codes
 
 
-def continuous_morlet(t: np.ndarray, period: float, w0: float = W0) -> np.ndarray:
-    dilation = period * w0 / (2.0 * math.pi)
-    u = t / dilation
-    squared = w0 * w0
-    norm_squared = -math.expm1(-squared) + 2.0 * math.exp(-0.75 * squared) * math.expm1(
-        -0.25 * squared
-    )
-    norm = 1.0 / math.sqrt(math.sqrt(math.pi) * norm_squared)
-    correction = math.exp(-0.5 * squared)
-    psi = norm * np.exp(-0.5 * u * u) * (np.exp(-1j * w0 * u) - correction)
-    return np.where(np.abs(u) <= MORLET_LIMIT, psi / math.sqrt(dilation), 0.0 + 0.0j)
-
-
-def continuous_haar(t: np.ndarray, half_width: int, kernel: np.ndarray) -> np.ndarray:
-    h = float(half_width)
-    re = np.where((t > -h) & (t < 0.0), 1.0, np.where((t > 0.0) & (t < h), -1.0, 0.0))
-    eps = 0.25
-    im = (1.0 / (2.0 * math.pi)) * np.log(
-        ((t - h) ** 2 + eps * eps) * ((t + h) ** 2 + eps * eps) / ((t * t + eps * eps) ** 2)
-    )
-    psi = re + 1j * im
-    norm_scale = float(np.max(np.abs(kernel.real))) / max(float(np.max(np.abs(re))), 1e-12)
-    return psi * norm_scale
+def build_step_curve(
+    x_center: float, kernel: np.ndarray, half_span: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    radius = len(kernel) // 2
+    xs: list[float] = [-half_span]
+    ys: list[float] = [0.0]
+    zs: list[float] = [0.0]
+    for u in range(-radius, radius + 1):
+        kv = kernel[radius - u]
+        x0 = max(-half_span, x_center + u - 0.5)
+        x1 = min(half_span, x_center + u + 0.5)
+        if x1 <= x0:
+            continue
+        re = float(kv.real)
+        im = float(kv.imag)
+        xs.extend([x0, x0, x1])
+        ys.extend([ys[-1], re, re])
+        zs.extend([zs[-1], im, im])
+    xs.extend([xs[-1], half_span])
+    ys.extend([0.0, 0.0])
+    zs.extend([0.0, 0.0])
+    return np.array(xs), np.array(ys), np.array(zs)
 
 
 def compute_convolution_energy(
@@ -80,7 +82,9 @@ def compute_convolution_energy(
 ) -> tuple[np.ndarray, np.ndarray]:
     radius = len(kernel) // 2
     conv = np.convolve(sig, kernel, mode="full")[radius : radius + len(sig)]
-    energy = (conv.real * conv.real + conv.imag * conv.imag).astype(np.float64)
+    re = np.real(conv)
+    im = np.imag(conv)
+    energy = (re * re + im * im).astype(np.float64)
     return conv, energy
 
 
@@ -177,10 +181,7 @@ def draw_wavelet_overlay(
     x: np.ndarray,
     half_span: float,
     center_idx: int,
-    period: float,
-    w0: float,
     kernel: np.ndarray,
-    wavelet: str = "morlet",
 ) -> None:
     x_center = float(x[center_idx])
     radius = len(kernel) // 2
@@ -196,16 +197,11 @@ def draw_wavelet_overlay(
             tap_re.append(float(kv.real))
             tap_im.append(float(kv.imag))
 
-    t_cont = np.linspace(-half_span, half_span, 2000)
-    psi_cont = (
-        continuous_haar(-(t_cont - x_center), int(round(period)), kernel)
-        if wavelet == "haar"
-        else continuous_morlet(-(t_cont - x_center), period, w0)
-    )
+    sx, sy, sz = build_step_curve(x_center, kernel, half_span)
     ax.plot(
-        t_cont,
-        psi_cont.real,
-        psi_cont.imag,
+        sx,
+        sy,
+        sz,
         color=WAVELET_COLOR,
         lw=2.0,
         zorder=10,
@@ -240,10 +236,10 @@ def draw_wavelet_overlay(
     ax.set_zlim(-1.15, 1.15)
     ax.set_xticks(x)
     ax.set_yticks([-1.0, 0.0, 1.0])
-    ax.set_zticks([-1.0, 0.0, 1.0])
+    ax.zaxis.set_ticks([-1.0, 0.0, 1.0])
     ax.set_xticklabels([])
     ax.set_yticklabels([])
-    ax.set_zticklabels([])
+    ax.zaxis.set_ticklabels([])
     ax.set_box_aspect((2.4, 1.0, 1.0))
     ax.view_init(elev=22, azim=-73)
 
@@ -251,11 +247,10 @@ def draw_wavelet_overlay(
 def plot_genome_signal_conv(
     sequence: str,
     period: float,
-    w0: float,
     positions: Sequence[int],
     output: Path,
     dpi: int,
-    wavelet: str = "morlet",
+    component: str = "detail",
 ) -> None:
     seq, codes = encode_sequence(sequence)
     n = len(seq)
@@ -268,8 +263,13 @@ def plot_genome_signal_conv(
                 f"Position {pos} out of range for sequence of length {n} (1..{n})"
             )
 
-    sig = LOW_INTRON_MAPPING[codes]
-    kernel = build_haar_kernel(int(round(period))) if wavelet == "haar" else build_kernel(period, w0)
+    sig = MAPPING_0[codes]
+    hw = max(1, round(period))
+    kernel = (
+        build_haar_dwt_scaling(hw)[::-1]
+        if component == "approx"
+        else build_haar_dwt_wavelet(hw)[::-1]
+    )
     conv, energy = compute_convolution_energy(sig, kernel)
 
     x = np.arange(n, dtype=np.float64) - (n - 1) / 2.0
@@ -283,7 +283,7 @@ def plot_genome_signal_conv(
         ax3d = fig.add_subplot(len(indices), 1, snapshot, projection="3d")
         assert isinstance(ax3d, Axes3D)
         draw_genome_signal(ax3d, seq, sig, x, half_span)
-        draw_wavelet_overlay(ax3d, x, half_span, center_idx, period, w0, kernel, wavelet=wavelet)
+        draw_wavelet_overlay(ax3d, x, half_span, center_idx, kernel)
         w = conv[center_idx]
         e = float(energy[center_idx])
         print(
@@ -311,14 +311,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_PERIOD,
     )
     parser.add_argument(
-        "--w0",
-        type=float,
-        default=W0,
-    )
-    parser.add_argument(
-        "--wavelet",
-        choices=("morlet", "haar"),
-        default="morlet",
+        "--component",
+        choices=("detail", "approx"),
+        default="detail",
     )
     parser.add_argument(
         "--positions",
@@ -330,7 +325,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--output",
         type=Path,
-        default=Path("genome_signal_conv.svg"),
+        default=Path("genome_signal_conv-haar-dwt.svg"),
     )
     parser.add_argument(
         "--dpi",
@@ -345,11 +340,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     plot_genome_signal_conv(
         args.sequence,
         args.period,
-        args.w0,
         args.positions,
         args.output,
         args.dpi,
-        wavelet=args.wavelet,
+        component=args.component,
     )
 
 

@@ -349,11 +349,10 @@ impl WaveReadApp {
         let mut render_preview: Option<bool> = None;
 
         if let Some(vp) = &mut self.viewport {
-            if let Some(pos) = response.hover_pos() {
-                if plot_rect.contains(pos) {
+            if let Some(pos) = response.hover_pos()
+                && plot_rect.contains(pos) {
                     vp.hover_bp = Some(vp.x_to_bp(pos.x, plot_rect));
                 }
-            }
 
             if response.drag_started() && shift_held {
                 if let Some(pos) = response.interact_pointer_pos() {
@@ -369,12 +368,11 @@ impl WaveReadApp {
                     }
                 }
             } else if response.drag_stopped() && self.rubber_anchor_bp.is_some() {
-                if let Some((a, b)) = vp.rubber_band.take() {
-                    if (b - a).abs() >= 5.0 {
+                if let Some((a, b)) = vp.rubber_band.take()
+                    && (b - a).abs() >= 5.0 {
                         vp.set_range(a, b);
                         render_preview = Some(false);
                     }
-                }
                 self.rubber_anchor_bp = None;
             } else if response.dragged_by(egui::PointerButton::Primary) {
                 let dx = response.drag_delta().x;
@@ -535,22 +533,20 @@ impl WaveReadApp {
 
                 let mut nav_gene: Option<(f64, f64)> = None;
                 if let (Some(data), Some(vp)) = (&self.data, &self.viewport) {
-                    if ui.button("◀ Prev Gene").clicked() {
-                        if let Some(tr) = data.prev_transcript(&vp.seqid, vp.start.round() as i64) {
+                    if ui.button("◀ Prev Gene").clicked()
+                        && let Some(tr) = data.prev_transcript(&vp.seqid, vp.start.round() as i64) {
                             let span = (tr.end - tr.start + 1).max(100) as f64;
                             let pad = (span * 0.25).max(200.0);
                             nav_gene =
                                 Some(((tr.start as f64 - pad).max(1.0), tr.end as f64 + pad));
                         }
-                    }
-                    if ui.button("Next Gene ▶").clicked() {
-                        if let Some(tr) = data.next_transcript(&vp.seqid, vp.start.round() as i64) {
+                    if ui.button("Next Gene ▶").clicked()
+                        && let Some(tr) = data.next_transcript(&vp.seqid, vp.start.round() as i64) {
                             let span = (tr.end - tr.start + 1).max(100) as f64;
                             let pad = (span * 0.25).max(200.0);
                             nav_gene =
                                 Some(((tr.start as f64 - pad).max(1.0), tr.end as f64 + pad));
                         }
-                    }
                 }
                 if let Some((s, e)) = nav_gene {
                     if let Some(vp) = &mut self.viewport {
@@ -682,11 +678,6 @@ impl WaveReadApp {
                             )
                             .changed();
                     });
-
-                    ui.label("Morlet ω₀");
-                    cwt_changed |= ui
-                        .add(egui::Slider::new(&mut self.cwt_params.w0, 2.0..=14.0).max_decimals(2))
-                        .changed();
 
                     let mut has_cap = self.cwt_params.max_radius.is_some();
                     if ui.checkbox(&mut has_cap, "Cap kernel radius").changed() {
@@ -957,8 +948,8 @@ impl eframe::App for WaveReadApp {
                 let (ruler_plot, ruler_resp) = draw_ruler_track(ui, &vp_snapshot, seq_ref);
 
                 let mut gene_out = None;
-                if self.show_gene_track {
-                    if let Some(data) = &self.data {
+                if self.show_gene_track
+                    && let Some(data) = &self.data {
                         let out = draw_gene_track(
                             ui,
                             &vp_snapshot,
@@ -969,7 +960,6 @@ impl eframe::App for WaveReadApp {
                         );
                         gene_out = Some(out);
                     }
-                }
 
                 let cwt_h = ui.available_height().max(180.0);
                 let is_rendering = self.in_flight_gen > self.completed_gen

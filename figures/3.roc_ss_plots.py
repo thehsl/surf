@@ -19,11 +19,9 @@ from cwt import (
     HAAR_HALF_WIDTHS,
     LUT,
     MAPPINGS,
-    MORLET_PERIODS,
-    W0,
     _motif_mask,
-    build_haar_kernel,
-    build_kernel,
+    build_haar_dwt_scaling,
+    build_haar_dwt_wavelet,
     open_text,
     read_fasta,
 )
@@ -38,13 +36,13 @@ FIT_SAMPLES = 5000
 EVAL_SAMPLES = 5000
 INDEP_MAPS = (0, 2, 4)
 BATCH_SIZE = 50_000
-FEAT_DIM = (len(MORLET_PERIODS) + len(HAAR_HALF_WIDTHS)) * 6
+SINGLE_FEAT_DIM = 2 * len(HAAR_HALF_WIDTHS) * 6
+FEAT_DIM = 2 * SINGLE_FEAT_DIM
 
 DATASETS: tuple[tuple[str, str, str, str, str], ...] = (
     ("arabidopsis", "A. thaliana", "data/whole_genome/arabidopsis.fasta", "data/whole_genome/arabidopsis.gff3", "#de600f"),
     ("rice", "O. sativa", "data/whole_genome/rice.fasta", "data/whole_genome/rice.gff3", "#169243"),
     ("fly", "D. melanogaster", "data/whole_genome/fly.fasta", "data/whole_genome/fly.gff3", "#339cd1"),
-    ("human", "H. sapiens", "data/whole_genome/human.fasta", "data/whole_genome/human.gff3", "#d5206d"),
 )
 
 SITE_SPECS: tuple[tuple[str, str, str, int], ...] = (
@@ -120,33 +118,40 @@ def build_tx_masks(
     return pos_masks, gene_masks
 
 
-def extract_cwt60(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
+def extract_features(
+    seq: np.ndarray,
+    positions: np.ndarray,
+    pair_offsets: tuple[int, int] = (0, 1),
+) -> np.ndarray:
     d = FEAT_DIM
     if len(positions) == 0:
         return np.empty((0, d), dtype=np.float32)
 
-    kernels = [build_kernel(p, W0) for p in MORLET_PERIODS] + [
-        build_haar_kernel(h) for h in HAAR_HALF_WIDTHS
+    kernels = [
+        k
+        for h in HAAR_HALF_WIDTHS
+        for k in (build_haar_dwt_wavelet(h), build_haar_dwt_scaling(h))
     ]
     radii = [len(k) // 2 for k in kernels]
     maps3 = MAPPINGS[:, INDEP_MAPS]
 
-    pad = max(radii) + 1
+    pad = max(radii) + max(abs(pair_offsets[0]), abs(pair_offsets[1])) + 1
     padded = np.pad(seq, pad, mode="constant", constant_values=4)
     n = len(positions)
     out = np.empty((n, d), dtype=np.float32)
 
-    for ki, (k, r) in enumerate(zip(kernels, radii, strict=True)):
-        k_rev = k[::-1]
-        off = np.arange(-r, r + 1, dtype=np.int64)
-        base = ki * 6
-        for start in range(0, n, BATCH_SIZE):
-            end = min(n, start + BATCH_SIZE)
-            c = positions[start:end] + pad
-            win = padded[c[:, None] + off[None, :]]
-            resp = np.tensordot(maps3[win], k_rev, axes=([1], [0]))
-            out[start:end, base : base + 3] = resp.real.astype(np.float32)
-            out[start:end, base + 3 : base + 6] = resp.imag.astype(np.float32)
+    for p_idx, p_off in enumerate(pair_offsets):
+        col_off = p_idx * SINGLE_FEAT_DIM
+        for ki, (k, r) in enumerate(zip(kernels, radii, strict=True)):
+            off = np.arange(-r, r + 1, dtype=np.int64)
+            base = col_off + ki * 6
+            for start in range(0, n, BATCH_SIZE):
+                end = min(n, start + BATCH_SIZE)
+                c = positions[start:end] + p_off + pad
+                win = padded[c[:, None] + off[None, :]]
+                resp = np.tensordot(maps3[win], k, axes=([1], [0]))
+                out[start:end, base : base + 3] = resp.real.astype(np.float32)
+                out[start:end, base + 3 : base + 6] = resp.imag.astype(np.float32)
 
     return out
 
@@ -210,7 +215,12 @@ def load_binary_site_datasets(
     result: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
     for name, _title, _motif, _off in SITE_SPECS:
-        def build_split(items: list[tuple[str, int, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
+        pair_offsets = (0, 1) if name == "GT" else (-1, 0)
+
+        def build_split(
+            items: list[tuple[str, int, np.ndarray]],
+            pair_offsets: tuple[int, int] = pair_offsets,
+        ) -> tuple[np.ndarray, np.ndarray]:
             total = sum(len(c) for _, _, c in items)
             fit_idx, eval_idx = split_fit_eval(total, rng, fit_samples, eval_samples)
             c_names = np.concatenate([np.full(len(c), ct, dtype=object) for ct, _, c in items])
@@ -229,7 +239,7 @@ def load_binary_site_datasets(
                         m = m_ct & (sel_s == s_idx)
                         if m.any():
                             tx = seq_fwd if s_idx == 0 else COMPLEMENT[seq_fwd[::-1]]
-                            parts.append(extract_cwt60(tx, sel_c[m]))
+                            parts.append(extract_features(tx, sel_c[m], pair_offsets))
                 return (
                     np.concatenate(parts, axis=0)
                     if parts
@@ -281,16 +291,17 @@ def plot_roc(
                 f"{key:<12} {site_key}: fit={len(y_fit):,} eval={len(y_eval):,} "
                 f"(pos={int(y_eval.sum()):,}) AUROC={auc:.4f}"
             )
+            disp_tex = disp.replace(" ", r"\ ")
             ax.plot(
                 fpr,
                 tpr,
                 color=color,
                 lw=2.0,
-                label=rf"$\it{{{disp.replace(' ', r'\ ')}}}$ ({auc:.3f})",
+                label=rf"$\it{{{disp_tex}}}$ ({auc:.3f})",
                 zorder=3,
             )
 
-    for ax, (_site_key, title, _motif, _off) in zip(axes, SITE_SPECS, strict=True):
+    for ax, (_site_key, _title, _motif, _off) in zip(axes, SITE_SPECS, strict=True):
         ax.plot([0, 1], [0, 1], linestyle="--", color="#888888", lw=1.0, zorder=1)
         ax.set_facecolor("white")
         ax.set_xlim(-0.02, 1.02)
@@ -299,7 +310,6 @@ def plot_roc(
         ax.set_xticks([0.0, 0.5, 1.0])
         ax.set_yticks([0.0, 0.5, 1.0])
         ax.tick_params(labelsize=10, colors="#000000")
-        ax.set_title(title, fontsize=12, color="#000000", pad=8)
         ax.set_xlabel("False positive rate", fontsize=11, color="#000000")
         ax.set_ylabel("True positive rate", fontsize=11, color="#000000")
         ax.spines["top"].set_visible(False)

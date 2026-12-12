@@ -21,31 +21,29 @@ from cwt import (
     HAAR_HALF_WIDTHS,
     LUT,
     MAPPINGS,
-    MORLET_PERIODS,
-    W0,
     _motif_mask,
-    build_haar_kernel,
-    build_kernel,
+    build_haar_dwt_scaling,
+    build_haar_dwt_wavelet,
     open_text,
     read_fasta,
 )
 from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
-from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 
 SEED = 0
-MAX_SAMPLES = 50
+MAX_SAMPLES = 200
 FIT_SAMPLES = 5000
 INDEP_MAPS = (0, 2, 4)
 BATCH_SIZE = 50_000
-FEAT_DIM = (len(MORLET_PERIODS) + len(HAAR_HALF_WIDTHS)) * 6
+SINGLE_FEAT_DIM = 2 * len(HAAR_HALF_WIDTHS) * 6
+FEAT_DIM = 2 * SINGLE_FEAT_DIM
 
 DATASETS: tuple[tuple[str, str, str, str], ...] = (
     ("arabidopsis", "A. thaliana", "data/whole_genome/arabidopsis.fasta", "data/whole_genome/arabidopsis.gff3"),
     ("rice", "O. sativa", "data/whole_genome/rice.fasta", "data/whole_genome/rice.gff3"),
     ("fly", "D. melanogaster", "data/whole_genome/fly.fasta", "data/whole_genome/fly.gff3"),
-    ("human", "H. sapiens", "data/whole_genome/human.fasta", "data/whole_genome/human.gff3"),
 )
 
 SITE_SPECS: tuple[tuple[str, str, int, int, int], ...] = (
@@ -131,33 +129,40 @@ def build_tx_masks(
     return pos_masks, gene_masks
 
 
-def extract_cwt60(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
+def extract_features(
+    seq: np.ndarray,
+    positions: np.ndarray,
+    pair_offsets: tuple[int, int] = (0, 1),
+) -> np.ndarray:
     d = FEAT_DIM
     if len(positions) == 0:
         return np.empty((0, d), dtype=np.float32)
 
-    kernels = [build_kernel(p, W0) for p in MORLET_PERIODS] + [
-        build_haar_kernel(h) for h in HAAR_HALF_WIDTHS
+    kernels = [
+        k
+        for h in HAAR_HALF_WIDTHS
+        for k in (build_haar_dwt_wavelet(h), build_haar_dwt_scaling(h))
     ]
     radii = [len(k) // 2 for k in kernels]
     maps3 = MAPPINGS[:, INDEP_MAPS]
 
-    pad = max(radii) + 1
+    pad = max(radii) + max(abs(pair_offsets[0]), abs(pair_offsets[1])) + 1
     padded = np.pad(seq, pad, mode="constant", constant_values=4)
     n = len(positions)
     out = np.empty((n, d), dtype=np.float32)
 
-    for ki, (k, r) in enumerate(zip(kernels, radii, strict=True)):
-        k_rev = k[::-1]
-        off = np.arange(-r, r + 1, dtype=np.int64)
-        base = ki * 6
-        for start in range(0, n, BATCH_SIZE):
-            end = min(n, start + BATCH_SIZE)
-            c = positions[start:end] + pad
-            win = padded[c[:, None] + off[None, :]]
-            resp = np.tensordot(maps3[win], k_rev, axes=([1], [0]))
-            out[start:end, base : base + 3] = resp.real.astype(np.float32)
-            out[start:end, base + 3 : base + 6] = resp.imag.astype(np.float32)
+    for p_idx, p_off in enumerate(pair_offsets):
+        col_off = p_idx * SINGLE_FEAT_DIM
+        for ki, (k, r) in enumerate(zip(kernels, radii, strict=True)):
+            off = np.arange(-r, r + 1, dtype=np.int64)
+            base = col_off + ki * 6
+            for start in range(0, n, BATCH_SIZE):
+                end = min(n, start + BATCH_SIZE)
+                c = positions[start:end] + p_off + pad
+                win = padded[c[:, None] + off[None, :]]
+                resp = np.tensordot(maps3[win], k, axes=([1], [0]))
+                out[start:end, base : base + 3] = resp.real.astype(np.float32)
+                out[start:end, base + 3 : base + 6] = resp.imag.astype(np.float32)
 
     return out
 
@@ -223,7 +228,11 @@ def load_4class_dataset(
     X_eval_parts: list[np.ndarray] = []
     y_eval_parts: list[np.ndarray] = []
 
-    def append_class(items: list[tuple[str, int, np.ndarray]], cls_id: int) -> None:
+    def append_class(
+        items: list[tuple[str, int, np.ndarray]],
+        cls_id: int,
+        pair_offsets: tuple[int, int],
+    ) -> None:
         total = sum(len(c) for _, _, c in items)
         if total == 0:
             return
@@ -244,7 +253,7 @@ def load_4class_dataset(
                     m = m_ct & (sel_s == s_idx)
                     if m.any():
                         tx = seq_fwd if s_idx == 0 else COMPLEMENT[seq_fwd[::-1]]
-                        parts.append(extract_cwt60(tx, sel_c[m]))
+                        parts.append(extract_features(tx, sel_c[m], pair_offsets))
             return (
                 np.concatenate(parts, axis=0)
                 if parts
@@ -261,8 +270,9 @@ def load_4class_dataset(
             y_eval_parts.append(np.full(len(Xe), cls_id, dtype=np.int8))
 
     for name, _motif, _off, pos_cls_id, neg_cls_id in SITE_SPECS:
-        append_class(pos_items[name], pos_cls_id)
-        append_class(neg_items[name], neg_cls_id)
+        pair_offsets = (0, 1) if name == "GT" else (-1, 0)
+        append_class(pos_items[name], pos_cls_id, pair_offsets)
+        append_class(neg_items[name], neg_cls_id, pair_offsets)
 
     return (
         np.concatenate(X_fit_parts, axis=0),
@@ -279,7 +289,7 @@ def plot_species(
     fit_samples: int = FIT_SAMPLES,
 ) -> None:
     n_sp = len(datasets)
-    fig, axes = plt.subplots(2, n_sp, figsize=(3.8 * n_sp, 7.6), facecolor="white", dpi=220)
+    fig, axes = plt.subplots(1, n_sp, figsize=(3.8 * n_sp, 4.1), facecolor="white", dpi=220, squeeze=False)
 
     for col, (key, disp, fasta, gff) in enumerate(datasets):
         X_fit, y_fit, X_eval, y_eval = load_4class_dataset(
@@ -293,39 +303,40 @@ def plot_species(
         X_fit_s = scaler.fit_transform(X_fit)
         X_eval_s = scaler.transform(X_eval)
 
-        lda = LinearDiscriminantAnalysis(n_components=3)
-        lda.fit(X_fit_s, y_fit)
-        emb = np.asarray(lda.transform(X_eval_s))
-        evr = lda.explained_variance_ratio_
+        pca = PCA(n_components=2, random_state=SEED)
+        pca.fit(X_fit_s)
+        emb = np.asarray(pca.transform(X_eval_s))
+        if emb[y_eval == 2, 0].mean() > emb[y_eval == 3, 0].mean():
+            emb[:, 0] = -emb[:, 0]
+        if emb[y_eval == 2, 1].mean() < emb[y_eval == 0, 1].mean():
+            emb[:, 1] = -emb[:, 1]
+        evr = pca.explained_variance_ratio_
         n_pos = int((y_eval >= 2).sum())
         n_neg = int((y_eval < 2).sum())
         print(
             f"{key}: fit={len(y_fit):,}, eval={len(y_eval):,} (pos={n_pos:,}, neg={n_neg:,}), "
-            f"evr=({evr[0]:.3f}, {evr[1]:.3f}, {evr[2]:.3f})"
+            f"evr=({evr[0]:.3f}, {evr[1]:.3f})"
         )
 
-        for row, (xi, yi) in enumerate(((0, 1), (1, 2))):
-            ax = axes[row, col]
-            ax.set_facecolor("white")
-            for cls_id, _label, color, marker, zo, _alpha, pt_s in CLASS_STYLES:
-                sel = y_eval == cls_id
-                if sel.any():
-                    ax.scatter(
-                        emb[sel, xi],
-                        emb[sel, yi],
-                        facecolors=to_rgba(color, 0.24),
-                        marker=marker,
-                        s=pt_s * 0.65,
-                        edgecolors=to_rgba(color, 0.9),
-                        linewidths=1.1,
-                        zorder=zo,
-                    )
-            if row == 0:
-                ax.set_title(disp, fontsize=11, fontstyle="italic", color="#000000")
-            ax.set_xlabel(f"LD{xi + 1} ({evr[xi] * 100:.1f}%)", fontsize=9)
-            ax.set_ylabel(f"LD{yi + 1} ({evr[yi] * 100:.1f}%)", fontsize=9)
-            ax.set_xticks([])
-            ax.set_yticks([])
+        ax = axes[0, col]
+        ax.set_facecolor("white")
+        for cls_id, _label, color, marker, zo, _alpha, pt_s in CLASS_STYLES:
+            sel = y_eval == cls_id
+            if sel.any():
+                ax.scatter(
+                    emb[sel, 0],
+                    emb[sel, 1],
+                    facecolors=to_rgba(color, 0.24),
+                    marker=marker,
+                    s=pt_s * 0.65,
+                    edgecolors=to_rgba(color, 0.9),
+                    linewidths=1.1,
+                    zorder=zo,
+                )
+        ax.set_xlabel(f"PC1 ({evr[0] * 100:.1f}%)", fontsize=9)
+        ax.set_ylabel(f"PC2 ({evr[1] * 100:.1f}%)", fontsize=9)
+        ax.set_xticks([])
+        ax.set_yticks([])
 
     handles = [
         Line2D(
@@ -350,7 +361,7 @@ def plot_species(
         bbox_to_anchor=(0.5, 0.0),
     )
 
-    fig.tight_layout(pad=0.8, rect=(0.0, 0.04, 1.0, 1.0))
+    fig.tight_layout(pad=0.8, rect=(0.0, 0.08, 1.0, 1.0))
     out_svg = output.with_suffix(".svg")
     out_png = output.with_suffix(".png")
     fig.savefig(out_svg, format="svg", facecolor="white", bbox_inches="tight")
@@ -362,7 +373,7 @@ def plot_species(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", type=Path, default=Path("lda_ss_4class"))
+    parser.add_argument("--output", type=Path, default=Path("pca_ss_4class"))
     parser.add_argument("--max-samples", type=int, default=MAX_SAMPLES)
     parser.add_argument("--fit-samples", type=int, default=FIT_SAMPLES)
     args = parser.parse_args()

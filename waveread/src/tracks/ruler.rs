@@ -99,11 +99,7 @@ pub fn draw_ruler_track(
                 [Pos2::new(x, ruler_bottom - 7.0), Pos2::new(x, ruler_bottom)],
                 Stroke::new(1.0_f32, Color32::from_rgb(125, 138, 160)),
             );
-            let label = if step >= 1000.0 && (tick % 1000.0).abs() < 1e-3 {
-                format_coord_commas(tick.round() as i64)
-            } else {
-                format_coord_commas(tick.round() as i64)
-            };
+            let label = format_coord_commas(tick.round() as i64);
             plot_painter.text(
                 Pos2::new(x + 3.0, plot_rect.top() + 11.0),
                 Align2::LEFT_CENTER,
