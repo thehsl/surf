@@ -23,6 +23,7 @@ pub struct CandidateSite {
     pub role: Role,
     pub motif: [u8; 2],
     pub score: f64,
+    pub post: f64,
     pub is_seed: bool,
 }
 
@@ -130,12 +131,12 @@ fn fit_and_score(
     mu: &[f64],
     inv_sd: &[f64],
     is_seed: &[bool],
-) -> (Vec<bool>, Vec<f64>) {
+) -> (Vec<bool>, Vec<f64>, Vec<f64>) {
     let n = is_seed.len();
     let n_pos = is_seed.iter().filter(|&&b| b).count();
     let n_neg = n - n_pos;
     if n_pos < 2 || n_neg < 2 {
-        return (is_seed.to_vec(), vec![0.0f64; n]);
+        return (is_seed.to_vec(), vec![0.0f64; n], vec![0.0f64; n]);
     }
     let post = fit_and_decision_function(mat, mu, inv_sd, is_seed, n_pos, n_neg);
     let prior_log_odds = (n_pos as f64 / n_neg as f64).ln();
@@ -147,7 +148,7 @@ fn fit_and_score(
         keep.push(sd || p > 0.0);
         scores.push(if sd { p - prior_log_odds } else { p });
     }
-    (keep, scores)
+    (keep, scores, post)
 }
 
 pub fn build_candidates(
@@ -260,7 +261,7 @@ pub fn build_candidates(
         };
 
         for (role, all_seed, _fits) in role_seeds {
-            let (keep, scores) = fit_and_score(&mat, &mu, &inv_sd, &all_seed);
+            let (keep, scores, post) = fit_and_score(&mat, &mu, &inv_sd, &all_seed);
             let mut row_off = 0usize;
             for (seqid, strand, tx_pos) in &scanned {
                 let size = tx_pos.len();
@@ -273,6 +274,7 @@ pub fn build_candidates(
                             role,
                             motif,
                             score: scores[row_off + idx],
+                            post: post[row_off + idx],
                             is_seed: all_seed[row_off + idx],
                         });
                     }

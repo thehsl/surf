@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use surfboard::annotate::build_output_records;
-use surfboard::chains::{correct_transcripts, valid_orf};
+use surfboard::chains::{correct_transcripts, predict_alternative_splicing, valid_orf};
 use surfboard::gff3::{Transcript, merge, parse_attributes, parse_gff3, write_gff3};
 use surfboard::haar::{
     HAAR_HALF_WIDTHS, HaarComponent, HaarKernels, HaarMode, MAPPINGS, build_haar_dwt_approx,
@@ -13,7 +13,9 @@ use surfboard::seq::{
     LUT, TextWriter, build_tx_seqs, is_stop_codon, read_fasta, revcomp, to_genomic_interval,
     to_tx_interval,
 };
-use surfboard::sites::{build_candidates, extract_seed_info, scan_motif_in_spans};
+use surfboard::sites::{
+    CandidateSite, Role, ValidPairs, build_candidates, extract_seed_info, scan_motif_in_spans,
+};
 
 fn temp_path(name: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -243,4 +245,70 @@ fn test_end_to_end_pipeline_empty_sites() {
     assert!(cands.is_empty());
     let corrected = correct_transcripts(&trs, &cands, &valid_pairs, &tx_seqs);
     assert_eq!(corrected.len(), 1);
+}
+
+#[test]
+fn test_predict_alternative_splicing_all_events() {
+    let seq_str = concat!(
+        "ATGGCC",
+        "GTAACAGGCCGTAAGCCAG",
+        "GCCGCC",
+        "GTCCAG",
+        "GCCTAA"
+    );
+    let fa = temp_path("as_test.fa");
+    std::fs::write(&fa, format!(">chr1\n{seq_str}\n")).unwrap();
+    let genome = read_fasta(&fa).unwrap();
+    let _ = std::fs::remove_file(&fa);
+    let tx_seqs = build_tx_seqs(&genome);
+
+    let mut tr = Transcript::new("chr1".into(), "+".into(), "g1".into(), "t1".into());
+    tr.cds = vec![(1, 6), (26, 31), (38, 43)];
+    tr.exon = tr.cds.clone();
+
+    let mut valid_pairs: ValidPairs = HashSet::new();
+    valid_pairs.insert((*b"GT", *b"AG"));
+
+    let mk = |tx_start: i64, role: Role, score: f64, post: f64, is_seed: bool| CandidateSite {
+        seqid: "chr1".into(),
+        strand: 0,
+        tx_start,
+        role,
+        motif: if role == Role::Donor { *b"GT" } else { *b"AG" },
+        score,
+        post,
+        is_seed,
+    };
+
+    let mut cands = vec![
+        mk(7, Role::Donor, 4.0, 1.5, true),
+        mk(12, Role::Acceptor, 2.0, 2.0, false),
+        mk(17, Role::Donor, 2.0, 2.0, false),
+        mk(24, Role::Acceptor, 1.0, -0.5, true),
+        mk(32, Role::Donor, 1.0, -0.5, true),
+        mk(36, Role::Acceptor, 4.0, 1.5, true),
+    ];
+    cands.sort_by(|a, b| {
+        a.tx_start
+            .cmp(&b.tx_start)
+            .then_with(|| a.role.cmp(&b.role))
+    });
+
+    let res = predict_alternative_splicing(&[tr.clone()], &cands, &valid_pairs, &tx_seqs, 0.0);
+    let chains: HashSet<Vec<(i64, i64)>> = res.iter().map(|t| t.cds.clone()).collect();
+
+    assert!(chains.contains(&vec![(1, 6), (26, 31), (38, 43)]));
+    assert!(chains.contains(&vec![(1, 6), (14, 16), (26, 31), (38, 43)]));
+    assert!(chains.contains(&vec![(1, 6), (38, 43)]));
+    assert!(chains.contains(&vec![(1, 6), (14, 31), (38, 43)]));
+
+    let mut cands_ir = cands.clone();
+    cands_ir[5].post = -0.5;
+    let res_ir =
+        predict_alternative_splicing(&[tr.clone()], &cands_ir, &valid_pairs, &tx_seqs, 0.0);
+    let chains_ir: HashSet<Vec<(i64, i64)>> = res_ir.iter().map(|t| t.cds.clone()).collect();
+    assert!(chains_ir.contains(&vec![(1, 6), (26, 43)]));
+
+    let high_thr = predict_alternative_splicing(&[tr], &cands, &valid_pairs, &tx_seqs, 2.5);
+    assert_eq!(high_thr.len(), 1);
 }

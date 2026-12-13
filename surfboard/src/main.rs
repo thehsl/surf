@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use surfboard::annotate::build_output_records;
-use surfboard::chains::correct_transcripts;
+use surfboard::chains::{correct_transcripts, predict_alternative_splicing};
 use surfboard::gff3::{parse_gff3, write_gff3};
 use surfboard::seq::{build_tx_seqs, read_fasta};
 use surfboard::sites::{build_candidates, extract_seed_info};
@@ -14,6 +14,8 @@ struct Args {
     output: PathBuf,
     target: Option<PathBuf>,
     workers: usize,
+    predict_as: bool,
+    as_min_score: f64,
 }
 
 fn default_output(seed_path: &Path) -> PathBuf {
@@ -36,6 +38,8 @@ fn parse_args() -> Result<Args, String> {
     let mut workers: usize = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
+    let mut predict_as = false;
+    let mut as_min_score: f64 = 0.0;
 
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -62,6 +66,21 @@ fn parse_args() -> Result<Args, String> {
                     return Err("argument --workers: must be >= 1".to_owned());
                 }
             }
+            "--as" => {
+                if inline_val.is_some() {
+                    return Err("argument --as: does not take a value".to_owned());
+                }
+                predict_as = true;
+            }
+            "--as-min-score" => {
+                let raw = next_val(flag, inline_val, &mut it)?;
+                as_min_score = raw.parse::<f64>().map_err(|_| {
+                    format!("argument --as-min-score: invalid float value: '{raw}'")
+                })?;
+                if !as_min_score.is_finite() {
+                    return Err("argument --as-min-score: must be finite".to_owned());
+                }
+            }
             _ => return Err(format!("unrecognized arguments: {arg}")),
         }
     }
@@ -76,6 +95,8 @@ fn parse_args() -> Result<Args, String> {
         output,
         target,
         workers,
+        predict_as,
+        as_min_score,
     })
 }
 
@@ -98,7 +119,18 @@ fn run(args: &Args) -> Result<(), String> {
     let (seed_sites, valid_pairs, merged_by_ss) = extract_seed_info(&transcripts, &tx_seqs);
     let candidates = build_candidates(&genome, &tx_seqs, &seed_sites, &merged_by_ss);
     let corrected = correct_transcripts(&transcripts, &candidates, &valid_pairs, &tx_seqs);
-    let records = build_output_records(&corrected);
+    let final_transcripts = if args.predict_as {
+        predict_alternative_splicing(
+            &corrected,
+            &candidates,
+            &valid_pairs,
+            &tx_seqs,
+            args.as_min_score,
+        )
+    } else {
+        corrected
+    };
+    let records = build_output_records(&final_transcripts);
     let regions = genome.sequence_regions();
     write_gff3(&args.output, &records, &regions)?;
 
