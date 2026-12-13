@@ -94,6 +94,7 @@ def haar_dwt_scalogram(
     levels: int = 5,
     component: str = "detail",
     half_widths: tuple[int, ...] | None = None,
+    mode: str = "energy",
 ) -> np.ndarray:
     n = len(signal)
     if half_widths is None:
@@ -162,8 +163,46 @@ def haar_dwt_scalogram(
         w = (ca + 1j * cb) * inv_s2
         w_re = np.real(w)
         w_im = np.imag(w)
-        energy_dec = (w_re * w_re + w_im * w_im).astype(np.float32)
-        out[:, j] = np.repeat(energy_dec, s)[:n]
+        energy_dec = w_re * w_re + w_im * w_im
+        if mode == "phase":
+            val_dec = np.where(
+                energy_dec > 1e-12, np.arctan2(w_im, w_re), np.nan
+            ).astype(np.float32)
+        elif mode == "energy":
+            val_dec = energy_dec.astype(np.float32)
+        else:
+            raise ValueError(f"Unsupported haar_dwt_scalogram mode: {mode!r}")
+        out[:, j] = np.repeat(val_dec, s)[:n]
+    return out
+
+
+@njit
+def compute_ind(codes: np.ndarray, max_dist: int = 0) -> np.ndarray:
+    n = codes.shape[0]
+    out = np.full(n, np.nan, dtype=np.float32)
+    last = np.full(4, -1, dtype=np.int64)
+    for i in range(n):
+        b = codes[i]
+        if b < 4:
+            prev = last[b]
+            if prev != -1:
+                d = i - prev
+                if max_dist <= 0 or d <= max_dist:
+                    out[i] = np.float32(d)
+            last[b] = i
+
+    last[:] = -1
+    for i in range(n - 1, -1, -1):
+        b = codes[i]
+        if b < 4:
+            nxt = last[b]
+            if nxt != -1:
+                d = nxt - i
+                if max_dist <= 0 or d <= max_dist:
+                    cur = out[i]
+                    if np.isnan(cur) or d < cur:
+                        out[i] = np.float32(d)
+            last[b] = i
     return out
 
 
@@ -193,6 +232,7 @@ __all__ = [
     "_motif_mask",
     "build_haar_dwt_scaling",
     "build_haar_dwt_wavelet",
+    "compute_ind",
     "haar_dwt_scalogram",
     "open_text",
     "read_fasta",

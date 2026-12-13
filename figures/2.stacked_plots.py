@@ -20,6 +20,8 @@ import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 from cwt import (
+    COMPLEMENT,
+    compute_ind,
     haar_dwt_scalogram,
     open_text,
     read_fasta,
@@ -63,7 +65,20 @@ PLOT_NAMES: tuple[str, ...] = (
 PLOT_CHOICES: tuple[str, ...] = ("all", *PLOT_NAMES)
 REPEAT_TYPES: frozenset[str] = frozenset(("repeat_region", "mobile_element"))
 BOUNDARIES: tuple[str, str] = ("start", "end")
-COMPONENTS: tuple[str, str] = ("detail", "approx")
+COMPONENTS: tuple[str, ...] = (
+    "detail-energy",
+    "approx-energy",
+    "detail-phase",
+    "approx-phase",
+    "ind",
+)
+COMPONENT_STYLES: dict[str, tuple[str, float, float, str]] = {
+    "detail-energy": ("viridis", 0.0, 1.0, "Mean energy"),
+    "approx-energy": ("viridis", 0.0, 2.0, "Mean energy"),
+    "detail-phase": ("twilight", -math.pi, math.pi, "Circular mean phase (rad)"),
+    "approx-phase": ("twilight", -math.pi, math.pi, "Circular mean phase (rad)"),
+    "ind": ("viridis", 1.0, 4.0, "Mean IND (bp)"),
+}
 CONTROL_REPLICATES = 2
 ABS_RADIUS = 300
 PERIODS: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 32.0, 64.0)
@@ -219,16 +234,26 @@ def parse_regions(specs: Sequence[str], contigs: dict[str, Contig]) -> list[Inte
 
 class CwtMatrix:
     def __init__(
-        self, matrix: np.memmap, contigs: dict[str, Contig], widths: list[float]
+        self,
+        matrix: np.memmap,
+        contigs: dict[str, Contig],
+        widths: list[float],
+        minus_matrix: np.memmap | None = None,
+        component: str = "detail-energy",
     ) -> None:
         self.matrix = matrix
+        self.minus_matrix = minus_matrix
         self.contigs = contigs
         self.widths = widths
+        self.component = component
 
     def close(self) -> None:
-        if (mm := getattr(self.matrix, "_mmap", None)) is not None:
-            mm.close()
-        del self.matrix
+        for attr in ("matrix", "minus_matrix"):
+            arr = getattr(self, attr, None)
+            if arr is not None:
+                if (mm := getattr(arr, "_mmap", None)) is not None:
+                    mm.close()
+                setattr(self, attr, None)
 
     @classmethod
     def compute(
@@ -238,33 +263,86 @@ class CwtMatrix:
         periods: tuple[float, ...],
         base: NDArray[np.complex64],
         target_dir: Path,
-        component: str = "detail",
+        component: str = "detail-energy",
     ) -> CwtMatrix:
-        if not periods or any(not math.isfinite(p) or p < 1 for p in periods):
-            raise ValueError("Haar DWT scales must be positive finite numbers")
         total_rows = sum(contig.length for contig in contigs.values())
         target_dir.mkdir(parents=True, exist_ok=True)
+        if component == "ind":
+            ind_mat = np.lib.format.open_memmap(
+                target_dir / "surf-ind.npy",
+                mode="w+",
+                dtype=np.float32,
+                shape=(total_rows, 1),
+            )
+            for name, contig in contigs.items():
+                sl = slice(contig.plus, contig.plus + contig.length)
+                ind_mat[sl, 0] = compute_ind(codes_by_contig[name])
+            ind_mat.flush()
+            return cls(ind_mat, contigs, [1.0], component=component)
+
+        if not periods or any(not math.isfinite(p) or p < 1 for p in periods):
+            raise ValueError("Haar DWT scales must be positive finite numbers")
+        base_comp, mode = component.split("-", 1)
+        levels = len(periods)
+        if mode == "phase":
+            plus_mat = np.lib.format.open_memmap(
+                target_dir / f"surf-cwt-{component}-plus.npy",
+                mode="w+",
+                dtype=np.float32,
+                shape=(total_rows, levels),
+            )
+            minus_mat = np.lib.format.open_memmap(
+                target_dir / f"surf-cwt-{component}-minus.npy",
+                mode="w+",
+                dtype=np.float32,
+                shape=(total_rows, levels),
+            )
+            for name, contig in contigs.items():
+                sl = slice(contig.plus, contig.plus + contig.length)
+                fwd = codes_by_contig[name]
+                plus_mat[sl] = haar_dwt_scalogram(
+                    base[fwd].astype(np.complex128),
+                    levels=levels,
+                    component=base_comp,
+                    mode="phase",
+                )
+                minus_mat[sl] = haar_dwt_scalogram(
+                    base[COMPLEMENT[fwd[::-1]]].astype(np.complex128),
+                    levels=levels,
+                    component=base_comp,
+                    mode="phase",
+                )
+            plus_mat.flush()
+            minus_mat.flush()
+            return cls(
+                plus_mat,
+                contigs,
+                list(periods),
+                minus_matrix=minus_mat,
+                component=component,
+            )
+
         matrix = np.lib.format.open_memmap(
             target_dir / f"surf-cwt-{component}.npy",
             mode="w+",
             dtype=np.float32,
-            shape=(total_rows, len(periods)),
+            shape=(total_rows, levels),
         )
-
-        levels = len(periods)
         for name, contig in contigs.items():
             signal = base[codes_by_contig[name]].astype(np.complex128)
             matrix[contig.plus : contig.plus + contig.length] = haar_dwt_scalogram(
-                signal, levels=levels, component=component
+                signal, levels=levels, component=base_comp, mode="energy"
             )
         matrix.flush()
-        return cls(matrix, contigs, list(periods))
+        return cls(matrix, contigs, list(periods), component=component)
 
     def slice_strand(
         self, contig: Contig, strand: str, lo: int, hi: int
     ) -> NDArray[np.float32]:
         if strand == "+":
             return self.matrix[contig.plus + lo : contig.plus + hi]
+        if self.minus_matrix is not None:
+            return self.minus_matrix[contig.plus + lo : contig.plus + hi]
         return self.matrix[
             contig.plus + contig.length - hi : contig.plus + contig.length - lo
         ][::-1]
@@ -280,10 +358,58 @@ class CwtMatrix:
         window_length = 2 * radius + 1
         row_count = min(rows, interval_count)
         row_edges = np.linspace(0, interval_count, row_count + 1).astype(np.int64)
-        totals = np.zeros(
-            (row_count, 2, window_length, len(self.widths)), dtype=np.float64
-        )
-        counts = np.zeros((row_count, 2, window_length, 1), dtype=np.int64)
+        n_w = len(self.widths)
+        if self.component.endswith("phase"):
+            cos_totals = np.zeros((row_count, 2, window_length, n_w), dtype=np.float64)
+            sin_totals = np.zeros((row_count, 2, window_length, n_w), dtype=np.float64)
+            counts = np.zeros((row_count, 2, window_length, n_w), dtype=np.int64)
+            for row_index in range(row_count):
+                batch = ordered[
+                    int(row_edges[row_index]) : int(row_edges[row_index + 1])
+                ]
+                for name, start, end, strand in batch:
+                    contig = self.contigs[name]
+                    first, last = contig.bounds(start, end, strand)
+                    for boundary_index, center in ((0, first), (1, last - 1)):
+                        left = center - radius
+                        right = center + radius + 1
+                        clipped_left = max(0, left)
+                        clipped_right = min(contig.length, right)
+                        if clipped_left >= clipped_right:
+                            continue
+                        dest = slice(clipped_left - left, clipped_right - left)
+                        vals = self.slice_strand(
+                            contig, strand, clipped_left, clipped_right
+                        ).astype(np.float64)
+                        valid = np.isfinite(vals)
+                        if valid.all():
+                            cos_totals[row_index, boundary_index, dest] += np.cos(vals)
+                            sin_totals[row_index, boundary_index, dest] += np.sin(vals)
+                            counts[row_index, boundary_index, dest] += 1
+                        elif valid.any():
+                            clean = np.where(valid, vals, 0.0)
+                            cos_totals[row_index, boundary_index, dest] += np.where(
+                                valid, np.cos(clean), 0.0
+                            )
+                            sin_totals[row_index, boundary_index, dest] += np.where(
+                                valid, np.sin(clean), 0.0
+                            )
+                            counts[row_index, boundary_index, dest] += valid
+            row_cos = cos_totals.transpose(0, 1, 3, 2)
+            row_sin = sin_totals.transpose(0, 1, 3, 2)
+            row_counts = counts.transpose(0, 1, 3, 2)
+            mean_profile = np.where(
+                row_counts.sum(axis=0) > 0,
+                np.arctan2(row_sin.sum(axis=0), row_cos.sum(axis=0)),
+                np.nan,
+            )
+            row_phase = np.where(
+                row_counts > 0, np.arctan2(row_sin, row_cos), np.nan
+            )
+            return row_phase.astype(np.float32), mean_profile
+
+        totals = np.zeros((row_count, 2, window_length, n_w), dtype=np.float64)
+        counts = np.zeros((row_count, 2, window_length, n_w), dtype=np.int64)
 
         for row_index in range(row_count):
             complete = [0, 0]
@@ -295,20 +421,28 @@ class CwtMatrix:
                     left = center - radius
                     right = center + radius + 1
                     if 0 <= left and right <= contig.length:
-                        totals[row_index, boundary_index] += self.slice_strand(
-                            contig, strand, left, right
-                        )
-                        complete[boundary_index] += 1
-                        continue
+                        vals = self.slice_strand(contig, strand, left, right)
+                        if not np.isnan(vals).any():
+                            totals[row_index, boundary_index] += vals
+                            complete[boundary_index] += 1
+                            continue
                     clipped_left = max(0, left)
                     clipped_right = min(contig.length, right)
                     if clipped_left >= clipped_right:
                         continue
                     dest = slice(clipped_left - left, clipped_right - left)
-                    totals[row_index, boundary_index, dest] += self.slice_strand(
+                    vals = self.slice_strand(
                         contig, strand, clipped_left, clipped_right
                     )
-                    counts[row_index, boundary_index, dest] += 1
+                    valid = np.isfinite(vals)
+                    if valid.all():
+                        totals[row_index, boundary_index, dest] += vals
+                        counts[row_index, boundary_index, dest] += 1
+                    elif valid.any():
+                        totals[row_index, boundary_index, dest] += np.where(
+                            valid, vals, 0.0
+                        )
+                        counts[row_index, boundary_index, dest] += valid
             counts[row_index, 0] += complete[0]
             counts[row_index, 1] += complete[1]
 
@@ -323,7 +457,7 @@ class CwtMatrix:
             where=count > 0,
         )
         np.divide(row_totals, row_counts, out=row_totals, where=row_counts > 0)
-        row_totals[np.broadcast_to(row_counts == 0, row_totals.shape)] = np.nan
+        row_totals[row_counts == 0] = np.nan
         return row_totals.astype(np.float32), mean_profile
 
 
@@ -806,56 +940,50 @@ def resample_mean(values: Arr, bins: int) -> Arr:
 def _render_abs(
     boundary: str,
     image_values: Arr,
-    profile: Arr,
     widths: list[float],
     interval_count: int,
     radius: int,
     dpi: int,
     output: Path,
+    component: str = "detail-energy",
 ) -> None:
-    positions = np.arange(-radius, radius + 1)
     extent = (-radius - 0.5, radius + 0.5, 0, interval_count)
+    col_width = 5.2 if len(widths) == 1 else 4.1
     figure, axes = plt.subplots(
-        2,
+        1,
         len(widths),
-        figsize=(4.1 * len(widths), 6),
-        gridspec_kw={"height_ratios": (4, 1.2)},
+        figsize=(col_width * len(widths), 4.8),
         layout="constrained",
         squeeze=False,
     )
+    cmap, vmin, vmax, _ = COMPONENT_STYLES[component]
     for scale_index in range(len(widths)):
-        image_axis, energy_axis = axes[:, scale_index]
+        image_axis = axes[0, scale_index]
         panel = image_values[:, scale_index]
-        finite = panel[np.isfinite(panel)]
-        maximum = max(float(np.quantile(finite, 0.995)), 1e-6) if finite.size else 1e-6
         image = image_axis.imshow(
             panel,
             aspect="auto",
             origin="lower",
             interpolation="nearest",
             extent=extent,
-            cmap="viridis",
-            vmin=0,
-            vmax=maximum,
+            cmap=cmap,
+            vmin=vmin,
+            vmax=vmax,
         )
-        figure.colorbar(image, ax=image_axis, pad=0.01)
+        cbar = figure.colorbar(image, ax=image_axis, pad=0.01)
+        if component.endswith("phase"):
+            cbar.set_ticks([-math.pi, 0.0, math.pi], labels=["-π", "0", "+π"])
         image_axis.set(
+            xlabel=f"Position from {boundary} boundary (bp)",
             ylabel="Interval rank" if scale_index == 0 else "",
             ylim=extent[2:],
+            xlim=extent[:2],
         )
-        energy_axis.plot(
-            positions, profile[scale_index], color="#256c87", linewidth=1.1
+        image_axis.set_xticks(
+            (-radius, 0, radius),
+            (f"-{radius}", "0", f"+{radius}"),
+            fontsize=8,
         )
-        energy_axis.set_ylabel("Mean energy" if scale_index == 0 else "")
-        energy_axis.set_xlabel(f"Position from {boundary} boundary (bp)")
-        energy_axis.grid(axis="y", color="#888888", alpha=0.2, linewidth=0.6)
-        for axis in (image_axis, energy_axis):
-            axis.set_xticks(
-                (-radius, 0, radius),
-                (f"-{radius}", "0", f"+{radius}"),
-                fontsize=8,
-            )
-            axis.set_xlim(extent[:2])
 
     output.mkdir(parents=True, exist_ok=True)
     figure.savefig(output / f"{boundary}.png", dpi=dpi)
@@ -873,6 +1001,7 @@ def _render_roi(
     matching_exons: list[list[tuple[int, int]]],
     dpi: int,
     output: Path,
+    component: str = "detail-energy",
 ) -> None:
     name, start, end, strand = interval
     if matching_exons:
@@ -888,18 +1017,20 @@ def _render_roi(
         figure, axis = plt.subplots(figsize=(13, 4), layout="constrained")
         gene_axis = None
 
-    maximum = max(float(np.nanmax(panel)), 1e-6)
+    cmap, vmin, vmax, _ = COMPONENT_STYLES[component]
     image = axis.imshow(
         panel,
         aspect="auto",
         origin="lower",
         interpolation="nearest",
         extent=(0, view_span, -0.5, len(widths) - 0.5),
-        cmap="viridis",
-        vmin=0,
-        vmax=maximum,
+        cmap=cmap,
+        vmin=vmin,
+        vmax=vmax,
     )
-    figure.colorbar(image, ax=axis, pad=0.01)
+    cbar = figure.colorbar(image, ax=axis, pad=0.01)
+    if component.endswith("phase"):
+        cbar.set_ticks([-math.pi, 0.0, math.pi], labels=["-π", "0", "+π"])
     axis.set_yticks(range(len(widths)), [f"{width:g} bp" for width in widths])
 
     if gene_axis is not None:
@@ -1042,20 +1173,24 @@ def queue_plots(
         output: Path,
         boundary_indices: Sequence[int] = range(len(BOUNDARIES)),
     ) -> None:
-        log_image = np.log1p(aggregate[0])
+        disp_image = (
+            aggregate[0]
+            if (component == "ind" or component.endswith("phase"))
+            else np.log1p(aggregate[0])
+        )
         for index in boundary_indices:
             tasks.append(
                 (
                     _render_abs,
                     (
                         BOUNDARIES[index],
-                        np.ascontiguousarray(log_image[:, index]),
-                        np.ascontiguousarray(aggregate[1][index]),
+                        np.ascontiguousarray(disp_image[:, index]),
                         cwt.widths,
                         interval_count,
                         args.radius,
                         args.dpi,
                         output,
+                        component,
                     ),
                 )
             )
@@ -1207,7 +1342,7 @@ def run(args: argparse.Namespace) -> None:
                 plot_codes = genome.mutate_codes(args.seed, inplace=True)
             else:
                 plot_codes = codes
-            for component in COMPONENTS:
+            for component in args.components:
                 print(
                     f"Plotting {', '.join(plot_group)} ({component})",
                     file=sys.stderr,
@@ -1234,6 +1369,9 @@ def run(args: argparse.Namespace) -> None:
                     )
                 finally:
                     cwt.close()
+                    if not is_mutated and args.cwt is None:
+                        for p in target_dir.glob("*.npy"):
+                            p.unlink(missing_ok=True)
             if not is_mutated and args.cwt is None:
                 shutil.rmtree(target_dir, ignore_errors=True)
 
@@ -1293,6 +1431,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-s", "--seed", type=int, default=42)
     parser.add_argument("-f", "--flank", type=nonnegative_int, default=10)
     parser.add_argument("--pixels", type=positive_int, default=1600)
+    parser.add_argument(
+        "--components",
+        nargs="+",
+        choices=COMPONENTS,
+        default=COMPONENTS,
+    )
     parser.add_argument("--periods", nargs="+", type=float, default=PERIODS)
     parser.add_argument("--dpi", type=positive_int, default=330)
     parser.add_argument(
