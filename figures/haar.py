@@ -67,18 +67,20 @@ def read_fasta(path: str | Path) -> dict[str, np.ndarray]:
     return records
 
 
-def build_haar_dwt_wavelet(half_width: int) -> np.ndarray:
+def build_haar_dwt_detail(half_width: int) -> np.ndarray:
     h = half_width
     q = max(1, h // 2)
     r = h + q - 1
     t = np.arange(-r, r + 1, dtype=np.int64)
     val = 1.0 / math.sqrt(4.0 * h)
     re = np.where((t >= -h) & (t < 0), val, np.where((t >= 0) & (t < h), -val, 0.0))
-    im = np.where((t >= -h + q) & (t < q), val, np.where((t >= q) & (t < h + q), -val, 0.0))
+    im = np.where(
+        (t >= -h + q) & (t < q), val, np.where((t >= q) & (t < h + q), -val, 0.0)
+    )
     return (re + 1j * im).astype(np.complex128)
 
 
-def build_haar_dwt_scaling(half_width: int) -> np.ndarray:
+def build_haar_dwt_approx(half_width: int) -> np.ndarray:
     h = half_width
     q = max(1, h // 2)
     r = h + q - 1
@@ -177,36 +179,6 @@ def haar_dwt_scalogram(
 
 
 @njit
-def compute_ind(codes: np.ndarray, max_dist: int = 0) -> np.ndarray:
-    n = codes.shape[0]
-    out = np.full(n, np.nan, dtype=np.float32)
-    last = np.full(4, -1, dtype=np.int64)
-    for i in range(n):
-        b = codes[i]
-        if b < 4:
-            prev = last[b]
-            if prev != -1:
-                d = i - prev
-                if max_dist <= 0 or d <= max_dist:
-                    out[i] = np.float32(d)
-            last[b] = i
-
-    last[:] = -1
-    for i in range(n - 1, -1, -1):
-        b = codes[i]
-        if b < 4:
-            nxt = last[b]
-            if nxt != -1:
-                d = nxt - i
-                if max_dist <= 0 or d <= max_dist:
-                    cur = out[i]
-                    if np.isnan(cur) or d < cur:
-                        out[i] = np.float32(d)
-            last[b] = i
-    return out
-
-
-@njit
 def _motif_mask(sequence: np.ndarray, motifs: np.ndarray, lengths: np.ndarray):
     n = sequence.shape[0]
     mask = np.zeros(n, dtype=np.bool_)
@@ -230,9 +202,8 @@ __all__ = [
     "MAPPINGS",
     "ROOTS",
     "_motif_mask",
-    "build_haar_dwt_scaling",
-    "build_haar_dwt_wavelet",
-    "compute_ind",
+    "build_haar_dwt_approx",
+    "build_haar_dwt_detail",
     "haar_dwt_scalogram",
     "open_text",
     "read_fasta",

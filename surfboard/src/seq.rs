@@ -91,9 +91,10 @@ impl TextReader {
                         format!("failed to launch gzip for {}: {e}", path.display()),
                     )
                 })?;
-            let stdout = child.stdout.take().ok_or_else(|| {
-                io::Error::other("failed to capture gzip stdout")
-            })?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("failed to capture gzip stdout"))?;
             Ok(Self {
                 inner: Box::new(BufReader::with_capacity(1 << 20, stdout)),
                 child: Some(child),
@@ -116,9 +117,9 @@ impl TextReader {
         if let Some(mut child) = self.child.take() {
             let status = child.wait()?;
             if !status.success() {
-                return Err(io::Error::other(
-                    format!("gzip decompression failed with status {status}"),
-                ));
+                return Err(io::Error::other(format!(
+                    "gzip decompression failed with status {status}"
+                )));
             }
         }
         Ok(())
@@ -147,9 +148,10 @@ impl TextWriter {
                         format!("failed to launch gzip for {}: {e}", path.display()),
                     )
                 })?;
-            let stdin = child.stdin.take().ok_or_else(|| {
-                io::Error::other("failed to capture gzip stdin")
-            })?;
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("failed to capture gzip stdin"))?;
             Ok(Self {
                 inner: Some(Box::new(BufWriter::with_capacity(1 << 20, stdin))),
                 child: Some(child),
@@ -173,9 +175,9 @@ impl TextWriter {
         if let Some(mut child) = self.child.take() {
             let status = child.wait()?;
             if !status.success() {
-                return Err(io::Error::other(
-                    format!("gzip compression failed with status {status}"),
-                ));
+                return Err(io::Error::other(format!(
+                    "gzip compression failed with status {status}"
+                )));
             }
         }
         Ok(())

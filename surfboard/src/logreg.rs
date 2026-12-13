@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 
-use crate::cwt::CwtKernels;
+use crate::haar::HaarKernels;
 
 #[inline]
 fn sigmoid(eta: f64) -> f64 {
@@ -98,10 +98,9 @@ fn solve_newton_step(hess_upper: &[f64], grad: &[f64], p: usize) -> Vec<f64> {
 
 pub struct SiteFeatures<'a> {
     pub segments: &'a [(&'a [u8], &'a [i64], usize)],
-    pub kernels: &'a CwtKernels,
+    pub kernels: &'a HaarKernels,
     pub n_samples: usize,
     pub d: usize,
-    pub pos_offset: i64,
 }
 
 impl<'a> SiteFeatures<'a> {
@@ -120,8 +119,7 @@ impl<'a> SiteFeatures<'a> {
             let take_end = end.min(off + pos.len());
             for r in row..take_end {
                 let local = r - off;
-                self.kernels
-                    .eval_site_features_2bp(tx, pos[local] + self.pos_offset, &mut feat);
+                self.kernels.eval_site_features(tx, pos[local], &mut feat);
                 f(r, &feat);
             }
             row = take_end;

@@ -1,5 +1,5 @@
-pub mod cwt;
 pub mod genes;
+pub mod haar;
 pub mod ruler;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke};

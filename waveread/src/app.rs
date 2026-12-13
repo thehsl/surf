@@ -5,16 +5,16 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Key, Rect, TextureHandle};
 
-use crate::cwt_engine::{
-    CwtParams, CwtStrand, CwtWorker, MappingMode, PoolMode, RenderRequest, RenderResult,
-    ScaleSpacing, ValueMode,
-};
 use crate::data::{GenomeData, StrandFilter};
-use crate::tracks::cwt::{
-    ColorScaleMode, CwtDisplayOptions, TextureFilterMode, build_viridis_image, draw_cwt_track,
-    texture_options,
+use crate::haar_engine::{
+    HaarComponent, HaarParams, HaarStrand, HaarWorker, MappingMode, PoolMode, RenderRequest,
+    RenderResult, ValueMode,
 };
 use crate::tracks::genes::draw_gene_track;
+use crate::tracks::haar::{
+    ColorScaleMode, HaarDisplayOptions, TextureFilterMode, build_viridis_image, draw_haar_track,
+    texture_options,
+};
 use crate::tracks::ruler::draw_ruler_track;
 use crate::tracks::{TrackViewport, format_bp, format_coord_commas};
 
@@ -28,8 +28,8 @@ pub struct WaveReadApp {
     data: Option<GenomeData>,
     seq_arcs: HashMap<String, Arc<Vec<u8>>>,
     viewport: Option<TrackViewport>,
-    cwt_params: CwtParams,
-    display_opts: CwtDisplayOptions,
+    haar_params: HaarParams,
+    display_opts: HaarDisplayOptions,
     strand_filter: StrandFilter,
 
     show_sidebar: bool,
@@ -45,9 +45,9 @@ pub struct WaveReadApp {
     status_msg: String,
     error_msg: Option<String>,
 
-    worker: CwtWorker,
+    worker: HaarWorker,
     current_result: Option<RenderResult>,
-    cwt_texture: Option<TextureHandle>,
+    haar_texture: Option<TextureHandle>,
     texture_dirty: bool,
     needs_preview: bool,
     needs_full_render: bool,
@@ -61,7 +61,7 @@ pub struct WaveReadApp {
 impl WaveReadApp {
     pub fn new(cc: &eframe::CreationContext<'_>, cfg: LaunchConfig) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        let worker = CwtWorker::spawn(cc.egui_ctx.clone());
+        let worker = HaarWorker::spawn(cc.egui_ctx.clone());
 
         let fasta_input = cfg
             .fasta
@@ -78,8 +78,8 @@ impl WaveReadApp {
             data: None,
             seq_arcs: HashMap::new(),
             viewport: None,
-            cwt_params: CwtParams::default(),
-            display_opts: CwtDisplayOptions::default(),
+            haar_params: HaarParams::default(),
+            display_opts: HaarDisplayOptions::default(),
             strand_filter: StrandFilter::Both,
             show_sidebar: true,
             show_loader_bar: cfg.fasta.is_none(),
@@ -94,7 +94,7 @@ impl WaveReadApp {
             error_msg: None,
             worker,
             current_result: None,
-            cwt_texture: None,
+            haar_texture: None,
             texture_dirty: false,
             needs_preview: false,
             needs_full_render: false,
@@ -163,7 +163,7 @@ impl WaveReadApp {
                 self.seq_arcs = arcs;
                 self.viewport = Some(vp);
                 self.current_result = None;
-                self.cwt_texture = None;
+                self.haar_texture = None;
                 self.show_loader_bar = false;
                 self.schedule_render(false);
             }
@@ -264,7 +264,7 @@ impl WaveReadApp {
                 view_start: vp.start,
                 view_end: vp.end,
                 width_px: preview_w,
-                params: self.cwt_params.clone(),
+                params: self.haar_params.clone(),
                 is_preview: true,
             });
 
@@ -287,7 +287,7 @@ impl WaveReadApp {
                 view_start: vp.start,
                 view_end: vp.end,
                 width_px: plot_w,
-                params: self.cwt_params.clone(),
+                params: self.haar_params.clone(),
                 is_preview: false,
             });
         }
@@ -350,9 +350,10 @@ impl WaveReadApp {
 
         if let Some(vp) = &mut self.viewport {
             if let Some(pos) = response.hover_pos()
-                && plot_rect.contains(pos) {
-                    vp.hover_bp = Some(vp.x_to_bp(pos.x, plot_rect));
-                }
+                && plot_rect.contains(pos)
+            {
+                vp.hover_bp = Some(vp.x_to_bp(pos.x, plot_rect));
+            }
 
             if response.drag_started() && shift_held {
                 if let Some(pos) = response.interact_pointer_pos() {
@@ -369,10 +370,11 @@ impl WaveReadApp {
                 }
             } else if response.drag_stopped() && self.rubber_anchor_bp.is_some() {
                 if let Some((a, b)) = vp.rubber_band.take()
-                    && (b - a).abs() >= 5.0 {
-                        vp.set_range(a, b);
-                        render_preview = Some(false);
-                    }
+                    && (b - a).abs() >= 5.0
+                {
+                    vp.set_range(a, b);
+                    render_preview = Some(false);
+                }
                 self.rubber_anchor_bp = None;
             } else if response.dragged_by(egui::PointerButton::Primary) {
                 let dx = response.drag_delta().x;
@@ -534,19 +536,19 @@ impl WaveReadApp {
                 let mut nav_gene: Option<(f64, f64)> = None;
                 if let (Some(data), Some(vp)) = (&self.data, &self.viewport) {
                     if ui.button("◀ Prev Gene").clicked()
-                        && let Some(tr) = data.prev_transcript(&vp.seqid, vp.start.round() as i64) {
-                            let span = (tr.end - tr.start + 1).max(100) as f64;
-                            let pad = (span * 0.25).max(200.0);
-                            nav_gene =
-                                Some(((tr.start as f64 - pad).max(1.0), tr.end as f64 + pad));
-                        }
+                        && let Some(tr) = data.prev_transcript(&vp.seqid, vp.start.round() as i64)
+                    {
+                        let span = (tr.end - tr.start + 1).max(100) as f64;
+                        let pad = (span * 0.25).max(200.0);
+                        nav_gene = Some(((tr.start as f64 - pad).max(1.0), tr.end as f64 + pad));
+                    }
                     if ui.button("Next Gene ▶").clicked()
-                        && let Some(tr) = data.next_transcript(&vp.seqid, vp.start.round() as i64) {
-                            let span = (tr.end - tr.start + 1).max(100) as f64;
-                            let pad = (span * 0.25).max(200.0);
-                            nav_gene =
-                                Some(((tr.start as f64 - pad).max(1.0), tr.end as f64 + pad));
-                        }
+                        && let Some(tr) = data.next_transcript(&vp.seqid, vp.start.round() as i64)
+                    {
+                        let span = (tr.end - tr.start + 1).max(100) as f64;
+                        let pad = (span * 0.25).max(200.0);
+                        nav_gene = Some(((tr.start as f64 - pad).max(1.0), tr.end as f64 + pad));
+                    }
                 }
                 if let Some((s, e)) = nav_gene {
                     if let Some(vp) = &mut self.viewport {
@@ -623,110 +625,81 @@ impl WaveReadApp {
         if !self.show_sidebar {
             return;
         }
-        egui::SidePanel::left("cwt_controls")
+        egui::SidePanel::left("haar_controls")
             .default_width(265.0)
             .resizable(true)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    let mut cwt_changed = false;
+                    let mut haar_changed = false;
                     let mut color_changed = false;
 
-                    ui.heading("Wavelet (CWT)");
+                    ui.heading("DT-Haar Complex DWT");
                     ui.add_space(4.0);
 
-                    ui.label("Period Min (bp)");
-                    cwt_changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.cwt_params.period_min, 1.5..=256.0)
-                                .logarithmic(true)
-                                .max_decimals(2),
-                        )
-                        .changed();
-
-                    ui.label("Period Max (bp)");
-                    cwt_changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.cwt_params.period_max, 2.0..=1024.0)
-                                .logarithmic(true)
-                                .max_decimals(1),
-                        )
-                        .changed();
-
-                    if self.cwt_params.period_max < self.cwt_params.period_min {
-                        self.cwt_params.period_max = self.cwt_params.period_min;
-                    }
-
-                    ui.label("Wavelet Count (scales)");
-                    cwt_changed |= ui
-                        .add(egui::Slider::new(&mut self.cwt_params.num_scales, 1..=128))
+                    ui.label("Dyadic Levels (scales 2..2^L bp)");
+                    haar_changed |= ui
+                        .add(egui::Slider::new(&mut self.haar_params.levels, 1..=12))
                         .changed();
 
                     ui.horizontal(|ui| {
-                        ui.label("Scale Spacing:");
-                        cwt_changed |= ui
+                        ui.label("Component:");
+                        haar_changed |= ui
                             .selectable_value(
-                                &mut self.cwt_params.spacing,
-                                ScaleSpacing::Log,
-                                "Log",
+                                &mut self.haar_params.component,
+                                HaarComponent::Detail,
+                                "Detail (ψ)",
                             )
                             .changed();
-                        cwt_changed |= ui
+                        haar_changed |= ui
                             .selectable_value(
-                                &mut self.cwt_params.spacing,
-                                ScaleSpacing::Linear,
-                                "Linear",
+                                &mut self.haar_params.component,
+                                HaarComponent::Approx,
+                                "Approx (φ)",
                             )
                             .changed();
                     });
-
-                    let mut has_cap = self.cwt_params.max_radius.is_some();
-                    if ui.checkbox(&mut has_cap, "Cap kernel radius").changed() {
-                        self.cwt_params.max_radius = if has_cap { Some(512) } else { None };
-                        cwt_changed = true;
-                    }
-                    if let Some(ref mut cap) = self.cwt_params.max_radius {
-                        cwt_changed |= ui
-                            .add(
-                                egui::Slider::new(cap, 16..=4096)
-                                    .logarithmic(true)
-                                    .text("bp"),
-                            )
-                            .changed();
-                    }
 
                     ui.separator();
                     ui.heading("Signal & Mapping");
                     ui.add_space(4.0);
 
                     egui::ComboBox::from_label("Mapping")
-                        .selected_text(self.cwt_params.mapping.label())
+                        .selected_text(self.haar_params.mapping.label())
                         .show_ui(ui, |ui| {
                             for m in MappingMode::ALL {
-                                cwt_changed |= ui
-                                    .selectable_value(&mut self.cwt_params.mapping, m, m.label())
+                                haar_changed |= ui
+                                    .selectable_value(&mut self.haar_params.mapping, m, m.label())
                                     .changed();
                             }
                         });
 
                     egui::ComboBox::from_label("Value")
-                        .selected_text(self.cwt_params.value_mode.label())
+                        .selected_text(self.haar_params.value_mode.label())
                         .show_ui(ui, |ui| {
-                            for v in [ValueMode::Magnitude, ValueMode::Power, ValueMode::LogPower] {
-                                cwt_changed |= ui
-                                    .selectable_value(&mut self.cwt_params.value_mode, v, v.label())
+                            for v in ValueMode::ALL {
+                                haar_changed |= ui
+                                    .selectable_value(
+                                        &mut self.haar_params.value_mode,
+                                        v,
+                                        v.label(),
+                                    )
                                     .changed();
                             }
                         });
 
                     ui.horizontal(|ui| {
                         ui.label("Strand:");
-                        cwt_changed |= ui
-                            .selectable_value(&mut self.cwt_params.strand, CwtStrand::Forward, "+")
-                            .changed();
-                        cwt_changed |= ui
+                        haar_changed |= ui
                             .selectable_value(
-                                &mut self.cwt_params.strand,
-                                CwtStrand::ReverseComplement,
+                                &mut self.haar_params.strand,
+                                HaarStrand::Forward,
+                                "+",
+                            )
+                            .changed();
+                        haar_changed |= ui
+                            .selectable_value(
+                                &mut self.haar_params.strand,
+                                HaarStrand::ReverseComplement,
                                 "- (revcomp)",
                             )
                             .changed();
@@ -734,11 +707,11 @@ impl WaveReadApp {
 
                     ui.horizontal(|ui| {
                         ui.label("Binning:");
-                        cwt_changed |= ui
-                            .selectable_value(&mut self.cwt_params.pooling, PoolMode::Mean, "Mean")
+                        haar_changed |= ui
+                            .selectable_value(&mut self.haar_params.pooling, PoolMode::Mean, "Mean")
                             .changed();
-                        cwt_changed |= ui
-                            .selectable_value(&mut self.cwt_params.pooling, PoolMode::Max, "Max")
+                        haar_changed |= ui
+                            .selectable_value(&mut self.haar_params.pooling, PoolMode::Max, "Max")
                             .changed();
                     });
 
@@ -843,7 +816,7 @@ impl WaveReadApp {
                     ui.small("• Double-click gene: Zoom to gene");
                     ui.small("• Keys: ←/→ pan, +/- zoom, 0 full");
 
-                    if cwt_changed {
+                    if haar_changed {
                         self.schedule_render(true);
                     }
                     if color_changed {
@@ -869,7 +842,7 @@ impl WaveReadApp {
                 if let Some(res) = &self.current_result {
                     ui.separator();
                     ui.monospace(format!(
-                        "CWT {}×{} {} ({:.1} ms)",
+                        "DWT {}×{} {} ({:.1} ms)",
                         res.width_px,
                         res.height_scales,
                         if res.is_preview { "preview" } else { "full" },
@@ -896,10 +869,10 @@ impl eframe::App for WaveReadApp {
             if let Some(res) = &self.current_result {
                 let image = build_viridis_image(res, &self.display_opts);
                 let opts = texture_options(self.display_opts.filter_mode);
-                match &mut self.cwt_texture {
+                match &mut self.haar_texture {
                     Some(tex) => tex.set(image, opts),
                     None => {
-                        self.cwt_texture = Some(ctx.load_texture("cwt_scalogram", image, opts));
+                        self.haar_texture = Some(ctx.load_texture("haar_scalogram", image, opts));
                     }
                 }
             }
@@ -916,7 +889,7 @@ impl eframe::App for WaveReadApp {
                 if self.data.is_none() || self.viewport.is_none() {
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
-                            ui.heading("WaveRead — Genomic CWT Viewer");
+                            ui.heading("WaveRead — Genomic Haar DWT Viewer");
                             ui.add_space(8.0);
                             ui.label("Drop a FASTA (.fasta/.fa/.gz) and GFF3 (.gff3/.gz) onto this window,");
                             ui.label("or use the file bar above / CLI flags (--fasta, --gff3).");
@@ -961,22 +934,22 @@ impl eframe::App for WaveReadApp {
                         gene_out = Some(out);
                     }
 
-                let cwt_h = ui.available_height().max(180.0);
+                let haar_h = ui.available_height().max(180.0);
                 let is_rendering = self.in_flight_gen > self.completed_gen
                     || self.needs_preview
                     || self.needs_full_render;
-                let (cwt_plot, cwt_resp) = draw_cwt_track(
+                let (haar_plot, haar_resp) = draw_haar_track(
                     ui,
                     &vp_snapshot,
                     seq_ref,
                     self.current_result.as_ref(),
-                    self.cwt_texture.as_ref(),
+                    self.haar_texture.as_ref(),
                     &self.display_opts,
-                    cwt_h,
+                    haar_h,
                     is_rendering,
                 );
 
-                let new_w = (cwt_plot.width().round() as usize).clamp(256, 2048);
+                let new_w = (haar_plot.width().round() as usize).clamp(256, 2048);
                 if (new_w as isize - self.last_plot_width_px as isize).abs() >= 16 {
                     self.last_plot_width_px = new_w;
                     self.schedule_render(false);
@@ -994,7 +967,7 @@ impl eframe::App for WaveReadApp {
                         self.handle_track_interaction(ctx, gout.plot_rect, &gout.response);
                     }
                 }
-                self.handle_track_interaction(ctx, cwt_plot, &cwt_resp);
+                self.handle_track_interaction(ctx, haar_plot, &haar_resp);
             });
 
         self.dispatch_render_if_needed(ctx);

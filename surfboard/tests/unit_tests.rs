@@ -3,10 +3,11 @@ use std::path::PathBuf;
 
 use surfboard::annotate::build_output_records;
 use surfboard::chains::{correct_transcripts, valid_orf};
-use surfboard::cwt::{
-    CwtKernels, HAAR_HALF_WIDTHS, build_haar_dwt_scaling, build_haar_dwt_wavelet,
-};
 use surfboard::gff3::{Transcript, merge, parse_attributes, parse_gff3, write_gff3};
+use surfboard::haar::{
+    HAAR_HALF_WIDTHS, HaarComponent, HaarKernels, HaarMode, MAPPINGS, build_haar_dwt_approx,
+    build_haar_dwt_detail, haar_dwt_scalogram,
+};
 use surfboard::logreg::{SiteFeatures, compute_mean_inv_std, fit_and_decision_function};
 use surfboard::seq::{
     LUT, TextWriter, build_tx_seqs, is_stop_codon, read_fasta, revcomp, to_genomic_interval,
@@ -91,33 +92,52 @@ fn test_gff3_parse_merge_and_attributes() {
 }
 
 #[test]
-fn test_cwt_kernel_and_features() {
+fn test_haar_kernel_and_features() {
     for &hw in HAAR_HALF_WIDTHS {
-        let psi = build_haar_dwt_wavelet(hw);
-        let phi = build_haar_dwt_scaling(hw);
+        let detail = build_haar_dwt_detail(hw);
+        let approx = build_haar_dwt_approx(hw);
         let expected_len = 2 * (hw + (hw / 2).max(1) - 1) + 1;
-        assert_eq!(psi.len(), expected_len);
-        assert_eq!(phi.len(), expected_len);
-        let norm_psi: f64 = psi.iter().map(|c| c.re * c.re + c.im * c.im).sum();
-        let norm_phi: f64 = phi.iter().map(|c| c.re * c.re + c.im * c.im).sum();
-        let dot_tree_a: f64 = psi.iter().zip(phi.iter()).map(|(a, b)| a.re * b.re).sum();
-        let dot_tree_b: f64 = psi.iter().zip(phi.iter()).map(|(a, b)| a.im * b.im).sum();
-        let sum_re: f64 = psi.iter().map(|c| c.re).sum();
-        let sum_im: f64 = psi.iter().map(|c| c.im).sum();
-        assert!((norm_psi - 1.0).abs() < 1e-12);
-        assert!((norm_phi - 1.0).abs() < 1e-12);
+        assert_eq!(detail.len(), expected_len);
+        assert_eq!(approx.len(), expected_len);
+        let norm_detail: f64 = detail.iter().map(|c| c.re * c.re + c.im * c.im).sum();
+        let norm_approx: f64 = approx.iter().map(|c| c.re * c.re + c.im * c.im).sum();
+        let dot_tree_a: f64 = detail
+            .iter()
+            .zip(approx.iter())
+            .map(|(a, b)| a.re * b.re)
+            .sum();
+        let dot_tree_b: f64 = detail
+            .iter()
+            .zip(approx.iter())
+            .map(|(a, b)| a.im * b.im)
+            .sum();
+        let sum_re: f64 = detail.iter().map(|c| c.re).sum();
+        let sum_im: f64 = detail.iter().map(|c| c.im).sum();
+        assert!((norm_detail - 1.0).abs() < 1e-12);
+        assert!((norm_approx - 1.0).abs() < 1e-12);
         assert!(dot_tree_a.abs() < 1e-12);
         assert!(dot_tree_b.abs() < 1e-12);
         assert!(sum_re.abs() < 1e-12);
         assert!(sum_im.abs() < 1e-12);
     }
 
-    let kernels = CwtKernels::defaults();
-    assert_eq!(kernels.site_feat_dim, 72);
+    let kernels = HaarKernels::defaults();
+    assert_eq!(kernels.site_feat_dim, 144);
     let all_n = vec![4u8; 100];
     let mut feat = vec![1.0f32; kernels.site_feat_dim];
-    kernels.eval_site_features_2bp(&all_n, 50, &mut feat);
+    kernels.eval_site_features(&all_n, 50, &mut feat);
     assert!(feat.iter().all(|&v| v == 0.0));
+
+    let codes: Vec<u8> = b"ACGTACGTACGTACGT"
+        .iter()
+        .map(|&b| LUT[b as usize])
+        .collect();
+    let sig: Vec<_> = codes.iter().map(|&c| MAPPINGS[c as usize][0]).collect();
+    let sc_e = haar_dwt_scalogram(&sig, &[1, 2, 4], HaarComponent::Detail, HaarMode::Energy);
+    let sc_p = haar_dwt_scalogram(&sig, &[1, 2, 4], HaarComponent::Approx, HaarMode::Phase);
+    assert_eq!(sc_e.len(), codes.len() * 3);
+    assert_eq!(sc_p.len(), codes.len() * 3);
+    assert!(sc_e.iter().all(|v| v.is_finite() && *v >= 0.0));
 }
 
 #[test]
@@ -135,7 +155,7 @@ fn test_logreg_onthefly_optimality() {
     let pos = scan_motif_in_spans(&codes, &spans, LUT[b'G' as usize], LUT[b'T' as usize]);
     assert!(pos.len() >= 20);
 
-    let kernels = CwtKernels::defaults();
+    let kernels = HaarKernels::defaults();
     let d = kernels.site_feat_dim;
     let y: Vec<bool> = (0..pos.len()).map(|i| i % 5 == 0).collect();
     let n_pos = y.iter().filter(|&&b| b).count();
@@ -147,7 +167,6 @@ fn test_logreg_onthefly_optimality() {
         kernels: &kernels,
         n_samples: pos.len(),
         d,
-        pos_offset: 0,
     };
 
     let (mu, inv_sd) = compute_mean_inv_std(&mat);

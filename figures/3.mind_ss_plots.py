@@ -19,9 +19,10 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
-from cwt import COMPLEMENT, LUT, _motif_mask, compute_ind, open_text
+from haar import COMPLEMENT, LUT, _motif_mask, open_text
 from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
+from mind import compute_mind
 
 plt.rcParams["svg.fonttype"] = "none"
 
@@ -281,7 +282,7 @@ def quantify_species_sites(
                 seg_start = max(0, start - CHUNK_PAD)
                 seg_end = min(length, end + CHUNK_PAD)
                 sub_tx = tx[seg_start:seg_end]
-                sub_ind = compute_ind(sub_tx)
+                sub_ind = compute_mind(sub_tx)
                 local_lo = start - seg_start
                 local_hi = end - seg_start
 
@@ -475,9 +476,10 @@ def load_cache(
     return rows, samples_by_sp
 
 
-def plot_ss_bar_jitter(
+def plot_site_bar_jitter(
     rows: Sequence[dict[str, float | int | str]],
     samples_by_sp: dict[str, dict[int, np.ndarray]],
+    site_name: str,
     output: Path,
     jitter_samples: int = JITTER_SAMPLES,
     seed: int = SEED,
@@ -485,20 +487,21 @@ def plot_ss_bar_jitter(
     sp_list = [sp for sp, *_ in DATASETS if any(r["species"] == sp for r in rows)]
     code_by_sp = {sp: code for sp, code, *_ in DATASETS}
     row_lookup = {(str(r["species"]), int(r["cls_id"])): r for r in rows}
+    specs = [spec for spec in CLASS_SPECS if spec[2] == site_name]
 
     n_sp = len(sp_list)
-    fig, ax = plt.subplots(figsize=(2.45 * n_sp + 1.0, 4.6), facecolor="white", dpi=220)
+    fig, ax = plt.subplots(figsize=(1.55 * n_sp + 1.0, 4.4), facecolor="white", dpi=220)
     ax.set_facecolor("white")
 
     rng = np.random.default_rng(seed)
     x = np.arange(n_sp, dtype=np.float64)
-    bar_w = 0.175
-    offsets = np.array([-1.62 * bar_w, -0.60 * bar_w, 0.60 * bar_w, 1.62 * bar_w])
+    bar_w = 0.28
+    offsets = np.array([-0.55 * bar_w, 0.55 * bar_w])
 
     y_cap = 6.0
 
     for c_idx, (cls_id, _label, _site, _is_pos, color, marker, pt_s) in enumerate(
-        CLASS_SPECS
+        specs
     ):
         xpos = x + offsets[c_idx]
         means = np.array(
@@ -556,7 +559,7 @@ def plot_ss_bar_jitter(
     )
     ax.tick_params(axis="x", length=0, pad=6)
     ax.set_xlim(-0.52, n_sp - 0.48)
-    ax.set_ylabel("IND (bp)", fontsize=11.0, color="#000000")
+    ax.set_ylabel("mIND (bp)", fontsize=11.0, color="#000000")
 
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -567,25 +570,24 @@ def plot_ss_bar_jitter(
     ax.grid(axis="y", color=GRID_COLOR, alpha=0.2, lw=0.6, zorder=1)
     ax.set_axisbelow(True)
 
-    legend_order = [0, 2, 1, 3]
     handles = [
         Line2D(
             [],
             [],
-            marker=CLASS_SPECS[idx][5],
+            marker=spec[5],
             linestyle="",
             markersize=8.5,
-            markerfacecolor=to_rgba(CLASS_SPECS[idx][4], 0.24),
-            markeredgecolor=to_rgba(CLASS_SPECS[idx][4], 0.9),
+            markerfacecolor=to_rgba(spec[4], 0.24),
+            markeredgecolor=to_rgba(spec[4], 0.9),
             markeredgewidth=1.2,
-            label=CLASS_SPECS[idx][1],
+            label=spec[1],
         )
-        for idx in legend_order
+        for spec in specs
     ]
     fig.legend(
         handles=handles,
         loc="upper center",
-        ncol=len(CLASS_SPECS),
+        ncol=len(specs),
         frameon=False,
         fontsize=11.0,
         bbox_to_anchor=(0.5, 1.02),
@@ -606,13 +608,13 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--jitter-samples", type=int, default=JITTER_SAMPLES)
     parser.add_argument("--seed", type=int, default=SEED)
-    parser.add_argument("--csv", type=Path, default=Path("ind_ss_4class.csv"))
+    parser.add_argument("--csv", type=Path, default=Path("mind_ss_4class.csv"))
     parser.add_argument(
-        "--stats-csv", type=Path, default=Path("ind_ss_4class_stats.csv")
+        "--stats-csv", type=Path, default=Path("mind_ss_4class_stats.csv")
     )
-    parser.add_argument("--npz", type=Path, default=Path("ind_ss_4class_samples.npz"))
+    parser.add_argument("--npz", type=Path, default=Path("mind_ss_4class_samples.npz"))
     parser.add_argument("--from-cache", action="store_true")
-    parser.add_argument("--output", type=Path, default=Path("ind_ss_4class"))
+    parser.add_argument("--output", type=Path, default=Path("mind_ss"))
     args = parser.parse_args()
 
     if args.from_cache and args.csv.exists() and args.npz.exists():
@@ -644,13 +646,16 @@ def main() -> int:
                 file=sys.stderr,
             )
 
-    plot_ss_bar_jitter(
-        rows,
-        samples_by_sp,
-        args.output,
-        jitter_samples=args.jitter_samples,
-        seed=args.seed,
-    )
+    for site_name, suffix in (("GT", "donor"), ("AG", "acceptor")):
+        out_path = args.output.with_name(f"{args.output.stem}_{suffix}")
+        plot_site_bar_jitter(
+            rows,
+            samples_by_sp,
+            site_name,
+            out_path,
+            jitter_samples=args.jitter_samples,
+            seed=args.seed,
+        )
     return 0
 
 

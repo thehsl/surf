@@ -16,14 +16,14 @@ import matplotlib.pyplot as plt
 
 plt.rcParams["svg.fonttype"] = "none"
 import numpy as np
-from cwt import (
+from haar import (
     COMPLEMENT,
     HAAR_HALF_WIDTHS,
     LUT,
     MAPPINGS,
     _motif_mask,
-    build_haar_dwt_scaling,
-    build_haar_dwt_wavelet,
+    build_haar_dwt_approx,
+    build_haar_dwt_detail,
     open_text,
     read_fasta,
 )
@@ -41,9 +41,24 @@ SINGLE_FEAT_DIM = 2 * len(HAAR_HALF_WIDTHS) * 6
 FEAT_DIM = 2 * SINGLE_FEAT_DIM
 
 DATASETS: tuple[tuple[str, str, str, str], ...] = (
-    ("arabidopsis", "A. thaliana", "data/whole_genome/arabidopsis.fasta", "data/whole_genome/arabidopsis.gff3"),
-    ("rice", "O. sativa", "data/whole_genome/rice.fasta", "data/whole_genome/rice.gff3"),
-    ("fly", "D. melanogaster", "data/whole_genome/fly.fasta", "data/whole_genome/fly.gff3"),
+    (
+        "arabidopsis",
+        "A. thaliana",
+        "data/whole_genome/arabidopsis.fasta",
+        "data/whole_genome/arabidopsis.gff3",
+    ),
+    (
+        "rice",
+        "O. sativa",
+        "data/whole_genome/rice.fasta",
+        "data/whole_genome/rice.gff3",
+    ),
+    (
+        "fly",
+        "D. melanogaster",
+        "data/whole_genome/fly.fasta",
+        "data/whole_genome/fly.gff3",
+    ),
 )
 
 SITE_SPECS: tuple[tuple[str, str, int, int, int], ...] = (
@@ -93,7 +108,9 @@ def read_cds_transcripts(
         cds_list = entry["cds"]
         assert isinstance(cds_list, list)
         if cds_list:
-            by_contig[str(entry["seqid"])].append((str(entry["strand"]), sorted(cds_list)))
+            by_contig[str(entry["seqid"])].append(
+                (str(entry["strand"]), sorted(cds_list))
+            )
     return by_contig
 
 
@@ -141,7 +158,7 @@ def extract_features(
     kernels = [
         k
         for h in HAAR_HALF_WIDTHS
-        for k in (build_haar_dwt_wavelet(h), build_haar_dwt_scaling(h))
+        for k in (build_haar_dwt_detail(h), build_haar_dwt_approx(h))
     ]
     radii = [len(k) // 2 for k in kernels]
     maps3 = MAPPINGS[:, INDEP_MAPS]
@@ -202,8 +219,12 @@ def load_4class_dataset(
         for name, motif, center_offset, _pos_id, _neg_id in SITE_SPECS
     }
 
-    pos_items: dict[str, list[tuple[str, int, np.ndarray]]] = {n: [] for n, *_ in SITE_SPECS}
-    neg_items: dict[str, list[tuple[str, int, np.ndarray]]] = {n: [] for n, *_ in SITE_SPECS}
+    pos_items: dict[str, list[tuple[str, int, np.ndarray]]] = {
+        n: [] for n, *_ in SITE_SPECS
+    }
+    neg_items: dict[str, list[tuple[str, int, np.ndarray]]] = {
+        n: [] for n, *_ in SITE_SPECS
+    }
 
     for contig, seq_fwd in codes.items():
         txs = tx_by_contig.get(contig)
@@ -214,7 +235,9 @@ def load_4class_dataset(
         pos_masks, gene_masks = build_tx_masks(txs, len(seq_fwd))
         for name, (table, lengths, center_offset) in motif_tables.items():
             for s_idx, tx in enumerate(tx_seqs):
-                centers = np.flatnonzero(_motif_mask(tx, table, lengths)) + center_offset
+                centers = (
+                    np.flatnonzero(_motif_mask(tx, table, lengths)) + center_offset
+                )
                 is_pos = pos_masks[name][s_idx][centers]
                 is_neg = gene_masks[s_idx][centers] & ~is_pos
                 if is_pos.any():
@@ -237,7 +260,9 @@ def load_4class_dataset(
         if total == 0:
             return
         fit_idx, eval_idx = split_fit_eval(total, rng, fit_samples, max_samples)
-        c_names = np.concatenate([np.full(len(c), ct, dtype=object) for ct, _, c in items])
+        c_names = np.concatenate(
+            [np.full(len(c), ct, dtype=object) for ct, _, c in items]
+        )
         s_ids = np.concatenate([np.full(len(c), s, dtype=np.int8) for _, s, c in items])
         coords = np.concatenate([c for _, _, c in items])
 
@@ -289,7 +314,9 @@ def plot_species(
     fit_samples: int = FIT_SAMPLES,
 ) -> None:
     n_sp = len(datasets)
-    fig, axes = plt.subplots(1, n_sp, figsize=(3.8 * n_sp, 4.1), facecolor="white", dpi=220, squeeze=False)
+    fig, axes = plt.subplots(
+        1, n_sp, figsize=(3.8 * n_sp, 4.1), facecolor="white", dpi=220, squeeze=False
+    )
 
     for col, (key, disp, fasta, gff) in enumerate(datasets):
         X_fit, y_fit, X_eval, y_eval = load_4class_dataset(
@@ -378,7 +405,12 @@ def main() -> int:
     parser.add_argument("--fit-samples", type=int, default=FIT_SAMPLES)
     args = parser.parse_args()
 
-    plot_species(DATASETS, args.output, max_samples=args.max_samples, fit_samples=args.fit_samples)
+    plot_species(
+        DATASETS,
+        args.output,
+        max_samples=args.max_samples,
+        fit_samples=args.fit_samples,
+    )
     return 0
 
 

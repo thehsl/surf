@@ -18,7 +18,7 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
-from cwt import LUT, build_haar_dwt_scaling, build_haar_dwt_wavelet
+from haar import LUT, build_haar_dwt_approx, build_haar_dwt_detail
 from numpy.typing import NDArray
 
 plt.rcParams["svg.fonttype"] = "none"
@@ -116,7 +116,9 @@ def parse_gff_intervals(
             if not is_rrna and ftype == "exon":
                 strand = row[6]
                 if strand in ("+", "-"):
-                    exon_rows.append((row[0], int(row[3]), int(row[4]), strand, parents))
+                    exon_rows.append(
+                        (row[0], int(row[3]), int(row[4]), strand, parents)
+                    )
 
     anc_cache: dict[str, tuple[bool, bool]] = {}
 
@@ -189,9 +191,9 @@ def quantify_species(
     )
 
     kernels = [
-        build_haar_dwt_scaling(max(1, round(p * 0.5)))
+        build_haar_dwt_approx(max(1, round(p * 0.5)))
         if comp == "approx"
-        else build_haar_dwt_wavelet(max(1, round(p * 0.5)))
+        else build_haar_dwt_detail(max(1, round(p * 0.5)))
         for comp, p in specs
     ]
     radii = [len(k) // 2 for k in kernels]
@@ -360,7 +362,9 @@ def plot_bars(
 
     species_order = {sp: idx for idx, (sp, _) in enumerate(SPECIES)}
     panel_rows = [
-        sorted(by_period[float(p)], key=lambda r: species_order.get(str(r["species"]), 99))
+        sorted(
+            by_period[float(p)], key=lambda r: species_order.get(str(r["species"]), 99)
+        )
         for p in periods
     ]
 
@@ -393,7 +397,9 @@ def plot_bars(
     bar_h = 0.24
     for idx, (ax, grp) in enumerate(zip(axes_flat, panel_rows, strict=True)):
         y = np.arange(len(grp), dtype=np.float64)
-        labels = [species_labels.get(str(r["species"]), str(r["display_name"])) for r in grp]
+        labels = [
+            species_labels.get(str(r["species"]), str(r["display_name"])) for r in grp
+        ]
         exon_vals = np.array([float(r["exon_mean_energy"]) for r in grp])
         intron_vals = np.array([float(r["intron_mean_energy"]) for r in grp])
         inter_vals = np.array([float(r["intergenic_mean_energy"]) for r in grp])
@@ -435,7 +441,9 @@ def plot_bars(
         ax.set_yticks(y)
         ax.yaxis.tick_right()
         if idx == n_panels - 1:
-            ax.set_yticklabels(labels, fontsize=11.0, color="#000000", fontstyle="italic")
+            ax.set_yticklabels(
+                labels, fontsize=11.0, color="#000000", fontstyle="italic"
+            )
             ax.tick_params(axis="y", length=0, pad=6, labelright=True, labelleft=False)
         else:
             ax.tick_params(axis="y", length=0, labelright=False, labelleft=False)
@@ -514,16 +522,21 @@ def main() -> int:
     if args.from_csv:
         rows = load_csv(args.csv)
     else:
-        existing_rows = load_csv(args.csv) if (args.reuse_csv and args.csv.exists()) else []
+        existing_rows = (
+            load_csv(args.csv) if (args.reuse_csv and args.csv.exists()) else []
+        )
         existing_specs = {
-            (str(r.get("component", "detail")), float(r["period"])) for r in existing_rows
+            (str(r.get("component", "detail")), float(r["period"]))
+            for r in existing_rows
         }
         missing_specs = [s for s in specs if s not in existing_specs]
         rows = list(existing_rows)
         if missing_specs:
             for sp, disp in SPECIES:
                 rows.extend(
-                    quantify_species(sp, disp, args.data_dir, missing_specs, args.threads)
+                    quantify_species(
+                        sp, disp, args.data_dir, missing_specs, args.threads
+                    )
                 )
         save_csv(rows, args.csv)
 

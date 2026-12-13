@@ -1,12 +1,10 @@
 use std::path::Path;
 
-use surfboard::cwt::Complex64;
+use surfboard::haar::{HaarComponent, HaarMode, MAPPINGS, haar_dwt_scalogram};
 use surfboard::seq::LUT;
 use waveread::colormap::{VIRIDIS_LUT, viridis_rgb};
-use waveread::cwt_engine::{
-    CwtParams, CwtStrand, MappingMode, ScaleSpacing, ValueMode, compute_cwt_grid, fft_radix2,
-};
 use waveread::data::{GenomeData, StrandFilter, pack_lanes};
+use waveread::haar_engine::{HaarParams, HaarStrand, MappingMode, ValueMode, compute_haar_grid};
 use waveread::tracks::TrackViewport;
 
 #[test]
@@ -19,56 +17,54 @@ fn test_viridis_colormap() {
 }
 
 #[test]
-fn test_fft_radix2_roundtrip() {
-    let orig: Vec<Complex64> = (0..64)
-        .map(|i| Complex64 {
-            re: (i as f64 * 0.37).sin(),
-            im: (i as f64 * 0.19).cos(),
-        })
-        .collect();
-    let mut buf = orig.clone();
-    fft_radix2(&mut buf, false);
-    fft_radix2(&mut buf, true);
-    for (a, b) in orig.iter().zip(buf.iter()) {
-        assert!((a.re - b.re).abs() < 1e-12);
-        assert!((a.im - b.im).abs() < 1e-12);
-    }
-}
-
-#[test]
-fn test_cwt_periods_and_grid_direct_vs_fft() {
+fn test_haar_grid_matches_scalogram() {
     let mut dna = Vec::new();
-    for _ in 0..400 {
+    for _ in 0..16 {
         dna.extend_from_slice(b"ATGGCCGAATTCCGTACGTA");
     }
     let codes: Vec<u8> = dna.iter().map(|&b| LUT[b as usize]).collect();
+    let n = codes.len();
 
-    let params = CwtParams {
-        period_min: 2.0,
-        period_max: 24.0,
-        num_scales: 16,
-        spacing: ScaleSpacing::Log,
-        max_radius: None,
+    for component in [HaarComponent::Detail, HaarComponent::Approx] {
+        let params = HaarParams {
+            levels: 5,
+            component,
+            mapping: MappingMode::Canonical(0),
+            value_mode: ValueMode::Energy,
+            strand: HaarStrand::Forward,
+            ..HaarParams::default()
+        };
+        let periods = params.periods();
+        assert_eq!(periods, vec![2.0, 4.0, 8.0, 16.0, 32.0]);
+
+        let res = compute_haar_grid(&codes, 1.0, (n + 1) as f64, n, &params, false, None).unwrap();
+        assert_eq!(res.width_px, n);
+        assert_eq!(res.height_scales, 5);
+
+        let sig: Vec<_> = codes.iter().map(|&c| MAPPINGS[c as usize][0]).collect();
+        let ref_sc = haar_dwt_scalogram(&sig, &params.half_widths(), component, HaarMode::Energy);
+        for level in 0..5 {
+            for pos in 0..n {
+                let got = res.values[level * n + pos];
+                let expected = ref_sc[pos * 5 + level];
+                assert!(
+                    (got - expected).abs() < 1e-5,
+                    "component={component:?} level={level} pos={pos}: got={got} expected={expected}"
+                );
+            }
+        }
+    }
+
+    let rev_params = HaarParams {
+        levels: 6,
+        component: HaarComponent::Detail,
         mapping: MappingMode::All6EnergySum,
-        value_mode: ValueMode::Magnitude,
-        strand: CwtStrand::Forward,
-        ..CwtParams::default()
+        value_mode: ValueMode::Energy,
+        strand: HaarStrand::ReverseComplement,
+        ..HaarParams::default()
     };
-    let periods = params.periods();
-    assert_eq!(periods.len(), 16);
-    assert!((periods[0] - 2.0).abs() < 1e-9);
-    assert!((periods[15] - 24.0).abs() < 1e-9);
-
-    let res = compute_cwt_grid(&codes, 100.0, 1100.0, 200, &params, false, None).unwrap();
-    assert_eq!(res.width_px, 200);
-    assert_eq!(res.height_scales, 16);
-    assert_eq!(res.values.len(), 200 * 16);
-    assert!(res.values.iter().all(|v| v.is_finite() && *v >= 0.0));
-    assert!(res.v_max > res.v_min);
-
-    let mut rev_params = params;
-    rev_params.strand = CwtStrand::ReverseComplement;
-    let rev_res = compute_cwt_grid(&codes, 100.0, 1100.0, 200, &rev_params, false, None).unwrap();
+    let rev_res =
+        compute_haar_grid(&codes, 1.0, (n + 1) as f64, 160, &rev_params, false, None).unwrap();
     assert!(rev_res.values.iter().all(|v| v.is_finite() && *v >= 0.0));
 }
 

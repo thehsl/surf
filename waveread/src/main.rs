@@ -29,7 +29,7 @@ fn parse_args() -> Result<LaunchConfig, String> {
             "--locus" | "-l" => locus = Some(next_val(flag, inline_val, &mut it)?),
             "--help" | "-h" => {
                 println!(
-                    "waveread — Genomic CWT Viewer (egui)\n\n\
+                    "waveread — Genomic Haar DWT Viewer (egui)\n\n\
                      Usage: waveread [--fasta FILE] [--gff3 FILE] [--locus CHR:START-END]\n\n\
                      Options:\n\
                        -f, --fasta FILE     Input FASTA genome (.fa/.fasta/.gz)\n\
@@ -57,7 +57,7 @@ fn main() -> ExitCode {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("WaveRead — Genomic CWT Viewer")
+            .with_title("WaveRead — Genomic Haar DWT Viewer")
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([800.0, 520.0])
             .with_drag_and_drop(true),

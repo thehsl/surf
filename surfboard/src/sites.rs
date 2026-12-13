@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
 
-use crate::cwt::CwtKernels;
 use crate::gff3::{Span, Transcript, merge};
+use crate::haar::HaarKernels;
 use crate::logreg::{SiteFeatures, compute_mean_inv_std, fit_and_decision_function};
 use crate::seq::{Genome, LUT, TxSeqs, to_tx_interval};
 
@@ -108,11 +108,13 @@ pub fn extract_seed_info(
             let a_pos = right - 2;
             if let (Some(d_motif), Some(a_motif)) =
                 (decode_motif_2(tx, d_pos), decode_motif_2(tx, a_pos))
-                && !d_motif.contains(&b'N') && !a_motif.contains(&b'N') {
-                    seed_sites.insert((tr.seqid.clone(), strand, d_pos, Role::Donor, d_motif));
-                    seed_sites.insert((tr.seqid.clone(), strand, a_pos, Role::Acceptor, a_motif));
-                    valid_pairs.insert((d_motif, a_motif));
-                }
+                && !d_motif.contains(&b'N')
+                && !a_motif.contains(&b'N')
+            {
+                seed_sites.insert((tr.seqid.clone(), strand, d_pos, Role::Donor, d_motif));
+                seed_sites.insert((tr.seqid.clone(), strand, a_pos, Role::Acceptor, a_motif));
+                valid_pairs.insert((d_motif, a_motif));
+            }
         }
     }
 
@@ -169,7 +171,7 @@ pub fn build_candidates(
         roles_by_motif.entry(motif).or_default().push(role);
     }
 
-    let kernels = CwtKernels::defaults();
+    let kernels = HaarKernels::defaults();
     let d = kernels.site_feat_dim;
 
     let ss_list: Vec<(&str, u8, &[Span])> = genome
@@ -245,23 +247,19 @@ pub fn build_candidates(
             role_seeds.push((role, all_seed, fits));
         }
 
-        for (role, all_seed, fits) in role_seeds {
-            let pos_offset = match role {
-                Role::Donor => 0,
-                Role::Acceptor => 1,
-            };
-            let mat = SiteFeatures {
-                segments: &segments,
-                kernels: &kernels,
-                n_samples: total_n,
-                d,
-                pos_offset,
-            };
-            let (mu, inv_sd) = if fits {
-                compute_mean_inv_std(&mat)
-            } else {
-                (Vec::new(), Vec::new())
-            };
+        let mat = SiteFeatures {
+            segments: &segments,
+            kernels: &kernels,
+            n_samples: total_n,
+            d,
+        };
+        let (mu, inv_sd) = if role_seeds.iter().any(|(_, _, fits)| *fits) {
+            compute_mean_inv_std(&mat)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        for (role, all_seed, _fits) in role_seeds {
             let (keep, scores) = fit_and_score(&mat, &mu, &inv_sd, &all_seed);
             let mut row_off = 0usize;
             for (seqid, strand, tx_pos) in &scanned {

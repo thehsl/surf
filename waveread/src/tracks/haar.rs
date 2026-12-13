@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 
 use crate::colormap::{viridis_color32, viridis_rgb};
-use crate::cwt_engine::RenderResult;
+use crate::haar_engine::RenderResult;
 use crate::tracks::{TrackViewport, draw_overlays, format_coord_commas, split_track_rect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +20,7 @@ pub enum TextureFilterMode {
     Nearest,
 }
 
-pub struct CwtDisplayOptions {
+pub struct HaarDisplayOptions {
     pub scale_mode: ColorScaleMode,
     pub manual_min: f32,
     pub manual_max: f32,
@@ -28,19 +28,19 @@ pub struct CwtDisplayOptions {
     pub filter_mode: TextureFilterMode,
 }
 
-impl Default for CwtDisplayOptions {
+impl Default for HaarDisplayOptions {
     fn default() -> Self {
         Self {
             scale_mode: ColorScaleMode::AutoPercentile,
             manual_min: 0.0,
             manual_max: 2.0,
             short_period_at_bottom: true,
-            filter_mode: TextureFilterMode::Linear,
+            filter_mode: TextureFilterMode::Nearest,
         }
     }
 }
 
-pub fn effective_color_bounds(res: &RenderResult, opts: &CwtDisplayOptions) -> (f32, f32) {
+pub fn effective_color_bounds(res: &RenderResult, opts: &HaarDisplayOptions) -> (f32, f32) {
     let (lo, hi) = match opts.scale_mode {
         ColorScaleMode::AutoPercentile => (res.p01, res.p99),
         ColorScaleMode::AutoMinMax => (res.v_min, res.v_max),
@@ -53,7 +53,7 @@ pub fn effective_color_bounds(res: &RenderResult, opts: &CwtDisplayOptions) -> (
     }
 }
 
-pub fn build_viridis_image(res: &RenderResult, opts: &CwtDisplayOptions) -> ColorImage {
+pub fn build_viridis_image(res: &RenderResult, opts: &HaarDisplayOptions) -> ColorImage {
     let w = res.width_px.max(1);
     let h = res.height_scales.max(1);
     let (lo, hi) = effective_color_bounds(res, opts);
@@ -69,9 +69,14 @@ pub fn build_viridis_image(res: &RenderResult, opts: &CwtDisplayOptions) -> Colo
         let src_row = &res.values[scale_idx * w..(scale_idx + 1) * w];
         let dst_row = &mut pixels[img_y * w..(img_y + 1) * w];
         for col in 0..w {
-            let t = (src_row[col] - lo) * inv_range;
-            let [r, g, b] = viridis_rgb(t);
-            dst_row[col] = Color32::from_rgb(r, g, b);
+            let v = src_row[col];
+            if !v.is_finite() {
+                dst_row[col] = Color32::from_rgb(20, 22, 28);
+            } else {
+                let t = (v - lo) * inv_range;
+                let [r, g, b] = viridis_rgb(t);
+                dst_row[col] = Color32::from_rgb(r, g, b);
+            }
         }
     }
 
@@ -103,13 +108,13 @@ fn decode_base_char(seq: &[u8], bp_1based: i64) -> char {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw_cwt_track(
+pub fn draw_haar_track(
     ui: &mut egui::Ui,
     vp: &TrackViewport,
     seq: &[u8],
     result: Option<&RenderResult>,
     texture: Option<&TextureHandle>,
-    opts: &CwtDisplayOptions,
+    opts: &HaarDisplayOptions,
     track_height: f32,
     is_rendering: bool,
 ) -> (Rect, egui::Response) {
@@ -139,7 +144,7 @@ pub fn draw_cwt_track(
     painter.text(
         Pos2::new(left_rect.left() + 6.0, left_rect.top() + 10.0),
         Align2::LEFT_CENTER,
-        "Period (bp)",
+        "Scale (bp)",
         FontId::monospace(9.5),
         Color32::from_rgb(150, 162, 184),
     );
@@ -160,7 +165,7 @@ pub fn draw_cwt_track(
 
         let h = res.height_scales;
         if h > 0 {
-            let max_ticks = (plot_rect.height() / 36.0).clamp(2.0, 9.0) as usize;
+            let max_ticks = (plot_rect.height() / 36.0).clamp(2.0, 12.0) as usize;
             let tick_count = max_ticks.min(h);
             for t_i in 0..tick_count {
                 let scale_idx = if tick_count == 1 {
@@ -182,13 +187,7 @@ pub fn draw_cwt_track(
                     ],
                     Stroke::new(1.0_f32, Color32::from_rgb(130, 142, 164)),
                 );
-                let label = if period >= 100.0 {
-                    format!("{period:.0}")
-                } else if period >= 10.0 {
-                    format!("{period:.1}")
-                } else {
-                    format!("{period:.2}")
-                };
+                let label = format!("{period:.0}");
                 painter.text(
                     Pos2::new(plot_rect.left() - 7.0, y),
                     Align2::RIGHT_CENTER,
@@ -248,70 +247,75 @@ pub fn draw_cwt_track(
         );
 
         if let Some(pos) = response.hover_pos()
-            && plot_rect.contains(pos) && res.seqid == vp.seqid {
-                let bp = vp.x_to_bp(pos.x, plot_rect);
-                let bp_i = bp.floor() as i64;
-                let base = decode_base_char(seq, bp_i);
-                let y_frac =
-                    ((pos.y - plot_rect.top()) / plot_rect.height().max(1.0)).clamp(0.0, 0.9999);
-                let img_y = (y_frac * res.height_scales as f32) as usize;
-                let scale_idx = if opts.short_period_at_bottom {
-                    res.height_scales - 1 - img_y
-                } else {
-                    img_y
-                };
-                let period = res.periods[scale_idx];
-                let x_frac =
-                    ((bp - res.view_start) / (res.view_end - res.view_start).max(1.0)) as f32;
-                let val_str = if (0.0..1.0).contains(&x_frac) {
-                    let col = (x_frac * res.width_px as f32) as usize;
-                    let val = res.values[scale_idx * res.width_px + col.min(res.width_px - 1)];
+            && plot_rect.contains(pos)
+            && res.seqid == vp.seqid
+        {
+            let bp = vp.x_to_bp(pos.x, plot_rect);
+            let bp_i = bp.floor() as i64;
+            let base = decode_base_char(seq, bp_i);
+            let y_frac =
+                ((pos.y - plot_rect.top()) / plot_rect.height().max(1.0)).clamp(0.0, 0.9999);
+            let img_y = (y_frac * res.height_scales as f32) as usize;
+            let scale_idx = if opts.short_period_at_bottom {
+                res.height_scales - 1 - img_y
+            } else {
+                img_y
+            };
+            let period = res.periods[scale_idx];
+            let x_frac = ((bp - res.view_start) / (res.view_end - res.view_start).max(1.0)) as f32;
+            let val_str = if (0.0..1.0).contains(&x_frac) {
+                let col = (x_frac * res.width_px as f32) as usize;
+                let val = res.values[scale_idx * res.width_px + col.min(res.width_px - 1)];
+                if val.is_finite() {
                     format!("{val:.4}")
                 } else {
-                    "-".to_owned()
-                };
+                    "NaN".to_owned()
+                }
+            } else {
+                "-".to_owned()
+            };
 
-                plot_painter.line_segment(
-                    [
-                        Pos2::new(plot_rect.left(), pos.y),
-                        Pos2::new(plot_rect.right(), pos.y),
-                    ],
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
-                );
+            plot_painter.line_segment(
+                [
+                    Pos2::new(plot_rect.left(), pos.y),
+                    Pos2::new(plot_rect.right(), pos.y),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
+            );
 
-                let hud = format!(
-                    "{}:{} ({})  |  Period: {:.2} bp  |  CWT: {}",
-                    vp.seqid,
-                    format_coord_commas(bp_i),
-                    base,
-                    period,
-                    val_str
-                );
-                let hud_rect = Rect::from_min_size(
-                    Pos2::new(plot_rect.left() + 8.0, plot_rect.top() + 8.0),
-                    Vec2::new(hud.len() as f32 * 6.4 + 14.0, 20.0),
-                );
-                plot_painter.rect_filled(
-                    hud_rect,
-                    3.0,
-                    Color32::from_rgba_unmultiplied(12, 15, 22, 210),
-                );
-                plot_painter.text(
-                    Pos2::new(hud_rect.left() + 7.0, hud_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    hud,
-                    FontId::monospace(10.5),
-                    Color32::from_rgb(235, 242, 255),
-                );
-            }
+            let hud = format!(
+                "{}:{} ({})  |  Scale: {:.0} bp  |  DWT: {}",
+                vp.seqid,
+                format_coord_commas(bp_i),
+                base,
+                period,
+                val_str
+            );
+            let hud_rect = Rect::from_min_size(
+                Pos2::new(plot_rect.left() + 8.0, plot_rect.top() + 8.0),
+                Vec2::new(hud.len() as f32 * 6.4 + 14.0, 20.0),
+            );
+            plot_painter.rect_filled(
+                hud_rect,
+                3.0,
+                Color32::from_rgba_unmultiplied(12, 15, 22, 210),
+            );
+            plot_painter.text(
+                Pos2::new(hud_rect.left() + 7.0, hud_rect.center().y),
+                Align2::LEFT_CENTER,
+                hud,
+                FontId::monospace(10.5),
+                Color32::from_rgb(235, 242, 255),
+            );
+        }
     } else {
         plot_painter.text(
             plot_rect.center(),
             Align2::CENTER_CENTER,
             if is_rendering {
-                "Computing Genomic CWT..."
+                "Computing Genomic Haar DWT..."
             } else {
-                "Load a FASTA file to render CWT scalogram"
+                "Load a FASTA file to render Haar DWT scalogram"
             },
             FontId::proportional(13.0),
             Color32::from_rgb(130, 145, 170),

@@ -14,9 +14,9 @@ import matplotlib.pyplot as plt
 
 plt.rcParams["svg.fonttype"] = "none"
 import numpy as np
-from cwt import (
-    build_haar_dwt_scaling,
-    build_haar_dwt_wavelet,
+from haar import (
+    build_haar_dwt_approx,
+    build_haar_dwt_detail,
 )
 from mpl_toolkits.mplot3d import Axes3D
 
@@ -56,9 +56,9 @@ def plot_wavelets(
     for hw_raw in half_widths:
         hw = max(1, round(hw_raw))
         kernel = (
-            build_haar_dwt_scaling(hw)
+            build_haar_dwt_approx(hw)
             if component == "approx"
-            else build_haar_dwt_wavelet(hw)
+            else build_haar_dwt_detail(hw)
         )
         radius = len(kernel) // 2
         t_disc = np.arange(-radius, radius + 1, dtype=np.float64)
@@ -105,7 +105,9 @@ def plot_wavelets(
             sz,
             color="#339cd1",
             lw=1.8,
-            label="1-bp piecewise φ(t)" if component == "approx" else "1-bp piecewise ψ(t)",
+            label="1-bp piecewise φ(t)"
+            if component == "approx"
+            else "1-bp piecewise ψ(t)",
         )
         ax.plot(
             t_d,

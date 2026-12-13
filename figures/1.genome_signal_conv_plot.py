@@ -14,10 +14,10 @@ import matplotlib.pyplot as plt
 
 plt.rcParams["svg.fonttype"] = "none"
 import numpy as np
-from cwt import (
+from haar import (
     LUT,
-    build_haar_dwt_scaling,
-    build_haar_dwt_wavelet,
+    build_haar_dwt_approx,
+    build_haar_dwt_detail,
 )
 from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
@@ -266,9 +266,9 @@ def plot_genome_signal_conv(
     sig = MAPPING_0[codes]
     hw = max(1, round(period))
     kernel = (
-        build_haar_dwt_scaling(hw)[::-1]
+        build_haar_dwt_approx(hw)[::-1]
         if component == "approx"
-        else build_haar_dwt_wavelet(hw)[::-1]
+        else build_haar_dwt_detail(hw)[::-1]
     )
     conv, energy = compute_convolution_energy(sig, kernel)
 

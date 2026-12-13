@@ -14,14 +14,14 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
-from cwt import (
+from haar import (
     COMPLEMENT,
     HAAR_HALF_WIDTHS,
     LUT,
     MAPPINGS,
     _motif_mask,
-    build_haar_dwt_scaling,
-    build_haar_dwt_wavelet,
+    build_haar_dwt_approx,
+    build_haar_dwt_detail,
     open_text,
     read_fasta,
 )
@@ -42,9 +42,27 @@ N_KERNELS = 2 * N_HAAR
 FEAT_DIM = N_KERNELS * 6
 
 DATASETS: tuple[tuple[str, str, str, str, str], ...] = (
-    ("arabidopsis", "At", "data/whole_genome/arabidopsis.fasta", "data/whole_genome/arabidopsis.gff3", "#de600f"),
-    ("rice", "Os", "data/whole_genome/rice.fasta", "data/whole_genome/rice.gff3", "#169243"),
-    ("fly", "Dm", "data/whole_genome/fly.fasta", "data/whole_genome/fly.gff3", "#339cd1"),
+    (
+        "arabidopsis",
+        "At",
+        "data/whole_genome/arabidopsis.fasta",
+        "data/whole_genome/arabidopsis.gff3",
+        "#de600f",
+    ),
+    (
+        "rice",
+        "Os",
+        "data/whole_genome/rice.fasta",
+        "data/whole_genome/rice.gff3",
+        "#169243",
+    ),
+    (
+        "fly",
+        "Dm",
+        "data/whole_genome/fly.fasta",
+        "data/whole_genome/fly.gff3",
+        "#339cd1",
+    ),
 )
 
 SITE_SPECS: tuple[tuple[str, str, str, int], ...] = (
@@ -106,7 +124,9 @@ def read_cds_transcripts(
         cds_list = entry["cds"]
         assert isinstance(cds_list, list)
         if cds_list:
-            by_contig[str(entry["seqid"])].append((str(entry["strand"]), sorted(cds_list)))
+            by_contig[str(entry["seqid"])].append(
+                (str(entry["strand"]), sorted(cds_list))
+            )
     return by_contig
 
 
@@ -147,7 +167,7 @@ def extract_features(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
     kernels = [
         k
         for h in HAAR_HALF_WIDTHS
-        for k in (build_haar_dwt_wavelet(h), build_haar_dwt_scaling(h))
+        for k in (build_haar_dwt_detail(h), build_haar_dwt_approx(h))
     ]
     radii = [len(k) // 2 for k in kernels]
     maps3 = MAPPINGS[:, INDEP_MAPS]
@@ -206,8 +226,12 @@ def load_binary_site_datasets(
         for name, _title, motif, center_offset in SITE_SPECS
     }
 
-    pos_items: dict[str, list[tuple[str, int, np.ndarray]]] = {n: [] for n, *_ in SITE_SPECS}
-    neg_items: dict[str, list[tuple[str, int, np.ndarray]]] = {n: [] for n, *_ in SITE_SPECS}
+    pos_items: dict[str, list[tuple[str, int, np.ndarray]]] = {
+        n: [] for n, *_ in SITE_SPECS
+    }
+    neg_items: dict[str, list[tuple[str, int, np.ndarray]]] = {
+        n: [] for n, *_ in SITE_SPECS
+    }
 
     for contig, seq_fwd in codes.items():
         txs = tx_by_contig.get(contig)
@@ -218,7 +242,9 @@ def load_binary_site_datasets(
         pos_masks, gene_masks = build_tx_masks(txs, len(seq_fwd))
         for name, (table, lengths, center_offset) in motif_tables.items():
             for s_idx, tx in enumerate(tx_seqs):
-                centers = np.flatnonzero(_motif_mask(tx, table, lengths)) + center_offset
+                centers = (
+                    np.flatnonzero(_motif_mask(tx, table, lengths)) + center_offset
+                )
                 is_pos = pos_masks[name][s_idx][centers]
                 is_neg = gene_masks[s_idx][centers] & ~is_pos
                 if is_pos.any():
@@ -230,11 +256,18 @@ def load_binary_site_datasets(
     result: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
     for name, _title, _motif, _off in SITE_SPECS:
-        def build_split(items: list[tuple[str, int, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
+
+        def build_split(
+            items: list[tuple[str, int, np.ndarray]],
+        ) -> tuple[np.ndarray, np.ndarray]:
             total = sum(len(c) for _, _, c in items)
             fit_idx, eval_idx = split_fit_eval(total, rng, fit_samples, eval_samples)
-            c_names = np.concatenate([np.full(len(c), ct, dtype=object) for ct, _, c in items])
-            s_ids = np.concatenate([np.full(len(c), s, dtype=np.int8) for _, s, c in items])
+            c_names = np.concatenate(
+                [np.full(len(c), ct, dtype=object) for ct, _, c in items]
+            )
+            s_ids = np.concatenate(
+                [np.full(len(c), s, dtype=np.int8) for _, s, c in items]
+            )
             coords = np.concatenate([c for _, _, c in items])
 
             def gather(idxs: np.ndarray) -> np.ndarray:
@@ -263,11 +296,17 @@ def load_binary_site_datasets(
 
         X_fit = np.concatenate([X_pos_fit, X_neg_fit], axis=0)
         y_fit = np.concatenate(
-            [np.ones(len(X_pos_fit), dtype=np.int8), np.zeros(len(X_neg_fit), dtype=np.int8)]
+            [
+                np.ones(len(X_pos_fit), dtype=np.int8),
+                np.zeros(len(X_neg_fit), dtype=np.int8),
+            ]
         )
         X_eval = np.concatenate([X_pos_eval, X_neg_eval], axis=0)
         y_eval = np.concatenate(
-            [np.ones(len(X_pos_eval), dtype=np.int8), np.zeros(len(X_neg_eval), dtype=np.int8)]
+            [
+                np.ones(len(X_pos_eval), dtype=np.int8),
+                np.zeros(len(X_neg_eval), dtype=np.int8),
+            ]
         )
         result[name] = (X_fit, y_fit, X_eval, y_eval)
 
@@ -289,7 +328,11 @@ def plot_ablation(
 
     for sp_idx, (key, _code, fasta, gff, _color) in enumerate(datasets):
         splits = load_binary_site_datasets(
-            Path(fasta), Path(gff), fit_samples=fit_samples, eval_samples=eval_samples, seed=SEED
+            Path(fasta),
+            Path(gff),
+            fit_samples=fit_samples,
+            eval_samples=eval_samples,
+            seed=SEED,
         )
         for site_key, _title, _motif, _off in SITE_SPECS:
             X_fit, y_fit, X_eval, y_eval = splits[site_key]
@@ -305,7 +348,9 @@ def plot_ablation(
                 row_str.append(f"{g_name}={auc:.4f}")
             print(f"{key:<12} {site_key}: " + "  ".join(row_str))
 
-    fig, axes = plt.subplots(1, 2, figsize=(15.5, 4.5), sharey=True, facecolor="white", dpi=220)
+    fig, axes = plt.subplots(
+        1, 2, figsize=(15.5, 4.5), sharey=True, facecolor="white", dpi=220
+    )
     x = np.arange(n_grp, dtype=np.float64)
     bar_w = 0.18
     offsets = (np.arange(n_sp) - (n_sp - 1) / 2.0) * bar_w
@@ -329,7 +374,13 @@ def plot_ablation(
         ax.set_yticks([0.80, 0.85, 0.90, 0.95, 1.00])
         ax.tick_params(axis="y", labelsize=10, colors="#000000")
         ax.set_xticks(x)
-        ax.set_xticklabels([g[0] for g in ABLATION_GROUPS], fontsize=8.5, color="#000000", rotation=30, ha="right")
+        ax.set_xticklabels(
+            [g[0] for g in ABLATION_GROUPS],
+            fontsize=8.5,
+            color="#000000",
+            rotation=30,
+            ha="right",
+        )
         ax.tick_params(axis="x", length=0, pad=6)
         if ax_idx == 0:
             ax.set_ylabel("AUROC", fontsize=11, color="#000000")
@@ -362,7 +413,9 @@ def plot_ablation(
 
     delta_groups = ABLATION_GROUPS[:-1]
     x_d = np.arange(len(delta_groups), dtype=np.float64)
-    fig, axes = plt.subplots(1, 2, figsize=(15.0, 4.5), sharey=False, facecolor="white", dpi=220)
+    fig, axes = plt.subplots(
+        1, 2, figsize=(15.0, 4.5), sharey=False, facecolor="white", dpi=220
+    )
     for ax_idx, (ax, (site_key, title, _motif, _off)) in enumerate(
         zip(axes, SITE_SPECS, strict=True)
     ):
@@ -385,7 +438,11 @@ def plot_ablation(
         ax.tick_params(axis="y", labelsize=10, colors="#000000")
         ax.set_xticks(x_d)
         ax.set_xticklabels(
-            [g[0] for g in delta_groups], fontsize=8.5, color="#000000", rotation=30, ha="right"
+            [g[0] for g in delta_groups],
+            fontsize=8.5,
+            color="#000000",
+            rotation=30,
+            ha="right",
         )
         ax.tick_params(axis="x", length=0, pad=6)
         if ax_idx == 0:
@@ -409,8 +466,15 @@ def plot_ablation(
     )
     fig.tight_layout(pad=1.0, rect=(0.0, 0.0, 1.0, 0.94))
     delta_out = output.with_name(f"{output.stem}_delta")
-    fig.savefig(delta_out.with_suffix(".svg"), format="svg", facecolor="white", bbox_inches="tight")
-    fig.savefig(delta_out.with_suffix(".png"), dpi=220, facecolor="white", bbox_inches="tight")
+    fig.savefig(
+        delta_out.with_suffix(".svg"),
+        format="svg",
+        facecolor="white",
+        bbox_inches="tight",
+    )
+    fig.savefig(
+        delta_out.with_suffix(".png"), dpi=220, facecolor="white", bbox_inches="tight"
+    )
     plt.close(fig)
     print(f"wrote {delta_out.with_suffix('.svg')}")
     print(f"wrote {delta_out.with_suffix('.png')}")
@@ -423,7 +487,10 @@ def main() -> int:
     parser.add_argument("--eval-samples", type=int, default=EVAL_SAMPLES)
     args = parser.parse_args()
     plot_ablation(
-        DATASETS, args.output, fit_samples=args.fit_samples, eval_samples=args.eval_samples
+        DATASETS,
+        args.output,
+        fit_samples=args.fit_samples,
+        eval_samples=args.eval_samples,
     )
     return 0
 

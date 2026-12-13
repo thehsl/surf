@@ -19,14 +19,14 @@ from typing import Any, Literal
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
-from cwt import (
+from haar import (
     COMPLEMENT,
-    compute_ind,
     haar_dwt_scalogram,
     open_text,
     read_fasta,
 )
 from matplotlib.patches import Rectangle
+from mind import compute_mind
 from numpy.typing import NDArray
 
 matplotlib.use("Agg")
@@ -47,6 +47,7 @@ PLOT_NAMES: tuple[str, ...] = (
     "introns",
     "exons-mutated",
     "introns-mutated",
+    "introns-shuffled",
     "control",
     "control-aggt",
     "control-aggt-p1",
@@ -276,7 +277,7 @@ class CwtMatrix:
             )
             for name, contig in contigs.items():
                 sl = slice(contig.plus, contig.plus + contig.length)
-                ind_mat[sl, 0] = compute_ind(codes_by_contig[name])
+                ind_mat[sl, 0] = compute_mind(codes_by_contig[name])
             ind_mat.flush()
             return cls(ind_mat, contigs, [1.0], component=component)
 
@@ -403,9 +404,7 @@ class CwtMatrix:
                 np.arctan2(row_sin.sum(axis=0), row_cos.sum(axis=0)),
                 np.nan,
             )
-            row_phase = np.where(
-                row_counts > 0, np.arctan2(row_sin, row_cos), np.nan
-            )
+            row_phase = np.where(row_counts > 0, np.arctan2(row_sin, row_cos), np.nan)
             return row_phase.astype(np.float32), mean_profile
 
         totals = np.zeros((row_count, 2, window_length, n_w), dtype=np.float64)
@@ -583,7 +582,12 @@ class GenomeData:
                 s, e, st = int(row[3]), int(row[4]), row[6]
                 if row[0] not in self.contigs:
                     raise ValueError(f"{kind} absent from CWT matrix: {row[0]}")
-                if st not in ("+", "-") or s < 1 or e < s or e > self.contigs[row[0]].length:
+                if (
+                    st not in ("+", "-")
+                    or s < 1
+                    or e < s
+                    or e > self.contigs[row[0]].length
+                ):
                     continue
                 iv = (row[0], s, e, st)
                 all_intervals.add(iv)
@@ -919,6 +923,47 @@ class GenomeData:
             mutated[name] = arr
         return mutated
 
+    def shuffle_intron_codes(
+        self, seed: int, *, inplace: bool = False
+    ) -> dict[str, NDArray[np.uint8]]:
+        introns = self.exon_sets.get("introns", ())
+        if not introns:
+            raise ValueError("No introns found")
+        spans_by_contig: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for name, lo, hi, _strand in introns:
+            s = max(0, lo - 1)
+            e = min(self.contigs[name].length, hi)
+            if e > s:
+                spans_by_contig[name].append((s, e))
+
+        rng = np.random.default_rng(seed)
+        shuffled: dict[str, NDArray[np.uint8]] = {}
+        for name in self.names:
+            arr = self.codes[name] if inplace else self.codes[name].copy()
+            raw_spans = spans_by_contig.get(name)
+            if raw_spans:
+                raw_spans.sort()
+                merged: list[tuple[int, int]] = []
+                cur_s, cur_e = raw_spans[0]
+                for s, e in raw_spans[1:]:
+                    if s <= cur_e:
+                        cur_e = max(cur_e, e)
+                    else:
+                        merged.append((cur_s, cur_e))
+                        cur_s, cur_e = s, e
+                merged.append((cur_s, cur_e))
+                for s, e in merged:
+                    sub = arr[s:e]
+                    valid = sub < 4
+                    if valid.all():
+                        rng.shuffle(sub)
+                    elif int(valid.sum()) > 1:
+                        perm = sub[valid].copy()
+                        rng.shuffle(perm)
+                        sub[valid] = perm
+            shuffled[name] = arr
+        return shuffled
+
 
 def resample_mean(values: Arr, bins: int) -> Arr:
     array = np.asarray(values, dtype=np.float64)
@@ -1232,7 +1277,7 @@ def queue_plots(
             )
             continue
 
-        group = plot_name.removesuffix("-mutated")
+        group = plot_name.removesuffix("-mutated").removesuffix("-shuffled")
         base_group = group.removesuffix("-no-repeat")
         repeat_free = group.endswith("-no-repeat")
         is_aggt = plot_name.startswith("control-aggt")
@@ -1315,15 +1360,20 @@ def run(args: argparse.Namespace) -> None:
         parse_regions(args.regions, contigs) if "regions" in selected else None
     )
     genome = (
-        GenomeData(args.gff, contigs, codes, representative_models=representative_models)
+        GenomeData(
+            args.gff, contigs, codes, representative_models=representative_models
+        )
         if args.gff
         else None
     )
     periods = tuple(args.periods)
     base = MAPPINGS[args.mapping]
 
-    original_plots = [name for name in selected if not name.endswith("-mutated")]
+    original_plots = [
+        name for name in selected if not name.endswith(("-mutated", "-shuffled"))
+    ]
     mutated_plots = [name for name in selected if name.endswith("-mutated")]
+    shuffled_plots = [name for name in selected if name.endswith("-shuffled")]
     tasks: list[RenderTask] = []
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -1331,17 +1381,23 @@ def run(args: argparse.Namespace) -> None:
         prefix=".cwt-work-", dir=args.out, ignore_cleanup_errors=True
     ) as tmpdir:
         work = Path(tmpdir)
-        for is_mutated, plot_group, target_dir in (
-            (False, original_plots, args.cwt or (work / "original")),
-            (True, mutated_plots, work / "mutated"),
-        ):
-            if not plot_group:
-                continue
-            if is_mutated:
+        groups = [
+            ("original", original_plots, args.cwt or (work / "original")),
+            ("mutated", mutated_plots, work / "mutated"),
+            ("shuffled", shuffled_plots, work / "shuffled"),
+        ]
+        active_groups = [g for g in groups if g[1]]
+        for g_idx, (mode, plot_group, target_dir) in enumerate(active_groups):
+            is_last = g_idx == len(active_groups) - 1
+            if mode == "mutated":
                 assert genome is not None
-                plot_codes = genome.mutate_codes(args.seed, inplace=True)
+                plot_codes = genome.mutate_codes(args.seed, inplace=is_last)
+            elif mode == "shuffled":
+                assert genome is not None
+                plot_codes = genome.shuffle_intron_codes(args.seed, inplace=is_last)
             else:
                 plot_codes = codes
+            cleanup_temp = mode != "original" or args.cwt is None
             for component in args.components:
                 print(
                     f"Plotting {', '.join(plot_group)} ({component})",
@@ -1369,10 +1425,10 @@ def run(args: argparse.Namespace) -> None:
                     )
                 finally:
                     cwt.close()
-                    if not is_mutated and args.cwt is None:
+                    if cleanup_temp:
                         for p in target_dir.glob("*.npy"):
                             p.unlink(missing_ok=True)
-            if not is_mutated and args.cwt is None:
+            if cleanup_temp:
                 shutil.rmtree(target_dir, ignore_errors=True)
 
     worker_count = min(len(tasks), args.threads, 4)
