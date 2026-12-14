@@ -131,10 +131,13 @@ def plot_wavelets(
         ax.legend(loc="upper right", fontsize=8, frameon=False)
 
     fig.tight_layout()
-    out_path = output.with_suffix(".svg") if output.suffix == "" else output
-    fig.savefig(out_path, dpi=dpi, facecolor="white")
+    out_svg = output.with_suffix(".svg")
+    out_png = output.with_suffix(".png")
+    fig.savefig(out_svg, format="svg", facecolor="white")
+    fig.savefig(out_png, format="png", dpi=dpi, facecolor="white")
     plt.close(fig)
-    print(f"wrote {out_path}")
+    print(f"wrote {out_svg}")
+    print(f"wrote {out_png}")
 
 
 def build_parser() -> argparse.ArgumentParser:

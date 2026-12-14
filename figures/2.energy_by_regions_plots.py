@@ -512,7 +512,7 @@ def main() -> int:
     parser.add_argument(
         "--output-png",
         type=Path,
-        default=None,
+        default=Path("whole_genome_region_energy.png"),
     )
     args = parser.parse_args()
 
@@ -553,6 +553,8 @@ def main() -> int:
         )
         plot_bars(rows, periods, out_svg, out_png, component=component)
         print(f"wrote {out_svg}", file=sys.stderr)
+        if out_png is not None:
+            print(f"wrote {out_png}", file=sys.stderr)
     return 0
 
 

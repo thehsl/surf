@@ -61,6 +61,13 @@ DATASETS: tuple[tuple[str, str, str, str, str], ...] = (
         "data/whole_genome/fly.gff3",
         "#339cd1",
     ),
+    (
+        "human",
+        "H. sapiens",
+        "data/whole_genome/human.fasta",
+        "data/whole_genome/human.gff3",
+        "#d5206d",
+    ),
 )
 
 SITE_SPECS: tuple[tuple[str, str, str, int], ...] = (
