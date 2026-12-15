@@ -169,13 +169,16 @@ def extract_features(
 
     for p_idx, p_off in enumerate(pair_offsets):
         col_off = p_idx * SINGLE_FEAT_DIM
+        mask_rel = (pair_offsets[0] - p_off, pair_offsets[1] - p_off)
         for ki, (k, r) in enumerate(zip(kernels, radii, strict=True)):
             off = np.arange(-r, r + 1, dtype=np.int64)
+            is_dinuc = (off == mask_rel[0]) | (off == mask_rel[1])
             base = col_off + ki * 6
             for start in range(0, n, BATCH_SIZE):
                 end = min(n, start + BATCH_SIZE)
                 c = positions[start:end] + p_off + pad
-                win = padded[c[:, None] + off[None, :]]
+                win = padded[c[:, None] + off[None, :]].copy()
+                win[:, is_dinuc] = 4
                 resp = np.tensordot(maps3[win], k, axes=([1], [0]))
                 out[start:end, base : base + 3] = resp.real.astype(np.float32)
                 out[start:end, base + 3 : base + 6] = resp.imag.astype(np.float32)

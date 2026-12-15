@@ -29,11 +29,11 @@ from haar import (
 )
 from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
-from sklearn.decomposition import PCA
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.preprocessing import StandardScaler
 
 SEED = 0
-MAX_SAMPLES = 200
+MAX_SAMPLES = 100
 FIT_SAMPLES = 5000
 INDEP_MAPS = (0, 2, 4)
 BATCH_SIZE = 50_000
@@ -46,18 +46,6 @@ DATASETS: tuple[tuple[str, str, str, str], ...] = (
         "A. thaliana",
         "data/whole_genome/arabidopsis.fasta",
         "data/whole_genome/arabidopsis.gff3",
-    ),
-    (
-        "rice",
-        "O. sativa",
-        "data/whole_genome/rice.fasta",
-        "data/whole_genome/rice.gff3",
-    ),
-    (
-        "fly",
-        "D. melanogaster",
-        "data/whole_genome/fly.fasta",
-        "data/whole_genome/fly.gff3",
     ),
     (
         "human",
@@ -76,7 +64,7 @@ CLASS_STYLES: tuple[tuple[int, str, str, str, int, float, float], ...] = (
     (0, "donor neg", "#d5206d", "o", 1, 1.0, 56.0),
     (1, "acceptor neg", "#169243", "o", 1, 1.0, 56.0),
     (2, "donor", "#de600f", "^", 3, 1.0, 96.0),
-    (3, "acceptor", "#339cd1", "s", 3, 1.0, 96.0),
+    (3, "acceptor", "#339cd1", "D", 3, 1.0, 96.0),
 )
 
 
@@ -176,13 +164,16 @@ def extract_features(
 
     for p_idx, p_off in enumerate(pair_offsets):
         col_off = p_idx * SINGLE_FEAT_DIM
+        mask_rel = (pair_offsets[0] - p_off, pair_offsets[1] - p_off)
         for ki, (k, r) in enumerate(zip(kernels, radii, strict=True)):
             off = np.arange(-r, r + 1, dtype=np.int64)
+            is_dinuc = (off == mask_rel[0]) | (off == mask_rel[1])
             base = col_off + ki * 6
             for start in range(0, n, BATCH_SIZE):
                 end = min(n, start + BATCH_SIZE)
                 c = positions[start:end] + p_off + pad
-                win = padded[c[:, None] + off[None, :]]
+                win = padded[c[:, None] + off[None, :]].copy()
+                win[:, is_dinuc] = 4
                 resp = np.tensordot(maps3[win], k, axes=([1], [0]))
                 out[start:end, base : base + 3] = resp.real.astype(np.float32)
                 out[start:end, base + 3 : base + 6] = resp.imag.astype(np.float32)
@@ -336,19 +327,19 @@ def plot_species(
         X_fit_s = scaler.fit_transform(X_fit)
         X_eval_s = scaler.transform(X_eval)
 
-        pca = PCA(n_components=2, random_state=SEED)
-        pca.fit(X_fit_s)
-        emb = np.asarray(pca.transform(X_eval_s))
+        lda = LinearDiscriminantAnalysis(n_components=2)
+        lda.fit(X_fit_s, y_fit)
+        emb = np.asarray(lda.transform(X_eval_s))
         if emb[y_eval == 2, 0].mean() > emb[y_eval == 3, 0].mean():
             emb[:, 0] = -emb[:, 0]
         if emb[y_eval == 2, 1].mean() < emb[y_eval == 0, 1].mean():
             emb[:, 1] = -emb[:, 1]
-        evr = pca.explained_variance_ratio_
+        evr = lda.explained_variance_ratio_
         n_pos = int((y_eval >= 2).sum())
         n_neg = int((y_eval < 2).sum())
         print(
             f"{key}: fit={len(y_fit):,}, eval={len(y_eval):,} (pos={n_pos:,}, neg={n_neg:,}), "
-            f"evr=({evr[0]:.3f}, {evr[1]:.3f})"
+            f"evr=({evr[0] * 100:.1f}%, {evr[1] * 100:.1f}%)"
         )
 
         ax = axes[0, col]
@@ -366,8 +357,8 @@ def plot_species(
                     linewidths=1.1,
                     zorder=zo,
                 )
-        ax.set_xlabel(f"PC1 ({evr[0] * 100:.1f}%)", fontsize=9)
-        ax.set_ylabel(f"PC2 ({evr[1] * 100:.1f}%)", fontsize=9)
+        ax.set_xlabel(f"LD1 ({evr[0] * 100:.1f}%)", fontsize=9)
+        ax.set_ylabel(f"LD2 ({evr[1] * 100:.1f}%)", fontsize=9)
         ax.set_xticks([])
         ax.set_yticks([])
 
@@ -406,7 +397,7 @@ def plot_species(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", type=Path, default=Path("pca_ss_4class"))
+    parser.add_argument("--output", type=Path, default=Path("lda_ss_4class"))
     parser.add_argument("--max-samples", type=int, default=MAX_SAMPLES)
     parser.add_argument("--fit-samples", type=int, default=FIT_SAMPLES)
     args = parser.parse_args()

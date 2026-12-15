@@ -18,12 +18,14 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
-from haar import LUT, build_haar_dwt_approx, build_haar_dwt_detail
+from haar import COMPLEMENT, LUT, build_haar_dwt_approx, build_haar_dwt_detail
+from matplotlib import patches
+from matplotlib.colors import to_rgba
 from numpy.typing import NDArray
 
 plt.rcParams["svg.fonttype"] = "none"
 
-DEFAULT_PERIODS: tuple[float, ...] = (4.0, 8.0)
+DEFAULT_PERIODS: tuple[float, ...] = (8.0,)
 COMPONENTS: tuple[str, str] = ("detail", "approx")
 
 MAPPING_0 = np.array(
@@ -39,10 +41,13 @@ SPECIES: tuple[tuple[str, str], ...] = (
     ("human", "Hs"),
 )
 
-EXON_COLOR = "#3393c4"
-INTRON_COLOR = "#238d43"
-INTERGENIC_COLOR = "#c72168"
-GRID_COLOR = "#888888"
+REGION_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("genome", "whole genome", "#64748b"),
+    ("exon", "exon", "#3393c4"),
+    ("intron", "intron", "#238d43"),
+    ("ss5", "5'SS", "#de600f"),
+    ("ss3", "3'SS", "#c72168"),
+)
 
 
 def iter_fasta(path: Path) -> Iterator[tuple[str, NDArray[np.uint8]]]:
@@ -65,9 +70,12 @@ def iter_fasta(path: Path) -> Iterator[tuple[str, NDArray[np.uint8]]]:
         yield name, LUT[np.frombuffer(raw, dtype=np.uint8)]
 
 
-def parse_gff_intervals(
+def parse_gff_strand_intervals(
     gff_path: Path,
-) -> tuple[dict[str, list[tuple[int, int]]], dict[str, list[tuple[int, int]]]]:
+) -> tuple[
+    dict[tuple[str, str], list[tuple[int, int]]],
+    dict[tuple[str, str], list[tuple[int, int]]],
+]:
     gene_ids: set[str] = set()
     rrna_ids: set[str] = set()
     parents_by_id: dict[str, list[str]] = {}
@@ -142,54 +150,87 @@ def parse_gff_intervals(
             anc_cache[parent] = (has_gene, rrna)
         return anc_cache[parent]
 
-    exons_by_contig: dict[str, list[tuple[int, int]]] = defaultdict(list)
-    tx_exons: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
+    exons_by_cs: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
+    tx_exons: dict[str, tuple[str, str, list[tuple[int, int]]]] = {}
 
-    for seqid, start, end, _strand, parents in exon_rows:
+    for seqid, start, end, strand, parents in exon_rows:
         if start < 1 or end < start:
             continue
         resolved = [resolve_ancestors(p) for p in parents]
         if any(rrna for _, rrna in resolved):
             continue
-        exons_by_contig[seqid].append((start, end))
+        exons_by_cs[(seqid, strand)].append((start - 1, end))
         for parent, (has_gene, _) in zip(parents, resolved, strict=True):
             if has_gene:
-                tx_exons[parent].append((seqid, start, end))
+                entry = tx_exons.get(parent)
+                if entry is None:
+                    tx_exons[parent] = (seqid, strand, [(start - 1, end)])
+                else:
+                    entry[2].append((start - 1, end))
 
-    introns_by_contig: dict[str, list[tuple[int, int]]] = defaultdict(list)
-    for raw_exons in tx_exons.values():
-        unique_exons = sorted(set(raw_exons), key=lambda x: (x[1], x[2]))
-        for idx in range(len(unique_exons) - 1):
-            seqid0, _, e0 = unique_exons[idx]
-            seqid1, s1, _ = unique_exons[idx + 1]
-            if seqid0 == seqid1:
-                lo, hi = e0 + 1, s1 - 1
-                if hi >= lo:
-                    introns_by_contig[seqid0].append((lo, hi))
+    introns_by_cs: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
+    for seqid, strand, raw_spans in tx_exons.values():
+        unique_spans = sorted(set(raw_spans))
+        for idx in range(len(unique_spans) - 1):
+            e0 = unique_spans[idx][1]
+            s1 = unique_spans[idx + 1][0]
+            if s1 > e0:
+                introns_by_cs[(seqid, strand)].append((e0, s1))
 
-    return exons_by_contig, introns_by_contig
+    return exons_by_cs, introns_by_cs
 
 
-def quantify_species(
-    species: str,
-    display_name: str,
-    data_dir: Path,
+def build_strand_region_mask(
+    seq: NDArray[np.uint8],
+    strand: str,
+    exons: Sequence[tuple[int, int]],
+    introns: Sequence[tuple[int, int]],
+) -> NDArray[np.uint8]:
+    length = len(seq)
+    region = np.zeros(length, dtype=np.uint8)
+
+    if strand == "+":
+        tx_introns = [
+            (max(0, lo), min(length, hi))
+            for lo, hi in introns
+            if min(length, hi) > max(0, lo)
+        ]
+        tx_exons = [
+            (max(0, lo), min(length, hi))
+            for lo, hi in exons
+            if min(length, hi) > max(0, lo)
+        ]
+    else:
+        tx_introns = [
+            (max(0, length - hi), min(length, length - lo))
+            for lo, hi in introns
+            if min(length, length - lo) > max(0, length - hi)
+        ]
+        tx_exons = [
+            (max(0, length - hi), min(length, length - lo))
+            for lo, hi in exons
+            if min(length, length - lo) > max(0, length - hi)
+        ]
+
+    for lo, hi in tx_introns:
+        region[lo:hi] = 2
+    for lo, hi in tx_exons:
+        region[lo:hi] = 1
+    for lo, hi in tx_introns:
+        span = hi - lo
+        if span >= 2:
+            region[lo : lo + 2] = 3
+            region[hi - 2 : hi] = 4
+        elif span == 1:
+            region[lo] = 3
+
+    region[seq == 4] = 0
+    return region
+
+
+def build_fft_kernels(
     specs: Sequence[tuple[str, float]],
-    threads: int,
-) -> list[dict[str, float | int | str]]:
-    t0 = time.perf_counter()
-    fasta_path = data_dir / f"{species}.fasta"
-    gff_path = data_dir / f"{species}.gff3"
-
-    exons_by_contig, introns_by_contig = parse_gff_intervals(gff_path)
-    t_gff = time.perf_counter() - t0
-    print(
-        f"[{species}] parsed GFF3 in {t_gff:.1f}s "
-        f"({len(exons_by_contig)} exon contigs)",
-        file=sys.stderr,
-        flush=True,
-    )
-
+) -> tuple[list[int], int, int, int, list[NDArray[np.complex128]]]:
     kernels = [
         build_haar_dwt_approx(max(1, round(p * 0.5)))
         if comp == "approx"
@@ -203,44 +244,44 @@ def quantify_species(
     kernel_ffts = [
         np.asarray(np.fft.fft(k[::-1], n=n_fft), dtype=np.complex128) for k in kernels
     ]
+    return radii, max_radius, n_fft, chunk_size, kernel_ffts
 
+
+def quantify_genome_only(
+    species: str,
+    data_dir: Path,
+    specs: Sequence[tuple[str, float]],
+    threads: int,
+) -> tuple[NDArray[np.float64], int]:
+    t0 = time.perf_counter()
+    fasta_path = data_dir / f"{species}.fasta"
+    radii, max_radius, n_fft, chunk_size, kernel_ffts = build_fft_kernels(specs)
     n_specs = len(specs)
-    total_sums = np.zeros((n_specs, 3), dtype=np.float64)
-    total_counts = np.zeros(4, dtype=np.int64)
+    genome_sums = np.zeros(n_specs, dtype=np.float64)
+    genome_bp = 0
+    zero_sums = np.zeros(n_specs, dtype=np.float64)
 
     with ThreadPoolExecutor(max_workers=threads) as pool:
-        for contig_name, codes in iter_fasta(fasta_path):
+        for _contig_name, codes in iter_fasta(fasta_path):
             length = len(codes)
             if length == 0:
                 continue
 
-            region = np.zeros(length, dtype=np.uint8)
-            for lo, hi in introns_by_contig.get(contig_name, ()):
-                s = max(0, lo - 1)
-                e = min(length, hi)
-                if e > s:
-                    region[s:e] = 1
-            for lo, hi in exons_by_contig.get(contig_name, ()):
-                s = max(0, lo - 1)
-                e = min(length, hi)
-                if e > s:
-                    region[s:e] = 2
-            region[codes == 4] = 3
-
-            def process_chunk(
+            def process_genome_chunk(
                 start: int,
                 length: int = length,
                 codes: NDArray[np.uint8] = codes,
-                region: NDArray[np.uint8] = region,
-            ) -> tuple[NDArray[np.float64], NDArray[np.int64]]:
+            ) -> tuple[NDArray[np.float64], int]:
                 end = min(length, start + chunk_size)
+                valid = codes[start:end] < 4
+                cnt = int(np.sum(valid))
+                if cnt == 0:
+                    return zero_sums, 0
                 seg_start = max(0, start - max_radius)
                 seg_end = min(length, end + max_radius)
                 signal = MAPPING_0[codes[seg_start:seg_end]]
                 sig_fft = np.fft.fft(signal, n=n_fft)
-                reg = region[start:end]
-                counts = np.bincount(reg, minlength=4)[:4]
-                sums = np.empty((n_specs, 3), dtype=np.float64)
+                sums = np.empty(n_specs, dtype=np.float64)
                 for s_idx, (radius, k_fft) in enumerate(
                     zip(radii, kernel_ffts, strict=True)
                 ):
@@ -248,38 +289,160 @@ def quantify_species(
                     offset = radius - seg_start
                     coeffs = conv[start + offset : end + offset]
                     energy = coeffs.real * coeffs.real + coeffs.imag * coeffs.imag
-                    sums[s_idx] = np.bincount(reg, weights=energy, minlength=4)[:3]
-                return sums, counts
+                    sums[s_idx] = float(np.sum(energy[valid]))
+                return sums, cnt
 
             starts = range(0, length, chunk_size)
             if threads > 1 and length > chunk_size:
-                for s_arr, c_arr in pool.map(process_chunk, starts):
-                    total_sums += s_arr
-                    total_counts += c_arr
+                for s_arr, c_val in pool.map(process_genome_chunk, starts):
+                    genome_sums += s_arr
+                    genome_bp += c_val
             else:
                 for st in starts:
-                    s_arr, c_arr = process_chunk(st)
-                    total_sums += s_arr
-                    total_counts += c_arr
+                    s_arr, c_val = process_genome_chunk(st)
+                    genome_sums += s_arr
+                    genome_bp += c_val
+
+    means = genome_sums / max(1, genome_bp)
+    elapsed = time.perf_counter() - t0
+    for s_idx, (comp, period) in enumerate(specs):
+        print(
+            f"[{species} {comp} p={period:g} genome] done in {elapsed:.1f}s | "
+            f"whole_genome={means[s_idx]:.5f} ({genome_bp:,} bp)",
+            file=sys.stderr,
+            flush=True,
+        )
+    return means, genome_bp
+
+
+def quantify_species(
+    species: str,
+    display_name: str,
+    data_dir: Path,
+    specs: Sequence[tuple[str, float]],
+    threads: int,
+) -> list[dict[str, float | int | str]]:
+    t0 = time.perf_counter()
+    fasta_path = data_dir / f"{species}.fasta"
+    gff_path = data_dir / f"{species}.gff3"
+
+    exons_by_cs, introns_by_cs = parse_gff_strand_intervals(gff_path)
+    t_gff = time.perf_counter() - t0
+    print(
+        f"[{species}] parsed GFF3 in {t_gff:.1f}s ({len(exons_by_cs)} strand-contigs)",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    radii, max_radius, n_fft, chunk_size, kernel_ffts = build_fft_kernels(specs)
+    n_specs = len(specs)
+    total_sums = np.zeros((n_specs, 4), dtype=np.float64)
+    total_counts = np.zeros(4, dtype=np.int64)
+    genome_sums = np.zeros(n_specs, dtype=np.float64)
+    genome_bp = 0
+    zero_sums = np.zeros((n_specs, 4), dtype=np.float64)
+    zero_counts = np.zeros(4, dtype=np.int64)
+    zero_g_sums = np.zeros(n_specs, dtype=np.float64)
+
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        for contig_name, codes in iter_fasta(fasta_path):
+            length = len(codes)
+            if length == 0:
+                continue
+
+            for strand in ("+", "-"):
+                exons = exons_by_cs.get((contig_name, strand), ())
+                introns = introns_by_cs.get((contig_name, strand), ())
+                count_genome = strand == "+"
+                if not count_genome and not exons and not introns:
+                    continue
+
+                tx_codes = codes if strand == "+" else COMPLEMENT[codes[::-1]]
+                region = (
+                    build_strand_region_mask(tx_codes, strand, exons, introns)
+                    if (exons or introns)
+                    else np.zeros(length, dtype=np.uint8)
+                )
+
+                def process_chunk(
+                    start: int,
+                    length: int = length,
+                    tx_codes: NDArray[np.uint8] = tx_codes,
+                    region: NDArray[np.uint8] = region,
+                    count_genome: bool = count_genome,
+                ) -> tuple[
+                    NDArray[np.float64], NDArray[np.int64], NDArray[np.float64], int
+                ]:
+                    end = min(length, start + chunk_size)
+                    reg = region[start:end]
+                    has_reg = bool(np.any(reg))
+                    valid = tx_codes[start:end] < 4 if count_genome else None
+                    g_cnt = int(np.sum(valid)) if valid is not None else 0
+                    if not has_reg and g_cnt == 0:
+                        return zero_sums, zero_counts, zero_g_sums, 0
+
+                    seg_start = max(0, start - max_radius)
+                    seg_end = min(length, end + max_radius)
+                    signal = MAPPING_0[tx_codes[seg_start:seg_end]]
+                    sig_fft = np.fft.fft(signal, n=n_fft)
+                    counts = (
+                        np.bincount(reg, minlength=5)[1:5] if has_reg else zero_counts
+                    )
+                    sums = np.zeros((n_specs, 4), dtype=np.float64)
+                    g_sums = np.zeros(n_specs, dtype=np.float64)
+                    for s_idx, (radius, k_fft) in enumerate(
+                        zip(radii, kernel_ffts, strict=True)
+                    ):
+                        conv = np.fft.ifft(sig_fft * k_fft)
+                        offset = radius - seg_start
+                        coeffs = conv[start + offset : end + offset]
+                        energy = coeffs.real * coeffs.real + coeffs.imag * coeffs.imag
+                        if has_reg:
+                            sums[s_idx] = np.bincount(reg, weights=energy, minlength=5)[
+                                1:5
+                            ]
+                        if valid is not None and g_cnt > 0:
+                            g_sums[s_idx] = float(np.sum(energy[valid]))
+                    return sums, counts, g_sums, g_cnt
+
+                starts = range(0, length, chunk_size)
+                if threads > 1 and length > chunk_size:
+                    for s_arr, c_arr, gs_arr, gc_val in pool.map(process_chunk, starts):
+                        total_sums += s_arr
+                        total_counts += c_arr
+                        genome_sums += gs_arr
+                        genome_bp += gc_val
+                else:
+                    for st in starts:
+                        s_arr, c_arr, gs_arr, gc_val = process_chunk(st)
+                        total_sums += s_arr
+                        total_counts += c_arr
+                        genome_sums += gs_arr
+                        genome_bp += gc_val
 
     elapsed = time.perf_counter() - t0
     results: list[dict[str, float | int | str]] = []
     for s_idx, (component, period) in enumerate(specs):
-        intergenic_mean = (
+        genome_mean = float(genome_sums[s_idx] / genome_bp) if genome_bp else 0.0
+        exon_mean = (
             float(total_sums[s_idx, 0] / total_counts[0]) if total_counts[0] else 0.0
         )
         intron_mean = (
             float(total_sums[s_idx, 1] / total_counts[1]) if total_counts[1] else 0.0
         )
-        exon_mean = (
+        ss5_mean = (
             float(total_sums[s_idx, 2] / total_counts[2]) if total_counts[2] else 0.0
+        )
+        ss3_mean = (
+            float(total_sums[s_idx, 3] / total_counts[3]) if total_counts[3] else 0.0
         )
         print(
             f"[{species} {component} p={period:g}] done in {elapsed:.1f}s | "
-            f"exon={exon_mean:.5f} ({total_counts[2]:,} bp), "
+            f"genome={genome_mean:.5f} ({genome_bp:,} bp), "
+            f"exon={exon_mean:.5f} ({total_counts[0]:,} bp), "
             f"intron={intron_mean:.5f} ({total_counts[1]:,} bp), "
-            f"intergenic={intergenic_mean:.5f} ({total_counts[0]:,} bp), "
-            f"N={total_counts[3]:,} bp",
+            f"5'SS={ss5_mean:.5f} ({total_counts[2]:,} bp), "
+            f"3'SS={ss3_mean:.5f} ({total_counts[3]:,} bp)",
             file=sys.stderr,
             flush=True,
         )
@@ -289,13 +452,16 @@ def quantify_species(
                 "period": float(period),
                 "species": species,
                 "display_name": display_name,
+                "genome_mean_energy": genome_mean,
                 "exon_mean_energy": exon_mean,
                 "intron_mean_energy": intron_mean,
-                "intergenic_mean_energy": intergenic_mean,
-                "exon_bp": int(total_counts[2]),
+                "ss5_mean_energy": ss5_mean,
+                "ss3_mean_energy": ss3_mean,
+                "genome_bp": int(genome_bp),
+                "exon_bp": int(total_counts[0]),
                 "intron_bp": int(total_counts[1]),
-                "intergenic_bp": int(total_counts[0]),
-                "n_bp": int(total_counts[3]),
+                "ss5_bp": int(total_counts[2]),
+                "ss3_bp": int(total_counts[3]),
             }
         )
     return results
@@ -308,13 +474,16 @@ def save_csv(rows: Sequence[dict[str, float | int | str]], path: Path) -> None:
         "period",
         "species",
         "display_name",
+        "genome_mean_energy",
         "exon_mean_energy",
         "intron_mean_energy",
-        "intergenic_mean_energy",
+        "ss5_mean_energy",
+        "ss3_mean_energy",
+        "genome_bp",
         "exon_bp",
         "intron_bp",
-        "intergenic_bp",
-        "n_bp",
+        "ss5_bp",
+        "ss3_bp",
     ]
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
@@ -329,16 +498,19 @@ def load_csv(path: Path) -> list[dict[str, float | int | str]]:
             rows.append(
                 {
                     "component": row.get("component") or "detail",
-                    "period": float(row.get("period", 3.0)),
+                    "period": float(row.get("period", 8.0)),
                     "species": row["species"],
                     "display_name": row["display_name"],
+                    "genome_mean_energy": float(row.get("genome_mean_energy") or 0.0),
                     "exon_mean_energy": float(row["exon_mean_energy"]),
                     "intron_mean_energy": float(row["intron_mean_energy"]),
-                    "intergenic_mean_energy": float(row["intergenic_mean_energy"]),
+                    "ss5_mean_energy": float(row["ss5_mean_energy"]),
+                    "ss3_mean_energy": float(row["ss3_mean_energy"]),
+                    "genome_bp": int(row.get("genome_bp") or 0),
                     "exon_bp": int(row["exon_bp"]),
                     "intron_bp": int(row["intron_bp"]),
-                    "intergenic_bp": int(row["intergenic_bp"]),
-                    "n_bp": int(row["n_bp"]),
+                    "ss5_bp": int(row["ss5_bp"]),
+                    "ss3_bp": int(row["ss3_bp"]),
                 }
             )
     return rows
@@ -369,69 +541,51 @@ def plot_bars(
     ]
 
     n_panels = len(periods)
-    fig_w = 3.2 * n_panels + 0.6
+    fig_w = max(5.6, 4.2 * n_panels + 1.0)
     fig, axes = plt.subplots(
         1,
         n_panels,
-        figsize=(fig_w, 5.8),
+        figsize=(fig_w, 6.5),
         sharey=True,
-        dpi=180,
+        dpi=220,
         facecolor="white",
         squeeze=False,
     )
     axes_flat = axes[0]
 
-    x_max = max(
-        float(r[key])
-        for grp in panel_rows
-        for r in grp
-        for key in ("exon_mean_energy", "intron_mean_energy", "intergenic_mean_energy")
-    )
-    x_hi = math.ceil((x_max + 0.03) * 10.0) / 10.0
+    energy_keys = tuple(f"{key}_mean_energy" for key, _, _ in REGION_SPECS)
+    x_max = max(float(r[k]) for grp in panel_rows for r in grp for k in energy_keys)
+    x_hi = math.ceil((x_max + 0.04) * 10.0) / 10.0
     if 0.8 < x_hi <= 1.0:
         x_hi = 1.0
     tick_step = 0.2 if x_hi <= 1.6 else (0.5 if x_hi <= 4.0 else 1.0)
     xticks = np.round(np.arange(0.0, x_hi + 1e-9, tick_step), 2)
     species_labels = dict(SPECIES)
 
-    bar_h = 0.24
+    n_reg = len(REGION_SPECS)
+    bar_h = 0.155
+    offsets = [(i - 0.5 * (n_reg - 1)) * bar_h for i in range(n_reg)]
+
     for idx, (ax, grp) in enumerate(zip(axes_flat, panel_rows, strict=True)):
         y = np.arange(len(grp), dtype=np.float64)
         labels = [
             species_labels.get(str(r["species"]), str(r["display_name"])) for r in grp
         ]
-        exon_vals = np.array([float(r["exon_mean_energy"]) for r in grp])
-        intron_vals = np.array([float(r["intron_mean_energy"]) for r in grp])
-        inter_vals = np.array([float(r["intergenic_mean_energy"]) for r in grp])
 
         ax.set_facecolor("white")
-        ax.barh(
-            y - bar_h,
-            exon_vals,
-            height=bar_h,
-            color=EXON_COLOR,
-            edgecolor="#000000",
-            linewidth=1.0,
-            zorder=3,
-        )
-        ax.barh(
-            y,
-            intron_vals,
-            height=bar_h,
-            color=INTRON_COLOR,
-            edgecolor="#000000",
-            linewidth=1.0,
-            zorder=3,
-        )
-        ax.barh(
-            y + bar_h,
-            inter_vals,
-            height=bar_h,
-            color=INTERGENIC_COLOR,
-            edgecolor="#000000",
-            linewidth=1.0,
-            zorder=3,
-        )
+        for off, (reg_key, _reg_label, reg_color) in zip(
+            offsets, REGION_SPECS, strict=True
+        ):
+            vals = np.array([float(r[f"{reg_key}_mean_energy"]) for r in grp])
+            ax.barh(
+                y + off,
+                vals,
+                height=bar_h,
+                facecolor=to_rgba(reg_color, 0.28),
+                edgecolor=to_rgba(reg_color, 0.92),
+                linewidth=1.1,
+                zorder=3,
+            )
 
         ax.set_xlim(x_hi + 0.05, 0.0)
         ax.set_xticks(xticks)
@@ -454,16 +608,40 @@ def plot_bars(
         ax.spines["right"].set_linewidth(1.1)
         ax.spines["bottom"].set_color("#000000")
         ax.spines["bottom"].set_linewidth(1.1)
+        ax.grid(axis="x", color="#888888", alpha=0.18, linewidth=0.6, zorder=0)
+        ax.set_axisbelow(True)
+
+    handles = [
+        patches.Patch(
+            facecolor=to_rgba(reg_color, 0.28),
+            edgecolor=to_rgba(reg_color, 0.92),
+            linewidth=1.1,
+            label=reg_label,
+        )
+        for _reg_key, reg_label, reg_color in REGION_SPECS
+    ]
+    fig.legend(
+        handles=handles,
+        loc="upper center",
+        ncol=5,
+        frameon=False,
+        fontsize=9.4,
+        columnspacing=0.95,
+        handlelength=1.25,
+        bbox_to_anchor=(0.48, 0.995),
+    )
 
     if n_panels > 1:
-        fig.subplots_adjust(wspace=0.18)
+        fig.subplots_adjust(top=0.92, wspace=0.18)
+    else:
+        fig.subplots_adjust(top=0.92)
 
     output_svg.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_svg, format="svg", facecolor="white", bbox_inches="tight")
     if output_png is not None:
         output_png.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(
-            output_png, format="png", dpi=200, facecolor="white", bbox_inches="tight"
+            output_png, format="png", dpi=220, facecolor="white", bbox_inches="tight"
         )
     plt.close(fig)
 
@@ -525,6 +703,23 @@ def main() -> int:
         existing_rows = (
             load_csv(args.csv) if (args.reuse_csv and args.csv.exists()) else []
         )
+        for sp, _disp in SPECIES:
+            sp_missing_genome = [
+                r
+                for r in existing_rows
+                if r["species"] == sp and int(r.get("genome_bp") or 0) == 0
+            ]
+            if sp_missing_genome:
+                sp_specs = [
+                    (str(r["component"]), float(r["period"])) for r in sp_missing_genome
+                ]
+                g_means, g_bp = quantify_genome_only(
+                    sp, args.data_dir, sp_specs, args.threads
+                )
+                for r, gm in zip(sp_missing_genome, g_means, strict=True):
+                    r["genome_mean_energy"] = float(gm)
+                    r["genome_bp"] = int(g_bp)
+
         existing_specs = {
             (str(r.get("component", "detail")), float(r["period"]))
             for r in existing_rows

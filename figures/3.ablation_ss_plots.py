@@ -87,13 +87,9 @@ def _without_kernels(drop_idxs: set[int]) -> list[int]:
 
 
 ABLATION_GROUPS: tuple[tuple[str, list[int]], ...] = (
-    *(
-        (f"-H{h}", _without_kernels({2 * i, 2 * i + 1}))
-        for i, h in enumerate(HAAR_HALF_WIDTHS)
-    ),
-    ("-Haar ψ", _without_kernels({2 * i for i in range(N_HAAR)})),
-    ("-Haar φ", _without_kernels({2 * i + 1 for i in range(N_HAAR)})),
-    ("Full", _without_kernels(set())),
+    ("-Detail", _without_kernels({2 * i for i in range(N_HAAR)})),
+    ("-Approx", _without_kernels({2 * i + 1 for i in range(N_HAAR)})),
+    ("+", _without_kernels(set())),
 )
 
 
@@ -166,7 +162,11 @@ def build_tx_masks(
     return pos_masks, gene_masks
 
 
-def extract_features(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
+def extract_features(
+    seq: np.ndarray,
+    positions: np.ndarray,
+    dinuc_offsets: tuple[int, int] = (0, 1),
+) -> np.ndarray:
     d = FEAT_DIM
     if len(positions) == 0:
         return np.empty((0, d), dtype=np.float32)
@@ -186,11 +186,13 @@ def extract_features(seq: np.ndarray, positions: np.ndarray) -> np.ndarray:
 
     for ki, (k, r) in enumerate(zip(kernels, radii, strict=True)):
         off = np.arange(-r, r + 1, dtype=np.int64)
+        is_dinuc = (off == dinuc_offsets[0]) | (off == dinuc_offsets[1])
         base = ki * 6
         for start in range(0, n, BATCH_SIZE):
             end = min(n, start + BATCH_SIZE)
             c = positions[start:end] + pad
-            win = padded[c[:, None] + off[None, :]]
+            win = padded[c[:, None] + off[None, :]].copy()
+            win[:, is_dinuc] = 4
             resp = np.tensordot(maps3[win], k, axes=([1], [0]))
             out[start:end, base : base + 3] = resp.real.astype(np.float32)
             out[start:end, base + 3 : base + 6] = resp.imag.astype(np.float32)
@@ -263,9 +265,11 @@ def load_binary_site_datasets(
     result: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
     for name, _title, _motif, _off in SITE_SPECS:
+        dinuc_offsets = (0, 1) if name == "GT" else (-1, 0)
 
         def build_split(
             items: list[tuple[str, int, np.ndarray]],
+            dinuc_offsets: tuple[int, int] = dinuc_offsets,
         ) -> tuple[np.ndarray, np.ndarray]:
             total = sum(len(c) for _, _, c in items)
             fit_idx, eval_idx = split_fit_eval(total, rng, fit_samples, eval_samples)
@@ -289,7 +293,7 @@ def load_binary_site_datasets(
                         m = m_ct & (sel_s == s_idx)
                         if m.any():
                             tx = seq_fwd if s_idx == 0 else COMPLEMENT[seq_fwd[::-1]]
-                            parts.append(extract_features(tx, sel_c[m]))
+                            parts.append(extract_features(tx, sel_c[m], dinuc_offsets))
                 return (
                     np.concatenate(parts, axis=0)
                     if parts
@@ -355,105 +359,58 @@ def plot_ablation(
                 row_str.append(f"{g_name}={auc:.4f}")
             print(f"{key:<12} {site_key}: " + "  ".join(row_str))
 
-    fig, axes = plt.subplots(
-        1, 2, figsize=(15.5, 4.5), sharey=True, facecolor="white", dpi=220
-    )
-    x = np.arange(n_grp, dtype=np.float64)
-    bar_w = 0.18
+    x_d = np.arange(n_grp, dtype=np.float64)
+    bar_w = 0.17
     offsets = (np.arange(n_sp) - (n_sp - 1) / 2.0) * bar_w
 
-    for ax_idx, (ax, (site_key, title, _motif, _off)) in enumerate(
-        zip(axes, SITE_SPECS, strict=True)
-    ):
-        ax.set_facecolor("white")
-        for sp_idx, (_key, code, _fa, _gff, color) in enumerate(datasets):
-            ax.bar(
-                x + offsets[sp_idx],
-                aucs[site_key][sp_idx],
-                width=bar_w,
-                facecolor=to_rgba(color, 0.24),
-                edgecolor=color,
-                linewidth=1.1,
-                label=rf"$\it{{{code}}}$",
-                zorder=3,
-            )
-        ax.set_ylim(0.80, 1.00)
-        ax.set_yticks([0.80, 0.85, 0.90, 0.95, 1.00])
-        ax.tick_params(axis="y", labelsize=10, colors="#000000")
-        ax.set_xticks(x)
-        ax.set_xticklabels(
-            [g[0] for g in ABLATION_GROUPS],
-            fontsize=8.5,
-            color="#000000",
-            rotation=30,
-            ha="right",
-        )
-        ax.tick_params(axis="x", length=0, pad=6)
-        if ax_idx == 0:
-            ax.set_ylabel("AUROC", fontsize=11, color="#000000")
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-        ax.spines["left"].set_color("#000000")
-        ax.spines["bottom"].set_color("#000000")
-        ax.grid(axis="y", color="#888888", alpha=0.2, lw=0.6, zorder=1)
-        ax.set_axisbelow(True)
-
-    handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(
-        handles,
-        labels,
-        loc="upper center",
-        ncol=n_sp,
-        frameon=False,
-        fontsize=11,
-        bbox_to_anchor=(0.5, 1.03),
-    )
-
-    fig.tight_layout(pad=1.0, rect=(0.0, 0.0, 1.0, 0.94))
-    out_svg = output.with_suffix(".svg")
-    out_png = output.with_suffix(".png")
-    fig.savefig(out_svg, format="svg", facecolor="white", bbox_inches="tight")
-    fig.savefig(out_png, dpi=220, facecolor="white", bbox_inches="tight")
-    plt.close(fig)
-    print(f"wrote {out_svg}")
-    print(f"wrote {out_png}")
-
-    delta_groups = ABLATION_GROUPS[:-1]
-    x_d = np.arange(len(delta_groups), dtype=np.float64)
     fig, axes = plt.subplots(
-        1, 2, figsize=(15.0, 4.5), sharey=False, facecolor="white", dpi=220
+        2,
+        1,
+        figsize=(5.4, 5.4),
+        sharex=True,
+        sharey=True,
+        facecolor="white",
+        dpi=220,
     )
-    for ax_idx, (ax, (site_key, title, _motif, _off)) in enumerate(
-        zip(axes, SITE_SPECS, strict=True)
+    all_deltas = [aucs[sk] - aucs[sk][:, -1:] for sk, _, _, _ in SITE_SPECS]
+    y_lo = min(-0.018, float(min(np.min(d) for d in all_deltas)) * 1.18)
+    y_hi = max(0.0025, float(max(np.max(d) for d in all_deltas)) * 1.18)
+    site_labels = ("5'SS", "3'SS")
+
+    for ax_idx, (ax, (site_key, _title, _motif, _off), site_label) in enumerate(
+        zip(axes, SITE_SPECS, site_labels, strict=True)
     ):
         ax.set_facecolor("white")
-        deltas = aucs[site_key][:, :-1] - aucs[site_key][:, -1:]
+        deltas = aucs[site_key] - aucs[site_key][:, -1:]
         for sp_idx, (_key, code, _fa, _gff, color) in enumerate(datasets):
             ax.bar(
                 x_d + offsets[sp_idx],
                 deltas[sp_idx],
                 width=bar_w,
                 facecolor=to_rgba(color, 0.24),
-                edgecolor=color,
-                linewidth=1.1,
+                edgecolor=to_rgba(color, 0.92),
+                linewidth=1.15,
                 label=rf"$\it{{{code}}}$",
                 zorder=3,
             )
         ax.axhline(0.0, color="#000000", lw=0.9, zorder=2)
-        y_lo = min(-0.042, float(np.min(deltas)) * 1.12)
-        ax.set_ylim(y_lo, 0.006 if site_key == "GT" else 0.01)
-        ax.tick_params(axis="y", labelsize=10, colors="#000000")
-        ax.set_xticks(x_d)
-        ax.set_xticklabels(
-            [g[0] for g in delta_groups],
-            fontsize=8.5,
+        ax.set_ylim(y_lo, y_hi)
+        ax.tick_params(axis="y", labelsize=9.5, colors="#000000")
+        ax.set_ylabel(
+            f"{site_label}\n" + r"$\Delta$AUROC",
+            fontsize=10.5,
             color="#000000",
-            rotation=30,
-            ha="right",
         )
-        ax.tick_params(axis="x", length=0, pad=6)
-        if ax_idx == 0:
-            ax.set_ylabel(r"$\Delta$AUROC (vs. Full)", fontsize=11, color="#000000")
+        ax.set_xticks(x_d)
+        if ax_idx == 1:
+            ax.set_xticklabels(
+                [g[0] for g in ABLATION_GROUPS],
+                fontsize=10.5,
+                color="#000000",
+            )
+            ax.tick_params(axis="x", length=0, pad=6)
+        else:
+            ax.tick_params(axis="x", length=0, labelbottom=False)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
         ax.spines["left"].set_color("#000000")
@@ -468,10 +425,10 @@ def plot_ablation(
         loc="upper center",
         ncol=n_sp,
         frameon=False,
-        fontsize=11,
-        bbox_to_anchor=(0.5, 1.03),
+        fontsize=10.5,
+        bbox_to_anchor=(0.54, 1.01),
     )
-    fig.tight_layout(pad=1.0, rect=(0.0, 0.0, 1.0, 0.94))
+    fig.tight_layout(pad=0.9, rect=(0.0, 0.0, 1.0, 0.94))
     delta_out = output.with_name(f"{output.stem}_delta")
     fig.savefig(
         delta_out.with_suffix(".svg"),
