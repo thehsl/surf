@@ -130,6 +130,23 @@ fn test_haar_kernel_and_features() {
     kernels.eval_site_features(&all_n, 50, &mut feat);
     assert!(feat.iter().all(|&v| v == 0.0));
 
+    let mut seq_gt: Vec<u8> = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT"
+        .iter()
+        .map(|&b| LUT[b as usize])
+        .collect();
+    let mut seq_ag = seq_gt.clone();
+    seq_gt[19] = LUT[b'G' as usize];
+    seq_gt[20] = LUT[b'T' as usize];
+    seq_ag[19] = LUT[b'A' as usize];
+    seq_ag[20] = LUT[b'G' as usize];
+    let mut feat_gt = vec![0.0f32; kernels.site_feat_dim];
+    let mut feat_ag = vec![0.0f32; kernels.site_feat_dim];
+    kernels.eval_site_features(&seq_gt, 20, &mut feat_gt);
+    kernels.eval_site_features(&seq_ag, 20, &mut feat_ag);
+    for (a, b) in feat_gt.iter().zip(feat_ag.iter()) {
+        assert!((a - b).abs() < 1e-6);
+    }
+
     let codes: Vec<u8> = b"ACGTACGTACGTACGT"
         .iter()
         .map(|&b| LUT[b as usize])

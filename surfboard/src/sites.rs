@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rayon::prelude::*;
 
@@ -157,19 +157,19 @@ pub fn build_candidates(
     seed_sites: &HashSet<SeedKey>,
     merged_by_ss: &MergedSpans,
 ) -> Vec<CandidateSite> {
-    let role_motifs: Vec<(Role, [u8; 2])> = seed_sites
-        .iter()
-        .map(|&(_, _, _, role, motif)| (role, motif))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    if role_motifs.is_empty() {
+    let mut motif_counts: BTreeMap<(Role, [u8; 2]), usize> = BTreeMap::new();
+    for &(_, _, _, role, motif) in seed_sites {
+        *motif_counts.entry((role, motif)).or_default() += 1;
+    }
+    if motif_counts.is_empty() {
         return Vec::new();
     }
 
-    let mut roles_by_motif: BTreeMap<[u8; 2], Vec<Role>> = BTreeMap::new();
-    for &(role, motif) in &role_motifs {
-        roles_by_motif.entry(motif).or_default().push(role);
+    let mut motifs_by_role: BTreeMap<Role, Vec<[u8; 2]>> = BTreeMap::new();
+    for (&(role, motif), &cnt) in &motif_counts {
+        if cnt >= 2 {
+            motifs_by_role.entry(role).or_default().push(motif);
+        }
     }
 
     let kernels = HaarKernels::defaults();
@@ -188,64 +188,95 @@ pub fn build_candidates(
         })
         .collect();
 
-    let mut seed_pos_by_group: HashMap<(&str, u8, Role, [u8; 2]), HashSet<i64>> = HashMap::new();
+    let mut seed_pos_by_role: HashMap<(&str, u8, Role), HashSet<i64>> = HashMap::new();
+    let mut sites: Vec<CandidateSite> = Vec::new();
     for (seqid, strand, pos, role, motif) in seed_sites {
-        seed_pos_by_group
-            .entry((seqid.as_str(), *strand, *role, *motif))
-            .or_default()
-            .insert(*pos);
+        if motif_counts.get(&(*role, *motif)).copied().unwrap_or(0) >= 2 {
+            seed_pos_by_role
+                .entry((seqid.as_str(), *strand, *role))
+                .or_default()
+                .insert(*pos);
+        } else {
+            sites.push(CandidateSite {
+                seqid: seqid.clone(),
+                strand: *strand,
+                tx_start: *pos,
+                role: *role,
+                motif: *motif,
+                score: 0.0,
+                post: 0.0,
+                is_seed: true,
+            });
+        }
     }
 
-    let mut sites: Vec<CandidateSite> = Vec::new();
+    for (role, motifs) in motifs_by_role {
+        let mut motif_table = [[false; 5]; 5];
+        for &m in &motifs {
+            let b0 = LUT[m[0] as usize] as usize;
+            let b1 = LUT[m[1] as usize] as usize;
+            motif_table[b0][b1] = true;
+        }
 
-    for (motif, roles) in roles_by_motif {
-        let b0 = LUT[motif[0] as usize];
-        let b1 = LUT[motif[1] as usize];
-
-        let scanned: Vec<(&str, u8, Vec<i64>)> = ss_list
+        let scanned: Vec<(&str, u8, Vec<i64>, Vec<[u8; 2]>)> = ss_list
             .par_iter()
             .filter_map(|&(seqid, strand, spans)| {
                 let tx = tx_seqs.get(seqid, strand);
-                let tx_pos = scan_motif_in_spans(tx, spans, b0, b1);
+                let n = tx.len() as i64;
+                if n < 2 {
+                    return None;
+                }
+                let mut tx_pos = Vec::new();
+                let mut tx_motifs = Vec::new();
+                for &(s_start, s_end) in spans {
+                    let lo = (s_start - 1).max(0) as usize;
+                    let hi = (s_end - 1).min(n - 1).max(0) as usize;
+                    if lo >= hi {
+                        continue;
+                    }
+                    for pos in lo..hi {
+                        let b0 = tx[pos] as usize;
+                        let b1 = tx[pos + 1] as usize;
+                        if motif_table[b0][b1] {
+                            tx_pos.push((pos + 1) as i64);
+                            tx_motifs.push([BASES[b0], BASES[b1]]);
+                        }
+                    }
+                }
                 if tx_pos.is_empty() {
                     None
                 } else {
-                    Some((seqid, strand, tx_pos))
+                    Some((seqid, strand, tx_pos, tx_motifs))
                 }
             })
             .collect();
 
-        let total_n: usize = scanned.iter().map(|(_, _, p)| p.len()).sum();
+        let total_n: usize = scanned.iter().map(|(_, _, p, _)| p.len()).sum();
         if total_n == 0 {
             continue;
         }
 
         let mut segments: Vec<(&[u8], &[i64], usize)> = Vec::with_capacity(scanned.len());
         let mut offset = 0usize;
-        for (seqid, strand, tx_pos) in &scanned {
+        for (seqid, strand, tx_pos, _) in &scanned {
             segments.push((tx_seqs.get(seqid, *strand), tx_pos.as_slice(), offset));
             offset += tx_pos.len();
         }
 
-        let mut role_seeds: Vec<(Role, Vec<bool>, bool)> = Vec::with_capacity(roles.len());
-        for role in roles {
-            let mut all_seed = Vec::with_capacity(total_n);
-            let mut n_pos = 0usize;
-            for (seqid, strand, tx_pos) in &scanned {
-                if let Some(pos_set) = seed_pos_by_group.get(&(*seqid, *strand, role, motif)) {
-                    for &p in tx_pos {
-                        let is_sd = pos_set.contains(&p);
-                        if is_sd {
-                            n_pos += 1;
-                        }
-                        all_seed.push(is_sd);
+        let mut all_seed = Vec::with_capacity(total_n);
+        let mut n_pos = 0usize;
+        for (seqid, strand, tx_pos, _) in &scanned {
+            if let Some(pos_set) = seed_pos_by_role.get(&(*seqid, *strand, role)) {
+                for &p in tx_pos {
+                    let is_sd = pos_set.contains(&p);
+                    if is_sd {
+                        n_pos += 1;
                     }
-                } else {
-                    all_seed.resize(all_seed.len() + tx_pos.len(), false);
+                    all_seed.push(is_sd);
                 }
+            } else {
+                all_seed.resize(all_seed.len() + tx_pos.len(), false);
             }
-            let fits = n_pos >= 2 && (total_n - n_pos) >= 2;
-            role_seeds.push((role, all_seed, fits));
         }
 
         let mat = SiteFeatures {
@@ -254,33 +285,32 @@ pub fn build_candidates(
             n_samples: total_n,
             d,
         };
-        let (mu, inv_sd) = if role_seeds.iter().any(|(_, _, fits)| *fits) {
+        let fits = n_pos >= 2 && (total_n - n_pos) >= 2;
+        let (mu, inv_sd) = if fits {
             compute_mean_inv_std(&mat)
         } else {
             (Vec::new(), Vec::new())
         };
 
-        for (role, all_seed, _fits) in role_seeds {
-            let (keep, scores, post) = fit_and_score(&mat, &mu, &inv_sd, &all_seed);
-            let mut row_off = 0usize;
-            for (seqid, strand, tx_pos) in &scanned {
-                let size = tx_pos.len();
-                for idx in 0..size {
-                    if keep[row_off + idx] {
-                        sites.push(CandidateSite {
-                            seqid: (*seqid).to_owned(),
-                            strand: *strand,
-                            tx_start: tx_pos[idx],
-                            role,
-                            motif,
-                            score: scores[row_off + idx],
-                            post: post[row_off + idx],
-                            is_seed: all_seed[row_off + idx],
-                        });
-                    }
+        let (keep, scores, post) = fit_and_score(&mat, &mu, &inv_sd, &all_seed);
+        let mut row_off = 0usize;
+        for (seqid, strand, tx_pos, tx_motifs) in &scanned {
+            let size = tx_pos.len();
+            for idx in 0..size {
+                if keep[row_off + idx] {
+                    sites.push(CandidateSite {
+                        seqid: (*seqid).to_owned(),
+                        strand: *strand,
+                        tx_start: tx_pos[idx],
+                        role,
+                        motif: tx_motifs[idx],
+                        score: scores[row_off + idx],
+                        post: post[row_off + idx],
+                        is_seed: all_seed[row_off + idx],
+                    });
                 }
-                row_off += size;
             }
+            row_off += size;
         }
     }
 

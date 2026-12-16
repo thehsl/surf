@@ -303,7 +303,14 @@ impl HaarKernels {
     }
 
     #[inline]
-    fn eval_kernel_3maps(tx: &[u8], oriented: i64, k: &KernelEntry, out_6: &mut [f32]) {
+    fn eval_kernel_3maps(
+        tx: &[u8],
+        oriented: i64,
+        mask_lo: i64,
+        mask_hi: i64,
+        k: &KernelEntry,
+        out_6: &mut [f32],
+    ) {
         let len = tx.len() as i64;
         let r = k.radius as i64;
         let mut re = [0.0f64; 5];
@@ -329,6 +336,20 @@ impl HaarKernels {
             }
         }
 
+        let base_start = oriented - r;
+        let k_len = k.re.len() as i64;
+        for d_idx in [mask_lo, mask_hi] {
+            if d_idx >= 0 && d_idx < len {
+                let tap = d_idx - base_start;
+                if tap >= 0 && tap < k_len {
+                    let b = tx[d_idx as usize] as usize;
+                    let ti = tap as usize;
+                    re[b] -= k.re[ti];
+                    im[b] -= k.im[ti];
+                }
+            }
+        }
+
         out_6[0] = (re[0] - im[1] - re[2] + im[3]) as f32;
         out_6[1] = (re[0] - re[1] - im[2] + im[3]) as f32;
         out_6[2] = (re[0] + im[1] - im[2] - re[3]) as f32;
@@ -339,14 +360,14 @@ impl HaarKernels {
     }
 
     #[inline]
-    fn eval_pos(&self, tx: &[u8], p: i64, out: &mut [f32]) {
+    fn eval_pos(&self, tx: &[u8], p: i64, mask_lo: i64, mask_hi: i64, out: &mut [f32]) {
         let len = tx.len() as i64;
         if p < -self.max_radius || p >= len + self.max_radius {
             out.fill(0.0);
             return;
         }
         for (ki, k) in self.kernels.iter().enumerate() {
-            Self::eval_kernel_3maps(tx, p, k, &mut out[ki * 6..(ki + 1) * 6]);
+            Self::eval_kernel_3maps(tx, p, mask_lo, mask_hi, k, &mut out[ki * 6..(ki + 1) * 6]);
         }
     }
 
@@ -355,7 +376,8 @@ impl HaarKernels {
         debug_assert_eq!(out.len(), self.site_feat_dim);
         let half = self.site_feat_dim / 2;
         let p0 = tx_pos - 1;
-        self.eval_pos(tx, p0, &mut out[..half]);
-        self.eval_pos(tx, p0 + 1, &mut out[half..]);
+        let p1 = p0 + 1;
+        self.eval_pos(tx, p0, p0, p1, &mut out[..half]);
+        self.eval_pos(tx, p1, p0, p1, &mut out[half..]);
     }
 }
