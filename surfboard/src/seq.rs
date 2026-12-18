@@ -5,16 +5,16 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 pub const LUT: [u8; 256] = {
-    let mut table = [4u8; 256];
-    table[b'A' as usize] = 0;
-    table[b'C' as usize] = 1;
-    table[b'G' as usize] = 2;
-    table[b'T' as usize] = 3;
-    table[b'a' as usize] = 0;
-    table[b'c' as usize] = 1;
-    table[b'g' as usize] = 2;
-    table[b't' as usize] = 3;
-    table
+    let mut t = [4u8; 256];
+    t[b'A' as usize] = 0;
+    t[b'C' as usize] = 1;
+    t[b'G' as usize] = 2;
+    t[b'T' as usize] = 3;
+    t[b'a' as usize] = 0;
+    t[b'c' as usize] = 1;
+    t[b'g' as usize] = 2;
+    t[b't' as usize] = 3;
+    t
 };
 
 pub const COMPLEMENT: [u8; 5] = [3, 2, 1, 0, 4];
@@ -31,7 +31,7 @@ pub struct Genome {
 
 impl Genome {
     pub fn get(&self, seqid: &str) -> Option<&[u8]> {
-        self.seqs.get(seqid).map(|v| v.as_slice())
+        self.seqs.get(seqid).map(Vec::as_slice)
     }
 
     pub fn contains(&self, seqid: &str) -> bool {
@@ -41,7 +41,7 @@ impl Genome {
     pub fn sequence_regions(&self) -> Vec<(String, usize)> {
         self.order
             .iter()
-            .map(|seqid| (seqid.clone(), self.seqs[seqid].len()))
+            .map(|id| (id.clone(), self.seqs[id].len()))
             .collect()
     }
 }
@@ -53,10 +53,11 @@ pub struct TxSeqs<'a> {
 
 impl<'a> TxSeqs<'a> {
     pub fn new(genome: &'a Genome) -> Self {
-        let mut rev_seqs = HashMap::with_capacity(genome.order.len());
-        for seqid in &genome.order {
-            rev_seqs.insert(seqid.clone(), revcomp(&genome.seqs[seqid]));
-        }
+        let rev_seqs = genome
+            .order
+            .iter()
+            .map(|id| (id.clone(), revcomp(&genome.seqs[id])))
+            .collect();
         Self { genome, rev_seqs }
     }
 
@@ -77,32 +78,24 @@ pub struct TextReader {
 
 impl TextReader {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let is_gz = path.to_str().map(|s| s.ends_with(".gz")).unwrap_or(false);
-        if is_gz {
+        if path.to_str().is_some_and(|s| s.ends_with(".gz")) {
             let mut child = Command::new("gzip")
                 .arg("-dc")
                 .arg(path)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
-                .spawn()
-                .map_err(|e| {
-                    io::Error::new(
-                        e.kind(),
-                        format!("failed to launch gzip for {}: {e}", path.display()),
-                    )
-                })?;
-            let stdout = child
+                .spawn()?;
+            let out = child
                 .stdout
                 .take()
                 .ok_or_else(|| io::Error::other("failed to capture gzip stdout"))?;
             Ok(Self {
-                inner: Box::new(BufReader::with_capacity(1 << 20, stdout)),
+                inner: Box::new(BufReader::with_capacity(1 << 20, out)),
                 child: Some(child),
             })
         } else {
-            let file = File::open(path)?;
             Ok(Self {
-                inner: Box::new(BufReader::with_capacity(1 << 20, file)),
+                inner: Box::new(BufReader::with_capacity(1 << 20, File::open(path)?)),
                 child: None,
             })
         }
@@ -114,12 +107,10 @@ impl TextReader {
 
     pub fn finish(mut self) -> io::Result<()> {
         drop(self.inner);
-        if let Some(mut child) = self.child.take() {
-            let status = child.wait()?;
-            if !status.success() {
-                return Err(io::Error::other(format!(
-                    "gzip decompression failed with status {status}"
-                )));
+        if let Some(mut c) = self.child.take() {
+            let st = c.wait()?;
+            if !st.success() {
+                return Err(io::Error::other(format!("gzip decompression failed: {st}")));
             }
         }
         Ok(())
@@ -133,27 +124,20 @@ pub struct TextWriter {
 
 impl TextWriter {
     pub fn create(path: &Path) -> io::Result<Self> {
-        let is_gz = path.to_str().map(|s| s.ends_with(".gz")).unwrap_or(false);
         let file = File::create(path)?;
-        if is_gz {
+        if path.to_str().is_some_and(|s| s.ends_with(".gz")) {
             let mut child = Command::new("gzip")
                 .arg("-c")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::from(file))
                 .stderr(Stdio::inherit())
-                .spawn()
-                .map_err(|e| {
-                    io::Error::new(
-                        e.kind(),
-                        format!("failed to launch gzip for {}: {e}", path.display()),
-                    )
-                })?;
-            let stdin = child
+                .spawn()?;
+            let inp = child
                 .stdin
                 .take()
                 .ok_or_else(|| io::Error::other("failed to capture gzip stdin"))?;
             Ok(Self {
-                inner: Some(Box::new(BufWriter::with_capacity(1 << 20, stdin))),
+                inner: Some(Box::new(BufWriter::with_capacity(1 << 20, inp))),
                 child: Some(child),
             })
         } else {
@@ -172,12 +156,10 @@ impl TextWriter {
         if let Some(mut w) = self.inner.take() {
             w.flush()?;
         }
-        if let Some(mut child) = self.child.take() {
-            let status = child.wait()?;
-            if !status.success() {
-                return Err(io::Error::other(format!(
-                    "gzip compression failed with status {status}"
-                )));
+        if let Some(mut c) = self.child.take() {
+            let st = c.wait()?;
+            if !st.success() {
+                return Err(io::Error::other(format!("gzip compression failed: {st}")));
             }
         }
         Ok(())
@@ -187,101 +169,66 @@ impl TextWriter {
 pub fn read_fasta(path: &Path) -> Result<Genome, String> {
     let mut reader = TextReader::open(path)
         .map_err(|e| format!("{}: failed to open FASTA: {e}", path.display()))?;
-    let mut order: Vec<String> = Vec::new();
-    let mut seqs: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut name: Option<String> = None;
-    let mut bases: Vec<u8> = Vec::new();
+    let (mut order, mut seqs) = (Vec::new(), HashMap::new());
+    let (mut name, mut bases) = (None::<String>, Vec::new());
 
-    let finish_record = |name: &mut Option<String>,
-                         bases: &mut Vec<u8>,
-                         order: &mut Vec<String>,
-                         seqs: &mut HashMap<String, Vec<u8>>|
+    let flush = |nm: &mut Option<String>,
+                 bs: &mut Vec<u8>,
+                 ord: &mut Vec<String>,
+                 map: &mut HashMap<String, Vec<u8>>|
      -> Result<(), String> {
-        let seq_name = name.take().unwrap();
-        if bases.is_empty() {
-            return Err(format!(
-                "{}: empty FASTA record '{}'",
-                path.display(),
-                seq_name
-            ));
+        let id = nm.take().unwrap();
+        if bs.is_empty() {
+            return Err(format!("{}: empty FASTA record '{id}'", path.display()));
         }
-        order.push(seq_name.clone());
-        seqs.insert(seq_name, std::mem::take(bases));
+        ord.push(id.clone());
+        map.insert(id, std::mem::take(bs));
         Ok(())
     };
 
-    let mut line = String::new();
-    let mut line_number: usize = 0;
+    let (mut line, mut lno) = (String::new(), 0usize);
     loop {
         line.clear();
-        let n = reader
+        if reader
             .read_line(&mut line)
-            .map_err(|e| format!("{}: read error: {e}", path.display()))?;
-        if n == 0 {
+            .map_err(|e| format!("{}: read error: {e}", path.display()))?
+            == 0
+        {
             break;
         }
-        line_number += 1;
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix('>') {
+        lno += 1;
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix('>') {
             if name.is_some() {
-                finish_record(&mut name, &mut bases, &mut order, &mut seqs)?;
+                flush(&mut name, &mut bases, &mut order, &mut seqs)?;
             }
-            let header_id = rest.split_whitespace().next();
-            match header_id {
-                None => {
+            match rest.split_whitespace().next() {
+                Some(id) if !seqs.contains_key(id) => name = Some(id.to_owned()),
+                _ => {
                     return Err(format!(
-                        "{}:{}: missing or duplicate FASTA ID",
-                        path.display(),
-                        line_number
+                        "{}:{lno}: missing or duplicate FASTA ID",
+                        path.display()
                     ));
                 }
-                Some(id) if seqs.contains_key(id) => {
-                    return Err(format!(
-                        "{}:{}: missing or duplicate FASTA ID",
-                        path.display(),
-                        line_number
-                    ));
-                }
-                Some(id) => {
-                    name = Some(id.to_owned());
-                }
             }
-        } else if !trimmed.is_empty() {
+        } else if !t.is_empty() {
             if name.is_none() {
-                return Err(format!(
-                    "{}:{}: expected a FASTA header",
-                    path.display(),
-                    line_number
-                ));
+                return Err(format!("{}:{lno}: expected a FASTA header", path.display()));
             }
-            if trimmed.is_ascii() {
-                bases.reserve(trimmed.len());
-                for &b in trimmed.as_bytes() {
-                    if !b.is_ascii_whitespace() {
-                        bases.push(LUT[b as usize]);
-                    }
-                }
-            } else {
-                for ch in trimmed.chars() {
-                    if !ch.is_whitespace() {
-                        if ch.is_ascii() {
-                            bases.push(LUT[ch as usize]);
-                        } else {
-                            bases.push(4);
-                        }
-                    }
-                }
-            }
+            bases.extend(
+                t.bytes()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .map(|b| LUT[b as usize]),
+            );
         }
     }
     reader
         .finish()
         .map_err(|e| format!("{}: reader error: {e}", path.display()))?;
-
     if name.is_none() {
         return Err(format!("{}: no FASTA records", path.display()));
     }
-    finish_record(&mut name, &mut bases, &mut order, &mut seqs)?;
+    flush(&mut name, &mut bases, &mut order, &mut seqs)?;
     Ok(Genome { order, seqs })
 }
 

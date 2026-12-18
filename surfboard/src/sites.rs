@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use rayon::prelude::*;
 
 use crate::gff3::{Span, Transcript, merge};
-use crate::haar::HaarKernels;
-use crate::logreg::{SiteFeatures, compute_mean_inv_std, fit_and_decision_function};
+use crate::haar::HaarIndex;
+use crate::logreg::{SiteFeatures, fit_logreg};
 use crate::seq::{Genome, LUT, TxSeqs, to_tx_interval};
 
 const BASES: [u8; 5] = *b"ACGTN";
@@ -32,30 +32,17 @@ pub type ValidPairs = HashSet<([u8; 2], [u8; 2])>;
 pub type MergedSpans = HashMap<(String, u8), Vec<Span>>;
 
 fn decode_motif_2(codes: &[u8], start_1based: i64) -> Option<[u8; 2]> {
-    if start_1based < 1 {
-        return None;
-    }
-    let idx = (start_1based - 1) as usize;
-    if idx + 2 > codes.len() {
-        return None;
-    }
-    let c0 = codes[idx] as usize;
-    let c1 = codes[idx + 1] as usize;
-    Some([BASES[c0], BASES[c1]])
+    let idx = usize::try_from(start_1based - 1).ok()?;
+    let pair = codes.get(idx..idx + 2)?;
+    Some([BASES[pair[0] as usize], BASES[pair[1] as usize]])
 }
 
 pub fn scan_motif_in_spans(codes: &[u8], spans: &[Span], b0: u8, b1: u8) -> Vec<i64> {
     let n = codes.len() as i64;
-    if n < 2 {
-        return Vec::new();
-    }
     let mut out = Vec::new();
-    for &(s_start, s_end) in spans {
-        let lo = (s_start - 1).max(0) as usize;
-        let hi = (s_end - 1).min(n - 1).max(0) as usize;
-        if lo >= hi {
-            continue;
-        }
+    for &(s0, s1) in spans {
+        let lo = (s0 - 1).max(0) as usize;
+        let hi = (s1 - 1).min(n - 1).max(0) as usize;
         for pos in lo..hi {
             if codes[pos] == b0 && codes[pos + 1] == b1 {
                 out.push((pos + 1) as i64);
@@ -69,8 +56,9 @@ pub fn extract_seed_info(
     transcripts: &[Transcript],
     tx_seqs: &TxSeqs<'_>,
 ) -> (HashSet<SeedKey>, ValidPairs, MergedSpans) {
-    let mut seed_sites: HashSet<SeedKey> = HashSet::new();
-    let mut valid_pairs: ValidPairs = HashSet::new();
+    let mut seed_sites = HashSet::new();
+    let mut pair_counts: HashMap<([u8; 2], [u8; 2]), usize> = HashMap::new();
+    let mut total_pairs = 0usize;
     let mut spans_by_ss: HashMap<(String, u8), Vec<Span>> = HashMap::new();
 
     for tr in transcripts {
@@ -79,7 +67,6 @@ pub fn extract_seed_info(
             "-" => 1u8,
             _ => continue,
         };
-        let tx = tx_seqs.get(&tr.seqid, strand);
         let cds = if !tr.cds.is_empty() {
             &tr.cds
         } else {
@@ -88,6 +75,7 @@ pub fn extract_seed_info(
         if cds.is_empty() {
             continue;
         }
+        let tx = tx_seqs.get(&tr.seqid, strand);
         let tx_len = tx.len() as i64;
         let mut tx_spans: Vec<Span> = cds
             .iter()
@@ -100,55 +88,33 @@ pub fn extract_seed_info(
             .push((tx_spans[0].0, tx_spans.last().unwrap().1));
 
         for pair in tx_spans.windows(2) {
-            let left = pair[0].1;
-            let right = pair[1].0;
-            if left + 1 >= right {
+            if pair[0].1 + 1 >= pair[1].0 {
                 continue;
             }
-            let d_pos = left + 1;
-            let a_pos = right - 2;
-            if let (Some(d_motif), Some(a_motif)) =
-                (decode_motif_2(tx, d_pos), decode_motif_2(tx, a_pos))
-                && !d_motif.contains(&b'N')
-                && !a_motif.contains(&b'N')
+            let (d_pos, a_pos) = (pair[0].1 + 1, pair[1].0 - 2);
+            if let (Some(dm), Some(am)) = (decode_motif_2(tx, d_pos), decode_motif_2(tx, a_pos))
+                && !dm.contains(&b'N')
+                && !am.contains(&b'N')
             {
-                seed_sites.insert((tr.seqid.clone(), strand, d_pos, Role::Donor, d_motif));
-                seed_sites.insert((tr.seqid.clone(), strand, a_pos, Role::Acceptor, a_motif));
-                valid_pairs.insert((d_motif, a_motif));
+                seed_sites.insert((tr.seqid.clone(), strand, d_pos, Role::Donor, dm));
+                seed_sites.insert((tr.seqid.clone(), strand, a_pos, Role::Acceptor, am));
+                *pair_counts.entry((dm, am)).or_default() += 1;
+                total_pairs += 1;
             }
         }
     }
 
-    let merged_by_ss: MergedSpans = spans_by_ss
+    let min_pair = 1.max(total_pairs / 2000);
+    let valid_pairs: ValidPairs = pair_counts
+        .into_iter()
+        .filter_map(|(p, c)| (c >= min_pair).then_some(p))
+        .collect();
+
+    let merged = spans_by_ss
         .into_iter()
         .map(|(k, v)| (k, merge(&v)))
         .collect();
-    (seed_sites, valid_pairs, merged_by_ss)
-}
-
-fn fit_and_score(
-    mat: &SiteFeatures<'_>,
-    mu: &[f64],
-    inv_sd: &[f64],
-    is_seed: &[bool],
-) -> (Vec<bool>, Vec<f64>, Vec<f64>) {
-    let n = is_seed.len();
-    let n_pos = is_seed.iter().filter(|&&b| b).count();
-    let n_neg = n - n_pos;
-    if n_pos < 2 || n_neg < 2 {
-        return (is_seed.to_vec(), vec![0.0f64; n], vec![0.0f64; n]);
-    }
-    let post = fit_and_decision_function(mat, mu, inv_sd, is_seed, n_pos, n_neg);
-    let prior_log_odds = (n_pos as f64 / n_neg as f64).ln();
-    let mut keep = Vec::with_capacity(n);
-    let mut scores = Vec::with_capacity(n);
-    for i in 0..n {
-        let sd = is_seed[i];
-        let p = post[i];
-        keep.push(sd || p > 0.0);
-        scores.push(if sd { p - prior_log_odds } else { p });
-    }
-    (keep, scores, post)
+    (seed_sites, valid_pairs, merged)
 }
 
 pub fn build_candidates(
@@ -157,25 +123,35 @@ pub fn build_candidates(
     seed_sites: &HashSet<SeedKey>,
     merged_by_ss: &MergedSpans,
 ) -> Vec<CandidateSite> {
+    build_candidates_min(genome, tx_seqs, seed_sites, merged_by_ss, 0.0)
+}
+
+pub fn build_candidates_min(
+    genome: &Genome,
+    tx_seqs: &TxSeqs<'_>,
+    seed_sites: &HashSet<SeedKey>,
+    merged_by_ss: &MergedSpans,
+    min_post: f64,
+) -> Vec<CandidateSite> {
     let mut motif_counts: BTreeMap<(Role, [u8; 2]), usize> = BTreeMap::new();
+    let mut role_totals: BTreeMap<Role, usize> = BTreeMap::new();
     for &(_, _, _, role, motif) in seed_sites {
         *motif_counts.entry((role, motif)).or_default() += 1;
+        *role_totals.entry(role).or_default() += 1;
     }
     if motif_counts.is_empty() {
         return Vec::new();
     }
 
+    let min_cnt = |r: Role| 2.max(role_totals.get(&r).copied().unwrap_or(0) / 2000);
     let mut motifs_by_role: BTreeMap<Role, Vec<[u8; 2]>> = BTreeMap::new();
     for (&(role, motif), &cnt) in &motif_counts {
-        if cnt >= 2 {
+        if cnt >= min_cnt(role) {
             motifs_by_role.entry(role).or_default().push(motif);
         }
     }
 
-    let kernels = HaarKernels::defaults();
-    let d = kernels.site_feat_dim;
-
-    let ss_list: Vec<(&str, u8, &[Span])> = genome
+    let ss_list: Vec<(&str, u8, &[Span], HaarIndex)> = genome
         .order
         .iter()
         .flat_map(|seqid| {
@@ -186,12 +162,18 @@ pub fn build_candidates(
                     .map(|s| (seqid.as_str(), strand, s.as_slice()))
             })
         })
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|(seqid, strand, spans)| {
+            let idx = HaarIndex::new(tx_seqs.get(seqid, strand));
+            (seqid, strand, spans, idx)
+        })
         .collect();
 
     let mut seed_pos_by_role: HashMap<(&str, u8, Role), HashSet<i64>> = HashMap::new();
-    let mut sites: Vec<CandidateSite> = Vec::new();
+    let mut sites = Vec::new();
     for (seqid, strand, pos, role, motif) in seed_sites {
-        if motif_counts.get(&(*role, *motif)).copied().unwrap_or(0) >= 2 {
+        if motif_counts.get(&(*role, *motif)).copied().unwrap_or(0) >= min_cnt(*role) {
             seed_pos_by_role
                 .entry((seqid.as_str(), *strand, *role))
                 .or_default()
@@ -210,116 +192,111 @@ pub fn build_candidates(
         }
     }
 
+    type Scanned<'a> = (&'a str, u8, &'a HaarIndex, Vec<i64>, Vec<[u8; 2]>);
     for (role, motifs) in motifs_by_role {
-        let mut motif_table = [[false; 5]; 5];
+        let mut table = [[false; 5]; 5];
         for &m in &motifs {
-            let b0 = LUT[m[0] as usize] as usize;
-            let b1 = LUT[m[1] as usize] as usize;
-            motif_table[b0][b1] = true;
+            table[LUT[m[0] as usize] as usize][LUT[m[1] as usize] as usize] = true;
         }
 
-        let scanned: Vec<(&str, u8, Vec<i64>, Vec<[u8; 2]>)> = ss_list
+        let scanned: Vec<Scanned<'_>> = ss_list
             .par_iter()
-            .filter_map(|&(seqid, strand, spans)| {
-                let tx = tx_seqs.get(seqid, strand);
+            .filter_map(|(seqid, strand, spans, idx)| {
+                let tx = tx_seqs.get(seqid, *strand);
                 let n = tx.len() as i64;
-                if n < 2 {
-                    return None;
-                }
-                let mut tx_pos = Vec::new();
-                let mut tx_motifs = Vec::new();
-                for &(s_start, s_end) in spans {
-                    let lo = (s_start - 1).max(0) as usize;
-                    let hi = (s_end - 1).min(n - 1).max(0) as usize;
-                    if lo >= hi {
-                        continue;
-                    }
+                let (mut tx_pos, mut tx_motifs) = (Vec::new(), Vec::new());
+                for &(s0, s1) in *spans {
+                    let lo = (s0 - 1).max(0) as usize;
+                    let hi = (s1 - 1).min(n - 1).max(0) as usize;
                     for pos in lo..hi {
-                        let b0 = tx[pos] as usize;
-                        let b1 = tx[pos + 1] as usize;
-                        if motif_table[b0][b1] {
+                        let (b0, b1) = (tx[pos] as usize, tx[pos + 1] as usize);
+                        if table[b0][b1] {
                             tx_pos.push((pos + 1) as i64);
                             tx_motifs.push([BASES[b0], BASES[b1]]);
                         }
                     }
                 }
-                if tx_pos.is_empty() {
-                    None
-                } else {
-                    Some((seqid, strand, tx_pos, tx_motifs))
-                }
+                (!tx_pos.is_empty()).then_some((*seqid, *strand, idx, tx_pos, tx_motifs))
             })
             .collect();
 
-        let total_n: usize = scanned.iter().map(|(_, _, p, _)| p.len()).sum();
+        let total_n: usize = scanned.iter().map(|s| s.3.len()).sum();
         if total_n == 0 {
             continue;
         }
 
-        let mut segments: Vec<(&[u8], &[i64], usize)> = Vec::with_capacity(scanned.len());
-        let mut offset = 0usize;
-        for (seqid, strand, tx_pos, _) in &scanned {
-            segments.push((tx_seqs.get(seqid, *strand), tx_pos.as_slice(), offset));
-            offset += tx_pos.len();
-        }
-
+        let mut segments = Vec::with_capacity(scanned.len());
         let mut all_seed = Vec::with_capacity(total_n);
-        let mut n_pos = 0usize;
-        for (seqid, strand, tx_pos, _) in &scanned {
-            if let Some(pos_set) = seed_pos_by_role.get(&(*seqid, *strand, role)) {
-                for &p in tx_pos {
-                    let is_sd = pos_set.contains(&p);
-                    if is_sd {
-                        n_pos += 1;
-                    }
-                    all_seed.push(is_sd);
+        let mut m_stats: HashMap<[u8; 2], (usize, usize)> = HashMap::new();
+        let (mut offset, mut n_pos) = (0usize, 0usize);
+        for (seqid, strand, idx, tx_pos, tx_motifs) in &scanned {
+            segments.push((tx_seqs.get(seqid, *strand), *idx, tx_pos.as_slice(), offset));
+            offset += tx_pos.len();
+            let pset = seed_pos_by_role.get(&(*seqid, *strand, role));
+            for (&p, &m) in tx_pos.iter().zip(tx_motifs.iter()) {
+                let sd = pset.is_some_and(|s| s.contains(&p));
+                n_pos += usize::from(sd);
+                let e = m_stats.entry(m).or_default();
+                if sd {
+                    e.0 += 1;
+                } else {
+                    e.1 += 1;
                 }
-            } else {
-                all_seed.resize(all_seed.len() + tx_pos.len(), false);
+                all_seed.push(sd);
             }
         }
 
         let mat = SiteFeatures {
             segments: &segments,
-            kernels: &kernels,
             n_samples: total_n,
-            d,
         };
-        let fits = n_pos >= 2 && (total_n - n_pos) >= 2;
-        let (mu, inv_sd) = if fits {
-            compute_mean_inv_std(&mat)
+        let n_neg = total_n - n_pos;
+        let fitted = fit_logreg(&mat, &all_seed, 1.0);
+        let pooled_prior = if n_pos >= 2 && n_neg >= 2 {
+            (n_pos as f64 / n_neg as f64).ln()
         } else {
-            (Vec::new(), Vec::new())
+            0.0
         };
+        let m_priors: HashMap<[u8; 2], f64> = m_stats
+            .into_iter()
+            .map(|(m, (mp, mn))| {
+                let pr = if mp >= 1 && mn >= 1 {
+                    (mp as f64 / mn as f64).ln()
+                } else {
+                    pooled_prior
+                };
+                (m, pr)
+            })
+            .collect();
 
-        let (keep, scores, post) = fit_and_score(&mat, &mu, &inv_sd, &all_seed);
         let mut row_off = 0usize;
-        for (seqid, strand, tx_pos, tx_motifs) in &scanned {
-            let size = tx_pos.len();
-            for idx in 0..size {
-                if keep[row_off + idx] {
+        for (seqid, strand, _, tx_pos, tx_motifs) in &scanned {
+            for i in 0..tx_pos.len() {
+                let sd = all_seed[row_off + i];
+                let m = tx_motifs[i];
+                let (llr, p) = fitted.as_ref().map_or((0.0, 0.0), |(_, post)| {
+                    let l = post[row_off + i] - pooled_prior;
+                    (l, l + m_priors.get(&m).copied().unwrap_or(pooled_prior))
+                });
+                if sd || (fitted.is_some() && p > min_post) {
                     sites.push(CandidateSite {
                         seqid: (*seqid).to_owned(),
                         strand: *strand,
-                        tx_start: tx_pos[idx],
+                        tx_start: tx_pos[i],
                         role,
-                        motif: tx_motifs[idx],
-                        score: scores[row_off + idx],
-                        post: post[row_off + idx],
-                        is_seed: all_seed[row_off + idx],
+                        motif: m,
+                        score: if sd { llr } else { p },
+                        post: p,
+                        is_seed: sd,
                     });
                 }
             }
-            row_off += size;
+            row_off += tx_pos.len();
         }
     }
 
     sites.sort_by(|a, b| {
-        a.seqid
-            .cmp(&b.seqid)
-            .then_with(|| a.strand.cmp(&b.strand))
-            .then_with(|| a.tx_start.cmp(&b.tx_start))
-            .then_with(|| a.role.cmp(&b.role))
+        (&a.seqid, a.strand, a.tx_start, a.role).cmp(&(&b.seqid, b.strand, b.tx_start, b.role))
     });
     sites
 }
