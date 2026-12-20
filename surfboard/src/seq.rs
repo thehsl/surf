@@ -19,21 +19,12 @@ pub const LUT: [u8; 256] = {
 
 pub const COMPLEMENT: [u8; 5] = [3, 2, 1, 0, 4];
 
-#[inline]
-pub fn is_stop_codon(b0: u8, b1: u8, b2: u8) -> bool {
-    matches!((b0, b1, b2), (3, 0, 0) | (3, 0, 2) | (3, 2, 0))
-}
-
 pub struct Genome {
     pub order: Vec<String>,
     pub seqs: HashMap<String, Vec<u8>>,
 }
 
 impl Genome {
-    pub fn get(&self, seqid: &str) -> Option<&[u8]> {
-        self.seqs.get(seqid).map(Vec::as_slice)
-    }
-
     pub fn contains(&self, seqid: &str) -> bool {
         self.seqs.contains_key(seqid)
     }
@@ -238,10 +229,6 @@ pub fn revcomp(codes: &[u8]) -> Vec<u8> {
         .rev()
         .map(|&c| COMPLEMENT[c as usize])
         .collect()
-}
-
-pub fn build_tx_seqs(genome: &Genome) -> TxSeqs<'_> {
-    TxSeqs::new(genome)
 }
 
 #[inline]

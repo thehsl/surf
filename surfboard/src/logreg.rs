@@ -120,26 +120,6 @@ impl RowSource for SiteFeatures<'_> {
     }
 }
 
-pub struct DenseRows<'a> {
-    pub data: &'a [f64],
-    pub n_samples: usize,
-    pub d: usize,
-}
-
-impl RowSource for DenseRows<'_> {
-    fn nrows(&self) -> usize {
-        self.n_samples
-    }
-    fn ncols(&self) -> usize {
-        self.d
-    }
-    fn for_each_row<F: FnMut(usize, &[f64])>(&self, start: usize, end: usize, mut f: F) {
-        for r in start..end {
-            f(r, &self.data[r * self.d..(r + 1) * self.d]);
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct LinearModel {
     pub w_eff: Vec<f64>,
@@ -458,26 +438,4 @@ pub fn fit_logreg<M: RowSource>(
             });
     }
     Some((mdl, post))
-}
-
-pub fn fit_dense_logreg(
-    x: &[f64],
-    y: &[bool],
-    n_samples: usize,
-    d: usize,
-    l2_reg: f64,
-) -> Option<LinearModel> {
-    if x.len() != n_samples * d {
-        return None;
-    }
-    fit_logreg(
-        &DenseRows {
-            data: x,
-            n_samples,
-            d,
-        },
-        y,
-        l2_reg,
-    )
-    .map(|(m, _)| m)
 }
