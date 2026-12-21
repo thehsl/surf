@@ -1,5 +1,10 @@
+pub mod eval;
 pub mod gff3;
 pub mod haar;
+pub mod io;
+pub mod length;
 pub mod logreg;
+pub mod pair;
 pub mod seq;
+pub mod site;
 pub mod splice;

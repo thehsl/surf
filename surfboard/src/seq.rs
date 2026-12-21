@@ -1,8 +1,10 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::BufRead;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+
+use rayon::prelude::*;
+
+use crate::io::TextReader;
 
 pub const LUT: [u8; 256] = {
     let mut t = [4u8; 256];
@@ -18,6 +20,51 @@ pub const LUT: [u8; 256] = {
 };
 
 pub const COMPLEMENT: [u8; 5] = [3, 2, 1, 0, 4];
+pub const NUM_MOTIF2: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Strand {
+    Plus = 0,
+    Minus = 1,
+}
+
+impl Strand {
+    #[inline]
+    pub fn parse(symbol: &str) -> Option<Self> {
+        match symbol {
+            "+" => Some(Self::Plus),
+            "-" => Some(Self::Minus),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Motif2(u8);
+
+impl Motif2 {
+    #[inline]
+    pub fn at(tx: &[u8], pos_1b: i64) -> Option<Self> {
+        let i = usize::try_from(pos_1b - 1).ok()?;
+        let pair = tx.get(i..i + 2)?;
+        (pair[0] < 4 && pair[1] < 4).then_some(Self((pair[0] << 2) | pair[1]))
+    }
+
+    #[inline]
+    pub fn from_codes(b0: u8, b1: u8) -> Option<Self> {
+        (b0 < 4 && b1 < 4).then_some(Self((b0 << 2) | b1))
+    }
+
+    #[inline]
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 pub struct Genome {
     pub order: Vec<String>,
@@ -46,7 +93,7 @@ impl<'a> TxSeqs<'a> {
     pub fn new(genome: &'a Genome) -> Self {
         let rev_seqs = genome
             .order
-            .iter()
+            .par_iter()
             .map(|id| (id.clone(), revcomp(&genome.seqs[id])))
             .collect();
         Self { genome, rev_seqs }
@@ -60,106 +107,17 @@ impl<'a> TxSeqs<'a> {
             &self.rev_seqs[seqid]
         }
     }
-}
 
-pub struct TextReader {
-    inner: Box<dyn BufRead>,
-    child: Option<Child>,
-}
-
-impl TextReader {
-    pub fn open(path: &Path) -> io::Result<Self> {
-        if path.to_str().is_some_and(|s| s.ends_with(".gz")) {
-            let mut child = Command::new("gzip")
-                .arg("-dc")
-                .arg(path)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .spawn()?;
-            let out = child
-                .stdout
-                .take()
-                .ok_or_else(|| io::Error::other("failed to capture gzip stdout"))?;
-            Ok(Self {
-                inner: Box::new(BufReader::with_capacity(1 << 20, out)),
-                child: Some(child),
-            })
-        } else {
-            Ok(Self {
-                inner: Box::new(BufReader::with_capacity(1 << 20, File::open(path)?)),
-                child: None,
-            })
-        }
-    }
-
-    pub fn read_line(&mut self, buf: &mut String) -> io::Result<usize> {
-        self.inner.read_line(buf)
-    }
-
-    pub fn finish(mut self) -> io::Result<()> {
-        drop(self.inner);
-        if let Some(mut c) = self.child.take() {
-            let st = c.wait()?;
-            if !st.success() {
-                return Err(io::Error::other(format!("gzip decompression failed: {st}")));
-            }
-        }
-        Ok(())
+    #[inline]
+    pub fn get_strand(&self, seqid: &str, strand: Strand) -> &[u8] {
+        self.get(seqid, strand.code())
     }
 }
 
-pub struct TextWriter {
-    inner: Option<Box<dyn Write>>,
-    child: Option<Child>,
-}
-
-impl TextWriter {
-    pub fn create(path: &Path) -> io::Result<Self> {
-        let file = File::create(path)?;
-        if path.to_str().is_some_and(|s| s.ends_with(".gz")) {
-            let mut child = Command::new("gzip")
-                .arg("-c")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::from(file))
-                .stderr(Stdio::inherit())
-                .spawn()?;
-            let inp = child
-                .stdin
-                .take()
-                .ok_or_else(|| io::Error::other("failed to capture gzip stdin"))?;
-            Ok(Self {
-                inner: Some(Box::new(BufWriter::with_capacity(1 << 20, inp))),
-                child: Some(child),
-            })
-        } else {
-            Ok(Self {
-                inner: Some(Box::new(BufWriter::with_capacity(1 << 20, file))),
-                child: None,
-            })
-        }
-    }
-
-    pub fn writer(&mut self) -> &mut dyn Write {
-        self.inner.as_deref_mut().expect("writer already finished")
-    }
-
-    pub fn finish(mut self) -> io::Result<()> {
-        if let Some(mut w) = self.inner.take() {
-            w.flush()?;
-        }
-        if let Some(mut c) = self.child.take() {
-            let st = c.wait()?;
-            if !st.success() {
-                return Err(io::Error::other(format!("gzip compression failed: {st}")));
-            }
-        }
-        Ok(())
-    }
-}
-
-pub fn read_fasta(path: &Path) -> Result<Genome, String> {
-    let mut reader = TextReader::open(path)
-        .map_err(|e| format!("{}: failed to open FASTA: {e}", path.display()))?;
+pub fn read_fasta_from<R: BufRead + ?Sized>(
+    reader: &mut R,
+    source: &str,
+) -> Result<Genome, String> {
     let (mut order, mut seqs) = (Vec::new(), HashMap::new());
     let (mut name, mut bases) = (None::<String>, Vec::new());
 
@@ -170,7 +128,7 @@ pub fn read_fasta(path: &Path) -> Result<Genome, String> {
      -> Result<(), String> {
         let id = nm.take().unwrap();
         if bs.is_empty() {
-            return Err(format!("{}: empty FASTA record '{id}'", path.display()));
+            return Err(format!("{source}: empty FASTA record '{id}'"));
         }
         ord.push(id.clone());
         map.insert(id, std::mem::take(bs));
@@ -182,7 +140,7 @@ pub fn read_fasta(path: &Path) -> Result<Genome, String> {
         line.clear();
         if reader
             .read_line(&mut line)
-            .map_err(|e| format!("{}: read error: {e}", path.display()))?
+            .map_err(|e| format!("{source}: read error: {e}"))?
             == 0
         {
             break;
@@ -195,16 +153,11 @@ pub fn read_fasta(path: &Path) -> Result<Genome, String> {
             }
             match rest.split_whitespace().next() {
                 Some(id) if !seqs.contains_key(id) => name = Some(id.to_owned()),
-                _ => {
-                    return Err(format!(
-                        "{}:{lno}: missing or duplicate FASTA ID",
-                        path.display()
-                    ));
-                }
+                _ => return Err(format!("{source}:{lno}: missing or duplicate FASTA ID")),
             }
         } else if !t.is_empty() {
             if name.is_none() {
-                return Err(format!("{}:{lno}: expected a FASTA header", path.display()));
+                return Err(format!("{source}:{lno}: expected a FASTA header"));
             }
             bases.extend(
                 t.bytes()
@@ -213,14 +166,22 @@ pub fn read_fasta(path: &Path) -> Result<Genome, String> {
             );
         }
     }
-    reader
-        .finish()
-        .map_err(|e| format!("{}: reader error: {e}", path.display()))?;
     if name.is_none() {
-        return Err(format!("{}: no FASTA records", path.display()));
+        return Err(format!("{source}: no FASTA records"));
     }
     flush(&mut name, &mut bases, &mut order, &mut seqs)?;
     Ok(Genome { order, seqs })
+}
+
+pub fn read_fasta(path: &Path) -> Result<Genome, String> {
+    let label = path.display().to_string();
+    let mut reader =
+        TextReader::open(path).map_err(|e| format!("{label}: failed to open FASTA: {e}"))?;
+    let genome = read_fasta_from(reader.reader(), &label)?;
+    reader
+        .finish()
+        .map_err(|e| format!("{label}: reader error: {e}"))?;
+    Ok(genome)
 }
 
 pub fn revcomp(codes: &[u8]) -> Vec<u8> {

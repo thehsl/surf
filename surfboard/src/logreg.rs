@@ -1,7 +1,5 @@
 use rayon::prelude::*;
 
-use crate::haar::{HaarIndex, SITE_FEAT_DIM};
-
 #[inline]
 fn sigmoid(eta: f64) -> f64 {
     if eta >= 0.0 {
@@ -87,37 +85,6 @@ pub trait RowSource: Sync {
     fn nrows(&self) -> usize;
     fn ncols(&self) -> usize;
     fn for_each_row<F: FnMut(usize, &[f64])>(&self, start: usize, end: usize, f: F);
-}
-
-pub struct SiteFeatures<'a> {
-    pub segments: &'a [(&'a [u8], &'a HaarIndex, &'a [i64], usize)],
-    pub n_samples: usize,
-}
-
-impl RowSource for SiteFeatures<'_> {
-    fn nrows(&self) -> usize {
-        self.n_samples
-    }
-    fn ncols(&self) -> usize {
-        SITE_FEAT_DIM
-    }
-    fn for_each_row<F: FnMut(usize, &[f64])>(&self, start: usize, end: usize, mut f: F) {
-        let mut feat = [0.0f64; SITE_FEAT_DIM];
-        let mut row = start;
-        let mut seg = self
-            .segments
-            .partition_point(|&(_, _, pos, off)| off + pos.len() <= row);
-        while row < end {
-            let (tx, idx, pos, off) = self.segments[seg];
-            let take_end = end.min(off + pos.len());
-            for r in row..take_end {
-                idx.eval_site_features(tx, pos[r - off], &mut feat);
-                f(r, &feat);
-            }
-            row = take_end;
-            seg += 1;
-        }
-    }
 }
 
 #[derive(Clone, Debug)]

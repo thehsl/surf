@@ -1,18 +1,27 @@
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::PathBuf;
 
+use surfboard::eval::{evaluate_splicing, format_eval_report};
 use surfboard::gff3::{
-    Transcript, build_output_records, merge, parse_attributes, parse_gff3, write_gff3,
+    Span, Transcript, build_output_records, merge, parse_attributes, parse_gff3, parse_gff3_from,
+    write_gff3, write_gff3_to,
 };
 use surfboard::haar::{
     HaarIndex, PAIR_FEAT_DIM, PAIR_HALF_WIDTHS, PAIR_SITE_DIM, SITE_FEAT_DIM, SITE_HALF_WIDTHS,
 };
-use surfboard::logreg::{SiteFeatures, fit_logreg};
+use surfboard::io::TextWriter;
+use surfboard::length::{N_LEN_BINS, bin_range, len_to_bin};
+use surfboard::logreg::fit_logreg;
+use surfboard::pair::MotifPairModel;
 use surfboard::seq::{
-    Genome, LUT, TextWriter, TxSeqs, read_fasta, revcomp, to_genomic_interval, to_tx_interval,
+    Genome, LUT, Motif2, Strand, TxSeqs, read_fasta, read_fasta_from, revcomp, to_genomic_interval,
+    to_tx_interval,
 };
+use surfboard::site::{IndexedGenome, SiteFeatures, StrandView};
 use surfboard::splice::{
-    assign_locus_folds, predict_self, run_study, select_canonical_transcripts,
+    TranscriptPredictor, assign_locus_folds, predict_self, predict_transcripts, run_study,
+    select_canonical_transcripts,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -20,18 +29,29 @@ fn temp_path(name: &str) -> PathBuf {
 }
 
 #[test]
-fn test_seq_basics_and_intervals() {
+fn test_seq_strand_motif_and_intervals() {
     let seq: Vec<u8> = b"ACGTNacgt".iter().map(|&b| LUT[b as usize]).collect();
     assert_eq!(seq, vec![0, 1, 2, 3, 4, 0, 1, 2, 3]);
     assert_eq!(revcomp(&[0, 1, 2, 3, 4]), vec![4, 0, 1, 2, 3]);
-    for strand in [0u8, 1u8] {
-        let (ts, te) = to_tx_interval(120, 45, strand, 1000);
-        assert_eq!(to_genomic_interval(ts, te, strand, 1000), (120, 164));
+    assert_eq!(Strand::parse("+"), Some(Strand::Plus));
+    assert_eq!(Strand::parse("-"), Some(Strand::Minus));
+    assert_eq!(Strand::parse("."), None);
+    assert_eq!(Motif2::at(&seq, 1).map(Motif2::index), Some(1));
+    assert_eq!(Motif2::at(&seq, 4), None);
+
+    for strand in [Strand::Plus, Strand::Minus] {
+        let (ts, te) = to_tx_interval(120, 45, strand.code(), 1000);
+        assert_eq!(to_genomic_interval(ts, te, strand.code(), 1000), (120, 164));
     }
 }
 
 #[test]
-fn test_fasta_and_gzip_roundtrip() {
+fn test_fasta_stream_and_gzip_roundtrip() {
+    let mut mem = Cursor::new(&b">s1\nACGT\n"[..]);
+    let g_mem = read_fasta_from(&mut mem, "mem").unwrap();
+    assert!(g_mem.contains("s1"));
+    assert_eq!(g_mem.sequence_regions(), vec![("s1".to_owned(), 4)]);
+
     let gz_path = temp_path("sample.fa.gz");
     {
         let mut tw = TextWriter::create(&gz_path).unwrap();
@@ -46,7 +66,7 @@ fn test_fasta_and_gzip_roundtrip() {
 }
 
 #[test]
-fn test_gff3_intron_only_roundtrip() {
+fn test_gff3_stream_and_file_roundtrip() {
     assert_eq!(
         merge(&[(10, 20), (1, 5), (6, 9), (25, 30)]),
         vec![(1, 20), (25, 30)]
@@ -55,26 +75,24 @@ fn test_gff3_intron_only_roundtrip() {
     assert_eq!(attrs.get("ID").map(String::as_str), Some("tx 1"));
     assert_eq!(attrs.get("Parent").map(String::as_str), Some("gene:1"));
 
-    let gff_path = temp_path("sample.gff3");
-    std::fs::write(
-        &gff_path,
-        "##gff-version 3\n\
+    let raw_gff = "##gff-version 3\n\
          chr1\tsrc\tgene\t1\t100\t.\t+\t.\tID=g1\n\
          chr1\tsrc\tmRNA\t1\t100\t.\t+\t.\tID=t1;Parent=g1\n\
          chr1\tsrc\tCDS\t1\t30\t.\t+\t0\tParent=t1\n\
-         chr1\tsrc\tCDS\t60\t100\t.\t+\t0\tParent=t1\n",
-    )
-    .unwrap();
-    let trs = parse_gff3(&gff_path).unwrap();
-    let _ = std::fs::remove_file(&gff_path);
+         chr1\tsrc\tCDS\t60\t100\t.\t+\t0\tParent=t1\n";
+    let mut cur = Cursor::new(raw_gff.as_bytes());
+    let trs = parse_gff3_from(&mut cur, "mem").unwrap();
     assert_eq!(trs.len(), 1);
     assert_eq!(trs[0].span, (1, 100));
     assert_eq!(trs[0].introns, vec![(31, 59)]);
 
     let recs = build_output_records(&trs);
     assert_eq!(recs.len(), 2);
-    assert_eq!(recs[0].feature, "transcript");
-    assert_eq!(recs[1].feature, "intron");
+    let mut buf = Vec::new();
+    write_gff3_to(&mut buf, &recs, &[("chr1".to_owned(), 100)], "mem").unwrap();
+    let mut back_cur = Cursor::new(buf.as_slice());
+    let mem_back = parse_gff3_from(&mut back_cur, "mem").unwrap();
+    assert_eq!(mem_back[0].introns, vec![(31, 59)]);
 
     let out_gz = temp_path("roundtrip.surfboard.gff3.gz");
     write_gff3(&out_gz, &recs, &[("chr1".to_owned(), 100)]).unwrap();
@@ -86,7 +104,13 @@ fn test_gff3_intron_only_roundtrip() {
 }
 
 #[test]
-fn test_haar_half_widths_and_masking() {
+fn test_length_bins_and_haar_masking() {
+    for b in 0..N_LEN_BINS - 1 {
+        let (lo, hi) = bin_range(b);
+        assert_eq!(len_to_bin(lo), b);
+        assert_eq!(len_to_bin(hi), b);
+    }
+
     assert_eq!(SITE_HALF_WIDTHS, &[1, 2, 4, 8, 16, 32]);
     assert_eq!(PAIR_HALF_WIDTHS, &[4096, 8192]);
     assert_eq!(SITE_FEAT_DIM, 144);
@@ -152,8 +176,16 @@ fn test_logreg_optimality() {
     assert!(sum_resid.abs() < 1e-4 && mdl.b_eff.is_finite());
 }
 
+struct FixedPredictor(Span);
+
+impl TranscriptPredictor for FixedPredictor {
+    fn predict_introns(&self, _view: StrandView<'_>, _tx_span: Span) -> Vec<Span> {
+        vec![self.0]
+    }
+}
+
 #[test]
-fn test_splice_intron_study_and_self() {
+fn test_splice_study_predictor_trait_and_motif_filter() {
     let mut seq = Vec::new();
     let mut txs = Vec::new();
     let exon_body = b"GCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCC";
@@ -206,8 +238,60 @@ fn test_splice_intron_study_and_self() {
     assert_eq!(rep.n_genes, 20);
     assert!(rep.intron.f1() >= 0.9, "intron F1 = {}", rep.intron.f1());
     assert!(rep.chain.f1() >= 0.9, "chain F1 = {}", rep.chain.f1());
+    assert!(format_eval_report(&rep).contains("genes: 20"));
 
     let self_pred = predict_self(&txs, &tx_seqs);
     assert_eq!(self_pred.len(), 20);
     assert_eq!(self_pred[0].introns, txs[0].introns);
+
+    let indexed = IndexedGenome::build(&txs[..1], &tx_seqs);
+    let custom = predict_transcripts(&FixedPredictor((10, 25)), &txs[..1], &indexed);
+    assert_eq!(custom[0].introns, vec![(10, 25)]);
+    let ev = evaluate_splicing(&custom, &custom);
+    assert_eq!(ev.intron.f1(), 1.0);
+
+    let mut big_seq = vec![0u8; 20_000];
+    big_seq[10] = 2;
+    big_seq[11] = 3;
+    big_seq[50] = 0;
+    big_seq[51] = 2;
+    big_seq[100] = 1;
+    big_seq[101] = 1;
+    big_seq[140] = 3;
+    big_seq[141] = 3;
+    let mut big_map = HashMap::new();
+    big_map.insert("c".to_owned(), big_seq);
+    let big_g = Genome {
+        order: vec!["c".to_owned()],
+        seqs: big_map,
+    };
+    let big_txs_seq = TxSeqs::new(&big_g);
+    let mut many_txs = Vec::with_capacity(4001);
+    for i in 0..4000 {
+        many_txs.push(Transcript {
+            seqid: "c".into(),
+            strand: "+".into(),
+            gid: format!("mg{i}"),
+            tid: format!("mt{i}"),
+            span: (1, 200),
+            introns: vec![(11, 52)],
+        });
+    }
+    many_txs.push(Transcript {
+        seqid: "c".into(),
+        strand: "+".into(),
+        gid: "rare".into(),
+        tid: "rare".into(),
+        span: (1, 200),
+        introns: vec![(101, 142)],
+    });
+    let big_idx = IndexedGenome::build(&many_txs, &big_txs_seq);
+    let oriented: Vec<_> = many_txs.iter().filter_map(|t| t.orient(20_000)).collect();
+    let mpm = MotifPairModel::fit(&oriented, &big_idx).unwrap();
+    let gt = Motif2::from_codes(2, 3).unwrap();
+    let ag = Motif2::from_codes(0, 2).unwrap();
+    let cc = Motif2::from_codes(1, 1).unwrap();
+    let tt = Motif2::from_codes(3, 3).unwrap();
+    assert!(mpm.contains(gt, ag));
+    assert!(!mpm.contains(cc, tt));
 }

@@ -2,9 +2,10 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use surfboard::eval::format_eval_report;
 use surfboard::gff3::{build_output_records, parse_gff3, write_gff3};
 use surfboard::seq::{TxSeqs, read_fasta};
-use surfboard::splice::{format_eval_report, predict_self, run_study};
+use surfboard::splice::{predict_self, run_study};
 
 enum Mode {
     Output(PathBuf),
@@ -29,12 +30,12 @@ fn default_output(gff_path: &Path) -> PathBuf {
     gff_path.with_file_name(format!("{stem}.surfboard.gff3"))
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
     let mut pos = Vec::new();
     let mut output = None;
     let mut study = false;
 
-    let mut it = env::args().skip(1);
+    let mut it = iter.into_iter();
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
             Some((k, v)) if k.starts_with('-') => (k, Some(v.to_owned())),
@@ -101,7 +102,7 @@ fn run(args: &Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args() {
+    let args = match parse_args_from(env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("error: {e}");

@@ -23,6 +23,12 @@ impl HaarIndex {
     }
 
     #[inline]
+    pub fn prefix_counts(&self, idx_0b: i64) -> [u32; 4] {
+        let i = idx_0b.clamp(0, (self.csum.len() - 1) as i64) as usize;
+        self.csum[i]
+    }
+
+    #[inline]
     fn range_counts(&self, tx: &[u8], lo: i64, hi: i64, mask: Option<(i64, i64)>) -> [f64; 4] {
         let n = tx.len() as i64;
         let a = lo.clamp(0, n) as usize;
@@ -51,7 +57,7 @@ impl HaarIndex {
     }
 
     #[inline]
-    pub fn eval_scale_12(
+    fn eval_scale_12(
         &self,
         tx: &[u8],
         c: i64,

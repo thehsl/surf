@@ -1,9 +1,18 @@
 use std::collections::HashMap;
+use std::io::{BufRead, Write};
 use std::path::Path;
 
-use crate::seq::{TextReader, TextWriter};
+use crate::io::{TextReader, TextWriter};
+use crate::seq::{Strand, to_tx_interval};
 
 pub type Span = (i64, i64);
+
+pub struct OrientedTx<'a> {
+    pub seqid: &'a str,
+    pub strand: Strand,
+    pub span: Span,
+    pub introns: Vec<Span>,
+}
 
 #[derive(Clone, Debug)]
 pub struct Transcript {
@@ -13,6 +22,35 @@ pub struct Transcript {
     pub tid: String,
     pub span: Span,
     pub introns: Vec<Span>,
+}
+
+impl Transcript {
+    #[inline]
+    pub fn strand_enum(&self) -> Option<Strand> {
+        Strand::parse(&self.strand)
+    }
+
+    pub fn orient(&self, tx_len: i64) -> Option<OrientedTx<'_>> {
+        let strand = self.strand_enum()?;
+        let sc = strand.code();
+        let span = to_tx_interval(self.span.0, self.span.1 - self.span.0 + 1, sc, tx_len);
+        if span.1 < span.0 {
+            return None;
+        }
+        let mut introns: Vec<Span> = self
+            .introns
+            .iter()
+            .map(|&(a, b)| to_tx_interval(a, b - a + 1, sc, tx_len))
+            .filter(|&(a, b)| a > span.0 && b < span.1 && b >= a + 3)
+            .collect();
+        introns.sort_unstable();
+        Some(OrientedTx {
+            seqid: &self.seqid,
+            strand,
+            span,
+            introns,
+        })
+    }
 }
 
 pub fn merge(spans: &[Span]) -> Vec<Span> {
@@ -85,7 +123,6 @@ pub fn parse_attributes(text: &str) -> HashMap<String, String> {
     attrs
 }
 
-#[derive(Clone)]
 struct RawTranscript {
     seqid: String,
     strand: String,
@@ -107,10 +144,11 @@ fn exons_to_introns(spans: &[Span]) -> Vec<Span> {
         .collect()
 }
 
-pub fn parse_gff3(path: &Path) -> Result<Vec<Transcript>, String> {
-    let mut reader = TextReader::open(path)
-        .map_err(|e| format!("{}: failed to open GFF3: {e}", path.display()))?;
-    let mut genes: HashMap<String, (String, String, i64, i64)> = HashMap::new();
+pub fn parse_gff3_from<R: BufRead + ?Sized>(
+    reader: &mut R,
+    source: &str,
+) -> Result<Vec<Transcript>, String> {
+    let mut genes: HashMap<String, (String, String)> = HashMap::new();
     let mut tx_idx: HashMap<String, usize> = HashMap::new();
     let mut raw_txs: Vec<RawTranscript> = Vec::new();
     let mut children: Vec<(Vec<String>, String, String, String, i64, i64)> = Vec::new();
@@ -120,7 +158,7 @@ pub fn parse_gff3(path: &Path) -> Result<Vec<Transcript>, String> {
         line.clear();
         if reader
             .read_line(&mut line)
-            .map_err(|e| format!("{}: read error: {e}", path.display()))?
+            .map_err(|e| format!("{source}: read error: {e}"))?
             == 0
         {
             break;
@@ -132,16 +170,16 @@ pub fn parse_gff3(path: &Path) -> Result<Vec<Transcript>, String> {
         }
         let cols: Vec<&str> = s.split('\t').collect();
         if cols.len() != 9 {
-            println!("{}:{lno}: malformed GFF3 line", path.display());
+            println!("{source}:{lno}: malformed GFF3 line");
             continue;
         }
         let (seqid, feat, strand) = (cols[0], cols[2], cols[6]);
         let (Ok(start), Ok(end)) = (cols[3].parse::<i64>(), cols[4].parse::<i64>()) else {
-            println!("{}:{lno}: malformed coordinates", path.display());
+            println!("{source}:{lno}: malformed coordinates");
             continue;
         };
         if start > end {
-            println!("{}:{lno}: start exceeds end", path.display());
+            println!("{source}:{lno}: start exceeds end");
             continue;
         }
         let attrs = parse_attributes(cols[8]);
@@ -152,14 +190,11 @@ pub fn parse_gff3(path: &Path) -> Result<Vec<Transcript>, String> {
                 .or_else(|| attrs.get("Name"))
                 .filter(|v| !v.is_empty())
             {
-                genes.insert(
-                    gid.clone(),
-                    (seqid.to_owned(), strand.to_owned(), start, end),
-                );
+                genes.insert(gid.clone(), (seqid.to_owned(), strand.to_owned()));
             }
         } else if matches!(feat, "mRNA" | "transcript") {
             let Some(tid) = attrs.get("ID").filter(|v| !v.is_empty()) else {
-                println!("{}:{lno}: transcript without ID", path.display());
+                println!("{source}:{lno}: transcript without ID");
                 continue;
             };
             let gid = attrs.get("Parent").filter(|v| !v.is_empty()).unwrap_or(tid);
@@ -181,10 +216,10 @@ pub fn parse_gff3(path: &Path) -> Result<Vec<Transcript>, String> {
             }
             genes
                 .entry(gid.clone())
-                .or_insert_with(|| (seqid.to_owned(), strand.to_owned(), start, end));
+                .or_insert_with(|| (seqid.to_owned(), strand.to_owned()));
         } else if matches!(feat, "exon" | "CDS" | "intron") {
             let Some(parent) = attrs.get("Parent").filter(|v| !v.is_empty()) else {
-                println!("{}:{lno}: {feat} without Parent", path.display());
+                println!("{source}:{lno}: {feat} without Parent");
                 continue;
             };
             children.push((
@@ -197,16 +232,13 @@ pub fn parse_gff3(path: &Path) -> Result<Vec<Transcript>, String> {
             ));
         }
     }
-    reader
-        .finish()
-        .map_err(|e| format!("{}: reader error: {e}", path.display()))?;
 
     for (parents, feat, seqid, strand, start, end) in children {
         for p in parents {
             let idx = *tx_idx.entry(p.clone()).or_insert_with(|| {
                 let g = genes
                     .entry(p.clone())
-                    .or_insert_with(|| (seqid.clone(), strand.clone(), start, end))
+                    .or_insert_with(|| (seqid.clone(), strand.clone()))
                     .clone();
                 raw_txs.push(RawTranscript {
                     seqid: g.0,
@@ -271,6 +303,17 @@ pub fn parse_gff3(path: &Path) -> Result<Vec<Transcript>, String> {
         .collect())
 }
 
+pub fn parse_gff3(path: &Path) -> Result<Vec<Transcript>, String> {
+    let label = path.display().to_string();
+    let mut reader =
+        TextReader::open(path).map_err(|e| format!("{label}: failed to open GFF3: {e}"))?;
+    let txs = parse_gff3_from(reader.reader(), &label)?;
+    reader
+        .finish()
+        .map_err(|e| format!("{label}: reader error: {e}"))?;
+    Ok(txs)
+}
+
 #[derive(Clone, Debug)]
 pub struct GffRecord {
     pub seqid: String,
@@ -320,37 +363,45 @@ pub fn build_output_records(transcripts: &[Transcript]) -> Vec<GffRecord> {
     records
 }
 
+pub fn write_gff3_to<W: Write + ?Sized>(
+    writer: &mut W,
+    records: &[GffRecord],
+    sequence_regions: &[(String, usize)],
+    source: &str,
+) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("{source}: write error: {e}");
+    writeln!(writer, "##gff-version 3").map_err(err)?;
+    for (seqid, length) in sequence_regions {
+        writeln!(writer, "##sequence-region {seqid} 1 {length}").map_err(err)?;
+    }
+    for r in records {
+        match &r.parent {
+            Some(p) => writeln!(
+                writer,
+                "{}\tsurfboard\t{}\t{}\t{}\t.\t{}\t.\tID={};Parent={p}",
+                r.seqid, r.feature, r.start, r.end, r.strand, r.id
+            ),
+            None => writeln!(
+                writer,
+                "{}\tsurfboard\t{}\t{}\t{}\t.\t{}\t.\tID={}",
+                r.seqid, r.feature, r.start, r.end, r.strand, r.id
+            ),
+        }
+        .map_err(err)?;
+    }
+    Ok(())
+}
+
 pub fn write_gff3(
     path: &Path,
     records: &[GffRecord],
     sequence_regions: &[(String, usize)],
 ) -> Result<(), String> {
-    let mut writer = TextWriter::create(path)
-        .map_err(|e| format!("{}: failed to create GFF3: {e}", path.display()))?;
-    let err = |e: std::io::Error| format!("{}: write error: {e}", path.display());
-    {
-        let w = writer.writer();
-        writeln!(w, "##gff-version 3").map_err(err)?;
-        for (seqid, length) in sequence_regions {
-            writeln!(w, "##sequence-region {seqid} 1 {length}").map_err(err)?;
-        }
-        for r in records {
-            match &r.parent {
-                Some(p) => writeln!(
-                    w,
-                    "{}\tsurfboard\t{}\t{}\t{}\t.\t{}\t.\tID={};Parent={p}",
-                    r.seqid, r.feature, r.start, r.end, r.strand, r.id
-                ),
-                None => writeln!(
-                    w,
-                    "{}\tsurfboard\t{}\t{}\t{}\t.\t{}\t.\tID={}",
-                    r.seqid, r.feature, r.start, r.end, r.strand, r.id
-                ),
-            }
-            .map_err(err)?;
-        }
-    }
+    let label = path.display().to_string();
+    let mut writer =
+        TextWriter::create(path).map_err(|e| format!("{label}: failed to create GFF3: {e}"))?;
+    write_gff3_to(writer.writer(), records, sequence_regions, &label)?;
     writer
         .finish()
-        .map_err(|e| format!("{}: writer close error: {e}", path.display()))
+        .map_err(|e| format!("{label}: writer close error: {e}"))
 }
