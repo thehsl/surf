@@ -52,7 +52,7 @@ impl<'a> IndexedGenome<'a> {
 }
 
 pub struct SiteFeatures<'a> {
-    pub segments: &'a [(&'a [u8], &'a HaarIndex, &'a [i64], usize)],
+    pub segments: &'a [(&'a HaarIndex, &'a [i64], usize)],
     pub n_samples: usize,
 }
 
@@ -70,12 +70,12 @@ impl RowSource for SiteFeatures<'_> {
         let mut row = start;
         let mut seg = self
             .segments
-            .partition_point(|&(_, _, pos, off)| off + pos.len() <= row);
+            .partition_point(|&(_, pos, off)| off + pos.len() <= row);
         while row < end {
-            let (tx, idx, pos, off) = self.segments[seg];
+            let (idx, pos, off) = self.segments[seg];
             let take_end = end.min(off + pos.len());
             for r in row..take_end {
-                idx.eval_site_features(tx, pos[r - off], &mut feat);
+                idx.eval_site_features(pos[r - off], &mut feat);
                 f(r, &feat);
             }
             row = take_end;
@@ -84,15 +84,10 @@ impl RowSource for SiteFeatures<'_> {
     }
 }
 
-pub type SiteHit = (i64, Motif2);
-pub type HitMap<'a> = HashMap<(&'a str, Strand), Vec<SiteHit>>;
-
 pub struct SiteClassifier {
     model: LinearModel,
-    pooled_prior: f64,
-    base_prior: f64,
     motif_mask: [bool; NUM_MOTIF2],
-    motif_prior: [f64; NUM_MOTIF2],
+    motif_offset: [f64; NUM_MOTIF2],
 }
 
 impl SiteClassifier {
@@ -102,18 +97,8 @@ impl SiteClassifier {
     }
 
     #[inline]
-    pub fn log_odds(&self, feat: &[f64; SITE_FEAT_DIM], motif: Motif2) -> f64 {
-        (self.model.score(feat) - self.pooled_prior) + self.motif_prior[motif.index()]
-    }
-
-    #[inline]
-    pub fn is_candidate(&self, log_odds: f64) -> bool {
-        log_odds > self.pooled_prior
-    }
-
-    #[inline]
-    pub fn bp_llr(&self, log_odds: f64) -> f64 {
-        log_odds - self.base_prior
+    pub fn score(&self, feat: &[f64; SITE_FEAT_DIM], motif: Motif2) -> f64 {
+        self.model.score(feat) + self.motif_offset[motif.index()]
     }
 }
 
@@ -122,8 +107,7 @@ pub fn fit_site_classifier<'a>(
     spans_by_ss: &HashMap<(&'a str, Strand), Vec<Span>>,
     pos_sites: &HashMap<(&'a str, Strand), HashSet<i64>>,
     motif_mask: [bool; NUM_MOTIF2],
-    merged_bases: usize,
-) -> Option<(SiteClassifier, HitMap<'a>)> {
+) -> Option<SiteClassifier> {
     let mut keys: Vec<(&'a str, Strand)> = spans_by_ss.keys().copied().collect();
     keys.sort_unstable();
     type ScannedSeg<'b> = (&'b str, Strand, StrandView<'b>, Vec<i64>, Vec<Motif2>);
@@ -177,7 +161,7 @@ pub fn fit_site_classifier<'a>(
     let mut m_counts = [(0usize, 0usize); NUM_MOTIF2];
     let (mut off, mut n_pos) = (0usize, 0usize);
     for (seqid, strand, view, pos_v, mot_v) in &scanned {
-        segments.push((view.seq, view.haar, pos_v.as_slice(), off));
+        segments.push((view.haar, pos_v.as_slice(), off));
         off += pos_v.len();
         let pset = pos_sites.get(&(*seqid, *strand));
         for (&p, &m) in pos_v.iter().zip(mot_v.iter()) {
@@ -201,45 +185,19 @@ pub fn fit_site_classifier<'a>(
         segments: &segments,
         n_samples: total_n,
     };
-    let (model, post) = fit_logreg(&mat, &y, 1.0)?;
+    let (model, _) = fit_logreg(&mat, &y, 1.0)?;
     let pooled_prior = (n_pos as f64 / n_neg as f64).ln();
-    let bg_bases = merged_bases.saturating_sub(n_pos).max(n_neg).max(1);
-    let base_prior = (n_pos as f64 / bg_bases as f64).ln();
-    let mut motif_prior = [f64::NEG_INFINITY; NUM_MOTIF2];
+    let mut motif_offset = [f64::NEG_INFINITY; NUM_MOTIF2];
     for i in 0..NUM_MOTIF2 {
         if motif_mask[i] && (m_counts[i].0 + m_counts[i].1) > 0 {
-            motif_prior[i] = ((m_counts[i].0 as f64 + 0.5) / (m_counts[i].1 as f64 + 0.5)).ln();
+            let motif_prior = ((m_counts[i].0 as f64 + 0.5) / (m_counts[i].1 as f64 + 0.5)).ln();
+            motif_offset[i] = motif_prior - 2.0 * pooled_prior;
         }
     }
 
-    let clf = SiteClassifier {
+    Some(SiteClassifier {
         model,
-        pooled_prior,
-        base_prior,
         motif_mask,
-        motif_prior,
-    };
-
-    let mut offsets = Vec::with_capacity(scanned.len());
-    let mut off = 0usize;
-    for (_, _, _, pos_v, _) in &scanned {
-        offsets.push(off);
-        off += pos_v.len();
-    }
-    let hit_map: HitMap<'a> = scanned
-        .par_iter()
-        .zip(offsets.par_iter())
-        .map(|(&(seqid, strand, _, ref pos_v, ref mot_v), &base_row)| {
-            let mut hits = Vec::new();
-            for (k, (&p, &m)) in pos_v.iter().zip(mot_v.iter()).enumerate() {
-                let lo = post[base_row + k] - pooled_prior + clf.motif_prior[m.index()];
-                if clf.is_candidate(lo) {
-                    hits.push((p, m));
-                }
-            }
-            ((seqid, strand), hits)
-        })
-        .collect();
-
-    Some((clf, hit_map))
+        motif_offset,
+    })
 }

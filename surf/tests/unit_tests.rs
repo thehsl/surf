@@ -5,9 +5,7 @@ use std::path::PathBuf;
 use surf::bed::{write_bed, write_bed_to};
 use surf::eval::{evaluate_splicing, format_eval_report};
 use surf::gff3::{Span, Transcript, merge, parse_attributes, parse_gff3_from};
-use surf::haar::{
-    HaarIndex, PAIR_FEAT_DIM, PAIR_HALF_WIDTHS, PAIR_SITE_DIM, SITE_FEAT_DIM, SITE_HALF_WIDTHS,
-};
+use surf::haar::{HaarIndex, SITE_FEAT_DIM, SITE_RINGS};
 use surf::io::{TextReader, TextWriter};
 use surf::length::{N_LEN_BINS, bin_range, len_to_bin};
 use surf::logreg::fit_logreg;
@@ -119,19 +117,14 @@ fn test_length_bins_and_haar_masking() {
         assert_eq!(len_to_bin(hi), b);
     }
 
-    assert_eq!(SITE_HALF_WIDTHS, &[1, 2, 4, 8, 16, 32]);
-    assert_eq!(PAIR_HALF_WIDTHS, &[4096, 8192]);
-    assert_eq!(SITE_FEAT_DIM, 144);
-    assert_eq!(PAIR_SITE_DIM, 24);
-    assert_eq!(PAIR_FEAT_DIM, 48);
+    assert_eq!(SITE_RINGS.len(), 16);
+    assert_eq!(SITE_FEAT_DIM, 48);
 
     let all_n = vec![4u8; 100];
     let idx_n = HaarIndex::new(&all_n);
     let mut feat = [1.0f64; SITE_FEAT_DIM];
-    idx_n.eval_site_features(&all_n, 50, &mut feat);
+    idx_n.eval_site_features(50, &mut feat);
     assert!(feat.iter().all(|&v| v == 0.0));
-    let pfeat = idx_n.eval_pair_site(&all_n, 50);
-    assert!(pfeat.iter().all(|&v| v == 0.0));
 
     let mut seq_gt: Vec<u8> = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT"
         .iter()
@@ -143,8 +136,8 @@ fn test_length_bins_and_haar_masking() {
     seq_ag[19] = LUT[b'A' as usize];
     seq_ag[20] = LUT[b'G' as usize];
     let (mut fg, mut fa) = ([0.0; SITE_FEAT_DIM], [0.0; SITE_FEAT_DIM]);
-    HaarIndex::new(&seq_gt).eval_site_features(&seq_gt, 20, &mut fg);
-    HaarIndex::new(&seq_ag).eval_site_features(&seq_ag, 20, &mut fa);
+    HaarIndex::new(&seq_gt).eval_site_features(20, &mut fg);
+    HaarIndex::new(&seq_ag).eval_site_features(20, &mut fa);
     for (a, b) in fg.iter().zip(&fa) {
         assert!((a - b).abs() < 1e-10);
     }
@@ -169,7 +162,7 @@ fn test_logreg_optimality() {
     }
     let y: Vec<bool> = (0..pos.len()).map(|i| i % 4 == 0).collect();
     let idx = HaarIndex::new(&codes);
-    let segments = [(codes.as_slice(), &idx, pos.as_slice(), 0usize)];
+    let segments = [(&idx, pos.as_slice(), 0usize)];
     let mat = SiteFeatures {
         segments: &segments,
         n_samples: pos.len(),

@@ -63,23 +63,21 @@ fn hist_to_log_density(hist: &[usize; N_LEN_BINS], min_valid: i64) -> [f64; N_LE
 pub struct LengthModel {
     intron_lp: [f64; N_LEN_BINS],
     exon_lp: [f64; N_LEN_BINS],
-    pub splice_prior: f64,
 }
 
 impl LengthModel {
     pub fn fit(oriented: &[OrientedTx<'_>]) -> Self {
-        let n_tx = oriented.len();
-        let (int_hist, ex_hist, n_int) = oriented
+        let (int_hist, ex_hist) = oriented
             .par_iter()
             .fold(
-                || ([0usize; N_LEN_BINS], [0usize; N_LEN_BINS], 0usize),
-                |(mut ih, mut eh, mut ni), tr| {
+                || ([0usize; N_LEN_BINS], [0usize; N_LEN_BINS]),
+                |(mut ih, mut eh), tr| {
                     if tr.introns.is_empty() {
                         let l = tr.span.1 - tr.span.0 + 1;
                         if l >= 1 {
                             eh[len_to_bin(l)] += 1;
                         }
-                        return (ih, eh, ni);
+                        return (ih, eh);
                     }
                     eh[len_to_bin((tr.introns[0].0 - tr.span.0).max(1))] += 1;
                     eh[len_to_bin((tr.span.1 - tr.introns.last().unwrap().1).max(1))] += 1;
@@ -88,34 +86,40 @@ impl LengthModel {
                         if l >= 4 {
                             ih[len_to_bin(l)] += 1;
                         }
-                        ni += 1;
                     }
                     for w in tr.introns.windows(2) {
                         if w[1].0 - w[0].1 > 1 {
                             eh[len_to_bin(w[1].0 - w[0].1 - 1)] += 1;
                         }
                     }
-                    (ih, eh, ni)
+                    (ih, eh)
                 },
             )
             .reduce(
-                || ([0usize; N_LEN_BINS], [0usize; N_LEN_BINS], 0usize),
-                |(mut ih1, mut eh1, ni1), (ih2, eh2, ni2)| {
+                || ([0usize; N_LEN_BINS], [0usize; N_LEN_BINS]),
+                |(mut ih1, mut eh1), (ih2, eh2)| {
                     for b in 0..N_LEN_BINS {
                         ih1[b] += ih2[b];
                         eh1[b] += eh2[b];
                     }
-                    (ih1, eh1, ni1 + ni2)
+                    (ih1, eh1)
                 },
             );
-
-        let splice_prior = ((n_int + 1) as f64 / (n_tx + n_int + 2) as f64).ln();
 
         Self {
             intron_lp: hist_to_log_density(&int_hist, 4),
             exon_lp: hist_to_log_density(&ex_hist, 1),
-            splice_prior,
         }
+    }
+
+    #[inline]
+    pub fn intron_lp(&self) -> &[f64; N_LEN_BINS] {
+        &self.intron_lp
+    }
+
+    #[inline]
+    pub fn exon_lp(&self) -> &[f64; N_LEN_BINS] {
+        &self.exon_lp
     }
 
     #[inline]
