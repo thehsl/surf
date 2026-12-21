@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use crate::io::TextReader;
 use crate::seq::{Strand, to_tx_interval};
 
@@ -262,7 +264,7 @@ pub fn parse_gff3_from<R: BufRead + ?Sized>(
     }
 
     Ok(raw_txs
-        .into_iter()
+        .into_par_iter()
         .filter_map(|raw| {
             let exon = merge(&raw.exon);
             let cds = merge(&raw.cds);

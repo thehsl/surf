@@ -21,22 +21,35 @@ pub struct MotifPairModel {
 
 impl MotifPairModel {
     pub fn fit(oriented: &[OrientedTx<'_>], genome: &IndexedGenome<'_>) -> Option<Self> {
-        let mut raw_counts = [[0usize; NUM_MOTIF2]; NUM_MOTIF2];
-        let mut total_pairs = 0usize;
-
-        for tr in oriented {
-            let Some(view) = genome.view(tr.seqid, tr.strand) else {
-                continue;
-            };
-            for &(is, ie) in &tr.introns {
-                if let (Some(dm), Some(am)) =
-                    (Motif2::at(view.seq, is), Motif2::at(view.seq, ie - 1))
-                {
-                    raw_counts[dm.index()][am.index()] += 1;
-                    total_pairs += 1;
-                }
-            }
-        }
+        let (raw_counts, total_pairs) = oriented
+            .par_iter()
+            .fold(
+                || ([[0usize; NUM_MOTIF2]; NUM_MOTIF2], 0usize),
+                |(mut counts, mut total), tr| {
+                    if let Some(view) = genome.view(tr.seqid, tr.strand) {
+                        for &(is, ie) in &tr.introns {
+                            if let (Some(dm), Some(am)) =
+                                (Motif2::at(view.seq, is), Motif2::at(view.seq, ie - 1))
+                            {
+                                counts[dm.index()][am.index()] += 1;
+                                total += 1;
+                            }
+                        }
+                    }
+                    (counts, total)
+                },
+            )
+            .reduce(
+                || ([[0usize; NUM_MOTIF2]; NUM_MOTIF2], 0usize),
+                |(mut c1, t1), (c2, t2)| {
+                    for dm in 0..NUM_MOTIF2 {
+                        for am in 0..NUM_MOTIF2 {
+                            c1[dm][am] += c2[dm][am];
+                        }
+                    }
+                    (c1, t1 + t2)
+                },
+            );
         if total_pairs < 4 {
             return None;
         }

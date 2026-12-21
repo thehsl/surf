@@ -1,3 +1,5 @@
+use rayon::prelude::*;
+
 use crate::gff3::OrientedTx;
 
 pub const N_LEN_BINS: usize = 96;
@@ -46,19 +48,13 @@ fn bin_width(b: usize) -> f64 {
     }
 }
 
-fn fit_log_density(lengths: &[i64], min_valid: i64) -> [f64; N_LEN_BINS] {
+fn hist_to_log_density(hist: &[usize; N_LEN_BINS], min_valid: i64) -> [f64; N_LEN_BINS] {
     let min_b = len_to_bin(min_valid);
-    let mut hist = [0.0f64; N_LEN_BINS];
-    for &l in lengths {
-        if l >= min_valid {
-            hist[len_to_bin(l)] += 1.0;
-        }
-    }
     let n_bins = (N_LEN_BINS - min_b) as f64;
-    let total: f64 = hist[min_b..].iter().sum::<f64>() + n_bins;
+    let total: f64 = hist[min_b..].iter().map(|&c| c as f64).sum::<f64>() + n_bins;
     let mut lp = [f64::NEG_INFINITY; N_LEN_BINS];
     for b in min_b..N_LEN_BINS {
-        let p = (hist[b] + 1.0) / total;
+        let p = (hist[b] as f64 + 1.0) / total;
         lp[b] = (p / bin_width(b)).ln();
     }
     lp
@@ -72,33 +68,52 @@ pub struct LengthModel {
 
 impl LengthModel {
     pub fn fit(oriented: &[OrientedTx<'_>]) -> Self {
-        let mut int_lens = Vec::new();
-        let mut ex_lens = Vec::new();
         let n_tx = oriented.len();
+        let (int_hist, ex_hist, n_int) = oriented
+            .par_iter()
+            .fold(
+                || ([0usize; N_LEN_BINS], [0usize; N_LEN_BINS], 0usize),
+                |(mut ih, mut eh, mut ni), tr| {
+                    if tr.introns.is_empty() {
+                        let l = tr.span.1 - tr.span.0 + 1;
+                        if l >= 1 {
+                            eh[len_to_bin(l)] += 1;
+                        }
+                        return (ih, eh, ni);
+                    }
+                    eh[len_to_bin((tr.introns[0].0 - tr.span.0).max(1))] += 1;
+                    eh[len_to_bin((tr.span.1 - tr.introns.last().unwrap().1).max(1))] += 1;
+                    for &(is, ie) in &tr.introns {
+                        let l = ie - is + 1;
+                        if l >= 4 {
+                            ih[len_to_bin(l)] += 1;
+                        }
+                        ni += 1;
+                    }
+                    for w in tr.introns.windows(2) {
+                        if w[1].0 - w[0].1 > 1 {
+                            eh[len_to_bin(w[1].0 - w[0].1 - 1)] += 1;
+                        }
+                    }
+                    (ih, eh, ni)
+                },
+            )
+            .reduce(
+                || ([0usize; N_LEN_BINS], [0usize; N_LEN_BINS], 0usize),
+                |(mut ih1, mut eh1, ni1), (ih2, eh2, ni2)| {
+                    for b in 0..N_LEN_BINS {
+                        ih1[b] += ih2[b];
+                        eh1[b] += eh2[b];
+                    }
+                    (ih1, eh1, ni1 + ni2)
+                },
+            );
 
-        for tr in oriented {
-            if tr.introns.is_empty() {
-                ex_lens.push(tr.span.1 - tr.span.0 + 1);
-                continue;
-            }
-            ex_lens.push((tr.introns[0].0 - tr.span.0).max(1));
-            ex_lens.push((tr.span.1 - tr.introns.last().unwrap().1).max(1));
-            for &(is, ie) in &tr.introns {
-                int_lens.push(ie - is + 1);
-            }
-            for w in tr.introns.windows(2) {
-                if w[1].0 - w[0].1 > 1 {
-                    ex_lens.push(w[1].0 - w[0].1 - 1);
-                }
-            }
-        }
-
-        let n_int = int_lens.len();
         let splice_prior = ((n_int + 1) as f64 / (n_tx + n_int + 2) as f64).ln();
 
         Self {
-            intron_lp: fit_log_density(&int_lens, 4),
-            exon_lp: fit_log_density(&ex_lens, 1),
+            intron_lp: hist_to_log_density(&int_hist, 4),
+            exon_lp: hist_to_log_density(&ex_hist, 1),
             splice_prior,
         }
     }

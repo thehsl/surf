@@ -93,8 +93,8 @@ fn test_gff3_stream_and_file_roundtrip() {
     let mut buf = Vec::new();
     write_bed_to(&mut buf, &trs, "mem").unwrap();
     let bed_text = String::from_utf8(buf).unwrap();
-    let expected = "chr1\t30\t59\tg1,1\n\
-                    chr1\t100\t119\tg1,2\n";
+    let expected = "chr1\t30\t59\tg1.intron1\n\
+                    chr1\t100\t119\tg1.intron2\n";
     assert_eq!(bed_text, expected);
 
     let out_gz = temp_path("roundtrip.surf.bed.gz");

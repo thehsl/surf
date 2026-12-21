@@ -124,18 +124,25 @@ pub fn fit_site_classifier<'a>(
     motif_mask: [bool; NUM_MOTIF2],
     merged_bases: usize,
 ) -> Option<(SiteClassifier, HitMap<'a>)> {
-    let keys: Vec<(&'a str, Strand)> = spans_by_ss.keys().copied().collect();
+    let mut keys: Vec<(&'a str, Strand)> = spans_by_ss.keys().copied().collect();
+    keys.sort_unstable();
     type ScannedSeg<'b> = (&'b str, Strand, StrandView<'b>, Vec<i64>, Vec<Motif2>);
-    let scanned: Vec<ScannedSeg<'_>> = keys
-        .par_iter()
-        .filter_map(|&(seqid, strand)| {
-            let spans = spans_by_ss.get(&(seqid, strand))?;
-            let view = genome.view(seqid, strand)?;
-            let n = view.seq.len() as i64;
-            let (mut pos_v, mut mot_v) = (Vec::new(), Vec::new());
-            for &(s0, s1) in spans {
+    let mut scanned: Vec<ScannedSeg<'_>> = Vec::with_capacity(keys.len());
+    for &(seqid, strand) in &keys {
+        let Some(spans) = spans_by_ss.get(&(seqid, strand)) else {
+            continue;
+        };
+        let Some(view) = genome.view(seqid, strand) else {
+            continue;
+        };
+        let n = view.seq.len() as i64;
+        let per_span: Vec<(Vec<i64>, Vec<Motif2>)> = spans
+            .par_iter()
+            .map(|&(s0, s1)| {
                 let lo = (s0 - 1).max(0) as usize;
                 let hi = (s1 - 1).min(n - 1).max(0) as usize;
+                let mut pos_v = Vec::new();
+                let mut mot_v = Vec::new();
                 for p in lo..hi {
                     if let Some(m) = Motif2::from_codes(view.seq[p], view.seq[p + 1])
                         && motif_mask[m.index()]
@@ -144,10 +151,21 @@ pub fn fit_site_classifier<'a>(
                         mot_v.push(m);
                     }
                 }
-            }
-            (!pos_v.is_empty()).then_some((seqid, strand, view, pos_v, mot_v))
-        })
-        .collect();
+                (pos_v, mot_v)
+            })
+            .collect();
+        let cap: usize = per_span.iter().map(|p| p.0.len()).sum();
+        if cap == 0 {
+            continue;
+        }
+        let mut pos_v = Vec::with_capacity(cap);
+        let mut mot_v = Vec::with_capacity(cap);
+        for (pv, mv) in per_span {
+            pos_v.extend(pv);
+            mot_v.extend(mv);
+        }
+        scanned.push((seqid, strand, view, pos_v, mot_v));
+    }
 
     let total_n: usize = scanned.iter().map(|s| s.3.len()).sum();
     if total_n < 4 {
@@ -202,19 +220,26 @@ pub fn fit_site_classifier<'a>(
         motif_prior,
     };
 
-    let mut hit_map: HitMap<'a> = HashMap::with_capacity(scanned.len());
-    let mut row = 0usize;
-    for &(seqid, strand, _, ref pos_v, ref mot_v) in &scanned {
-        let mut hits = Vec::new();
-        for (&p, &m) in pos_v.iter().zip(mot_v.iter()) {
-            let lo = post[row] - pooled_prior + clf.motif_prior[m.index()];
-            if clf.is_candidate(lo) {
-                hits.push((p, m));
-            }
-            row += 1;
-        }
-        hit_map.insert((seqid, strand), hits);
+    let mut offsets = Vec::with_capacity(scanned.len());
+    let mut off = 0usize;
+    for (_, _, _, pos_v, _) in &scanned {
+        offsets.push(off);
+        off += pos_v.len();
     }
+    let hit_map: HitMap<'a> = scanned
+        .par_iter()
+        .zip(offsets.par_iter())
+        .map(|(&(seqid, strand, _, ref pos_v, ref mot_v), &base_row)| {
+            let mut hits = Vec::new();
+            for (k, (&p, &m)) in pos_v.iter().zip(mot_v.iter()).enumerate() {
+                let lo = post[base_row + k] - pooled_prior + clf.motif_prior[m.index()];
+                if clf.is_candidate(lo) {
+                    hits.push((p, m));
+                }
+            }
+            ((seqid, strand), hits)
+        })
+        .collect();
 
     Some((clf, hit_map))
 }

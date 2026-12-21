@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use rayon::prelude::*;
+
 use crate::gff3::{Span, Transcript};
 use crate::seq::Strand;
 
@@ -119,37 +121,61 @@ fn extract_tx_parts(tr: &Transcript) -> TxEvalParts {
 
 pub fn evaluate_splicing(truth: &[Transcript], pred: &[Transcript]) -> EvalReport {
     let by_tid: HashMap<&str, &Transcript> = pred.iter().map(|t| (t.tid.as_str(), t)).collect();
-    let (mut ss5, mut ss3, mut intron, mut chain) = (
-        MetricRow::default(),
-        MetricRow::default(),
-        MetricRow::default(),
-        MetricRow::default(),
-    );
-    let mut n_genes = 0usize;
-
-    for t in truth {
-        let Some(&p) = by_tid.get(t.tid.as_str()) else {
-            continue;
-        };
-        n_genes += 1;
-        let (td, ta, ti, tc) = extract_tx_parts(t);
-        let (pd, pa, pi, pc) = extract_tx_parts(p);
-        ss5.add_assign(tally_set(&td, &pd));
-        ss3.add_assign(tally_set(&ta, &pa));
-        intron.add_assign(tally_set(&ti, &pi));
-        if !tc.is_empty() || !pc.is_empty() {
-            if tc == pc {
-                chain.tp += 1;
-            } else {
-                if !pc.is_empty() {
-                    chain.fp += 1;
+    let (n_genes, ss5, ss3, intron, chain) = truth
+        .par_iter()
+        .fold(
+            || {
+                (
+                    0usize,
+                    MetricRow::default(),
+                    MetricRow::default(),
+                    MetricRow::default(),
+                    MetricRow::default(),
+                )
+            },
+            |(mut ng, mut s5, mut s3, mut intr, mut ch), t| {
+                let Some(&p) = by_tid.get(t.tid.as_str()) else {
+                    return (ng, s5, s3, intr, ch);
+                };
+                ng += 1;
+                let (td, ta, ti, tc) = extract_tx_parts(t);
+                let (pd, pa, pi, pc) = extract_tx_parts(p);
+                s5.add_assign(tally_set(&td, &pd));
+                s3.add_assign(tally_set(&ta, &pa));
+                intr.add_assign(tally_set(&ti, &pi));
+                if !tc.is_empty() || !pc.is_empty() {
+                    if tc == pc {
+                        ch.tp += 1;
+                    } else {
+                        if !pc.is_empty() {
+                            ch.fp += 1;
+                        }
+                        if !tc.is_empty() {
+                            ch.fn_ += 1;
+                        }
+                    }
                 }
-                if !tc.is_empty() {
-                    chain.fn_ += 1;
-                }
-            }
-        }
-    }
+                (ng, s5, s3, intr, ch)
+            },
+        )
+        .reduce(
+            || {
+                (
+                    0usize,
+                    MetricRow::default(),
+                    MetricRow::default(),
+                    MetricRow::default(),
+                    MetricRow::default(),
+                )
+            },
+            |(ng1, mut s5a, mut s3a, mut ia, mut ca), (ng2, s5b, s3b, ib, cb)| {
+                s5a.add_assign(s5b);
+                s3a.add_assign(s3b);
+                ia.add_assign(ib);
+                ca.add_assign(cb);
+                (ng1 + ng2, s5a, s3a, ia, ca)
+            },
+        );
 
     let ss_all = MetricRow {
         tp: ss5.tp + ss3.tp,

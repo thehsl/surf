@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use crate::gff3::Transcript;
 use crate::io::TextWriter;
 
@@ -11,15 +13,17 @@ pub fn write_bed_to<W: Write + ?Sized>(
     source: &str,
 ) -> Result<(), String> {
     let err = |e: std::io::Error| format!("{source}: write error: {e}");
-    let mut rows: Vec<(&str, i64, i64, &str)> = Vec::new();
-    for tr in transcripts {
-        for &(is, ie) in &tr.introns {
-            if is >= 1 && ie >= is {
-                rows.push((tr.seqid.as_str(), is - 1, ie, tr.gid.as_str()));
-            }
-        }
-    }
-    rows.sort_unstable();
+    let mut rows: Vec<(&str, i64, i64, &str)> = transcripts
+        .par_iter()
+        .flat_map_iter(|tr| {
+            let chrom = tr.seqid.as_str();
+            let gid = tr.gid.as_str();
+            tr.introns.iter().filter_map(move |&(is, ie)| {
+                (is >= 1 && ie >= is).then_some((chrom, is - 1, ie, gid))
+            })
+        })
+        .collect();
+    rows.par_sort_unstable();
     rows.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
 
     let mut counts: HashMap<(&str, &str), usize> = HashMap::new();

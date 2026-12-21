@@ -54,7 +54,7 @@ pub struct SpliceModel {
 impl SpliceModel {
     pub fn fit(train_transcripts: &[Transcript], genome: &IndexedGenome<'_>) -> Option<Self> {
         let oriented: Vec<OrientedTx<'_>> = train_transcripts
-            .iter()
+            .par_iter()
             .filter_map(|tr| {
                 let st = tr.strand_enum()?;
                 let view = genome.view(&tr.seqid, st)?;
@@ -290,30 +290,45 @@ pub fn predict_transcripts<P: TranscriptPredictor + ?Sized>(
     transcripts: &[Transcript],
     genome: &IndexedGenome<'_>,
 ) -> Vec<Transcript> {
-    transcripts
-        .par_iter()
-        .filter_map(|tr| {
-            let st = tr.strand_enum()?;
-            let view = genome.view(&tr.seqid, st)?;
-            let tx_len = view.seq.len() as i64;
-            let sc = st.code();
-            let tx_span = to_tx_interval(tr.span.0, tr.span.1 - tr.span.0 + 1, sc, tx_len);
-            let pred_tx = predictor.predict_introns(view, tx_span);
-            let mut introns: Vec<Span> = pred_tx
-                .iter()
-                .map(|&(a, b)| to_genomic_interval(a, b, sc, tx_len))
-                .collect();
-            introns.sort_unstable();
-            Some(Transcript {
-                seqid: tr.seqid.clone(),
-                strand: tr.strand.clone(),
-                gid: tr.gid.clone(),
-                tid: tr.tid.clone(),
-                span: tr.span,
-                introns,
-            })
+    let mut order: Vec<usize> = (0..transcripts.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let la = transcripts[a].span.1 - transcripts[a].span.0;
+        let lb = transcripts[b].span.1 - transcripts[b].span.0;
+        lb.cmp(&la)
+    });
+    let computed: Vec<(usize, Option<Transcript>)> = order
+        .into_par_iter()
+        .map(|idx| {
+            let tr = &transcripts[idx];
+            let pred = (|| {
+                let st = tr.strand_enum()?;
+                let view = genome.view(&tr.seqid, st)?;
+                let tx_len = view.seq.len() as i64;
+                let sc = st.code();
+                let tx_span = to_tx_interval(tr.span.0, tr.span.1 - tr.span.0 + 1, sc, tx_len);
+                let pred_tx = predictor.predict_introns(view, tx_span);
+                let mut introns: Vec<Span> = pred_tx
+                    .iter()
+                    .map(|&(a, b)| to_genomic_interval(a, b, sc, tx_len))
+                    .collect();
+                introns.sort_unstable();
+                Some(Transcript {
+                    seqid: tr.seqid.clone(),
+                    strand: tr.strand.clone(),
+                    gid: tr.gid.clone(),
+                    tid: tr.tid.clone(),
+                    span: tr.span,
+                    introns,
+                })
+            })();
+            (idx, pred)
         })
-        .collect()
+        .collect();
+    let mut slots: Vec<Option<Transcript>> = vec![None; transcripts.len()];
+    for (idx, pred) in computed {
+        slots[idx] = pred;
+    }
+    slots.into_iter().flatten().collect()
 }
 
 pub fn select_canonical_transcripts(transcripts: &[Transcript]) -> Vec<Transcript> {
