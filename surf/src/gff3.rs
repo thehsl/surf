@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::path::Path;
 
-use crate::io::{TextReader, TextWriter};
+use crate::io::TextReader;
 use crate::seq::{Strand, to_tx_interval};
 
 pub type Span = (i64, i64);
@@ -312,96 +312,4 @@ pub fn parse_gff3(path: &Path) -> Result<Vec<Transcript>, String> {
         .finish()
         .map_err(|e| format!("{label}: reader error: {e}"))?;
     Ok(txs)
-}
-
-#[derive(Clone, Debug)]
-pub struct GffRecord {
-    pub seqid: String,
-    pub feature: &'static str,
-    pub start: i64,
-    pub end: i64,
-    pub strand: String,
-    pub id: String,
-    pub parent: Option<String>,
-}
-
-pub fn build_output_records(transcripts: &[Transcript]) -> Vec<GffRecord> {
-    let mut records = Vec::new();
-    for tr in transcripts {
-        records.push(GffRecord {
-            seqid: tr.seqid.clone(),
-            feature: "transcript",
-            start: tr.span.0,
-            end: tr.span.1,
-            strand: tr.strand.clone(),
-            id: tr.tid.clone(),
-            parent: None,
-        });
-        for (i, &(s, e)) in tr.introns.iter().enumerate() {
-            records.push(GffRecord {
-                seqid: tr.seqid.clone(),
-                feature: "intron",
-                start: s,
-                end: e,
-                strand: tr.strand.clone(),
-                id: format!("{}.intron.{}", tr.tid, i + 1),
-                parent: Some(tr.tid.clone()),
-            });
-        }
-    }
-    records.sort_by(|a, b| {
-        let ord = |f: &str| u8::from(f != "transcript");
-        (&a.seqid, a.start, a.end, ord(a.feature), &a.strand, &a.id).cmp(&(
-            &b.seqid,
-            b.start,
-            b.end,
-            ord(b.feature),
-            &b.strand,
-            &b.id,
-        ))
-    });
-    records
-}
-
-pub fn write_gff3_to<W: Write + ?Sized>(
-    writer: &mut W,
-    records: &[GffRecord],
-    sequence_regions: &[(String, usize)],
-    source: &str,
-) -> Result<(), String> {
-    let err = |e: std::io::Error| format!("{source}: write error: {e}");
-    writeln!(writer, "##gff-version 3").map_err(err)?;
-    for (seqid, length) in sequence_regions {
-        writeln!(writer, "##sequence-region {seqid} 1 {length}").map_err(err)?;
-    }
-    for r in records {
-        match &r.parent {
-            Some(p) => writeln!(
-                writer,
-                "{}\tsurfboard\t{}\t{}\t{}\t.\t{}\t.\tID={};Parent={p}",
-                r.seqid, r.feature, r.start, r.end, r.strand, r.id
-            ),
-            None => writeln!(
-                writer,
-                "{}\tsurfboard\t{}\t{}\t{}\t.\t{}\t.\tID={}",
-                r.seqid, r.feature, r.start, r.end, r.strand, r.id
-            ),
-        }
-        .map_err(err)?;
-    }
-    Ok(())
-}
-
-pub fn write_gff3(
-    path: &Path,
-    records: &[GffRecord],
-    sequence_regions: &[(String, usize)],
-) -> Result<(), String> {
-    let label = path.display().to_string();
-    let mut writer =
-        TextWriter::create(path).map_err(|e| format!("{label}: failed to create GFF3: {e}"))?;
-    write_gff3_to(writer.writer(), records, sequence_regions, &label)?;
-    writer
-        .finish()
-        .map_err(|e| format!("{label}: writer close error: {e}"))
 }

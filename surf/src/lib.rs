@@ -1,3 +1,4 @@
+pub mod bed;
 pub mod eval;
 pub mod gff3;
 pub mod haar;

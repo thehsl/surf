@@ -2,10 +2,11 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use surfboard::eval::format_eval_report;
-use surfboard::gff3::{build_output_records, parse_gff3, write_gff3};
-use surfboard::seq::{TxSeqs, read_fasta};
-use surfboard::splice::{predict_self, run_study};
+use surf::bed::write_bed;
+use surf::eval::format_eval_report;
+use surf::gff3::parse_gff3;
+use surf::seq::{TxSeqs, read_fasta};
+use surf::splice::{predict_self, run_study};
 
 enum Mode {
     Output(PathBuf),
@@ -27,7 +28,7 @@ fn default_output(gff_path: &Path) -> PathBuf {
         .iter()
         .find_map(|s| name.strip_suffix(s))
         .unwrap_or(name);
-    gff_path.with_file_name(format!("{stem}.surfboard.gff3"))
+    gff_path.with_file_name(format!("{stem}.surf.bed"))
 }
 
 fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
@@ -56,9 +57,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, Stri
     }
 
     if pos.len() != 2 {
-        return Err(
-            "usage: surfboard <input.gff3> <input.fasta> [-o <output.surfboard.gff3> | -s]".into(),
-        );
+        return Err("usage: surf <input.gff3> <input.fasta> [-o <output.surf.bed> | -s]".into());
     }
     if study && output.is_some() {
         return Err("cannot combine -o/--output with -s/--study".into());
@@ -87,11 +86,7 @@ fn run(args: &Args) -> Result<(), String> {
     match &args.mode {
         Mode::Output(out_path) => {
             let predicted = predict_self(&transcripts, &tx_seqs);
-            write_gff3(
-                out_path,
-                &build_output_records(&predicted),
-                &genome.sequence_regions(),
-            )?;
+            write_bed(out_path, &predicted)?;
         }
         Mode::Study => {
             let report = run_study(&transcripts, &tx_seqs);

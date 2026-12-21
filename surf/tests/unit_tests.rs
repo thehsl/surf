@@ -2,30 +2,28 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::PathBuf;
 
-use surfboard::eval::{evaluate_splicing, format_eval_report};
-use surfboard::gff3::{
-    Span, Transcript, build_output_records, merge, parse_attributes, parse_gff3, parse_gff3_from,
-    write_gff3, write_gff3_to,
-};
-use surfboard::haar::{
+use surf::bed::{write_bed, write_bed_to};
+use surf::eval::{evaluate_splicing, format_eval_report};
+use surf::gff3::{Span, Transcript, merge, parse_attributes, parse_gff3_from};
+use surf::haar::{
     HaarIndex, PAIR_FEAT_DIM, PAIR_HALF_WIDTHS, PAIR_SITE_DIM, SITE_FEAT_DIM, SITE_HALF_WIDTHS,
 };
-use surfboard::io::TextWriter;
-use surfboard::length::{N_LEN_BINS, bin_range, len_to_bin};
-use surfboard::logreg::fit_logreg;
-use surfboard::pair::MotifPairModel;
-use surfboard::seq::{
+use surf::io::{TextReader, TextWriter};
+use surf::length::{N_LEN_BINS, bin_range, len_to_bin};
+use surf::logreg::fit_logreg;
+use surf::pair::MotifPairModel;
+use surf::seq::{
     Genome, LUT, Motif2, Strand, TxSeqs, read_fasta, read_fasta_from, revcomp, to_genomic_interval,
     to_tx_interval,
 };
-use surfboard::site::{IndexedGenome, SiteFeatures, StrandView};
-use surfboard::splice::{
+use surf::site::{IndexedGenome, SiteFeatures, StrandView};
+use surf::splice::{
     TranscriptPredictor, assign_locus_folds, predict_self, predict_transcripts, run_study,
     select_canonical_transcripts,
 };
 
 fn temp_path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("surfboard_test_{}_{}", std::process::id(), name))
+    std::env::temp_dir().join(format!("surf_test_{}_{}", std::process::id(), name))
 }
 
 #[test]
@@ -76,31 +74,41 @@ fn test_gff3_stream_and_file_roundtrip() {
     assert_eq!(attrs.get("Parent").map(String::as_str), Some("gene:1"));
 
     let raw_gff = "##gff-version 3\n\
-         chr1\tsrc\tgene\t1\t100\t.\t+\t.\tID=g1\n\
-         chr1\tsrc\tmRNA\t1\t100\t.\t+\t.\tID=t1;Parent=g1\n\
+         chr1\tsrc\tgene\t1\t150\t.\t+\t.\tID=g1\n\
+         chr1\tsrc\tmRNA\t1\t150\t.\t+\t.\tID=t1;Parent=g1\n\
          chr1\tsrc\tCDS\t1\t30\t.\t+\t0\tParent=t1\n\
-         chr1\tsrc\tCDS\t60\t100\t.\t+\t0\tParent=t1\n";
+         chr1\tsrc\tCDS\t60\t100\t.\t+\t0\tParent=t1\n\
+         chr1\tsrc\tCDS\t120\t150\t.\t+\t0\tParent=t1\n\
+         chr1\tsrc\tmRNA\t1\t150\t.\t+\t.\tID=t1b;Parent=g1\n\
+         chr1\tsrc\tCDS\t1\t30\t.\t+\t0\tParent=t1b\n\
+         chr1\tsrc\tCDS\t60\t150\t.\t+\t0\tParent=t1b\n\
+         chr1\tsrc\tmRNA\t200\t250\t.\t-\t.\tID=t2;Parent=g2\n\
+         chr1\tsrc\texon\t200\t250\t.\t-\t.\tParent=t2\n";
     let mut cur = Cursor::new(raw_gff.as_bytes());
     let trs = parse_gff3_from(&mut cur, "mem").unwrap();
-    assert_eq!(trs.len(), 1);
-    assert_eq!(trs[0].span, (1, 100));
-    assert_eq!(trs[0].introns, vec![(31, 59)]);
+    assert_eq!(trs.len(), 3);
+    assert_eq!(trs[0].span, (1, 150));
+    assert_eq!(trs[0].introns, vec![(31, 59), (101, 119)]);
 
-    let recs = build_output_records(&trs);
-    assert_eq!(recs.len(), 2);
     let mut buf = Vec::new();
-    write_gff3_to(&mut buf, &recs, &[("chr1".to_owned(), 100)], "mem").unwrap();
-    let mut back_cur = Cursor::new(buf.as_slice());
-    let mem_back = parse_gff3_from(&mut back_cur, "mem").unwrap();
-    assert_eq!(mem_back[0].introns, vec![(31, 59)]);
+    write_bed_to(&mut buf, &trs, "mem").unwrap();
+    let bed_text = String::from_utf8(buf).unwrap();
+    let expected = "chr1\t30\t59\tg1,1\n\
+                    chr1\t100\t119\tg1,2\n";
+    assert_eq!(bed_text, expected);
 
-    let out_gz = temp_path("roundtrip.surfboard.gff3.gz");
-    write_gff3(&out_gz, &recs, &[("chr1".to_owned(), 100)]).unwrap();
-    let back = parse_gff3(&out_gz).unwrap();
+    let out_gz = temp_path("roundtrip.surf.bed.gz");
+    write_bed(&out_gz, &trs).unwrap();
+    let mut reader = TextReader::open(&out_gz).unwrap();
+    let mut back = String::new();
+    let mut line = String::new();
+    while reader.reader().read_line(&mut line).unwrap() > 0 {
+        back.push_str(&line);
+        line.clear();
+    }
+    reader.finish().unwrap();
     let _ = std::fs::remove_file(&out_gz);
-    assert_eq!(back.len(), 1);
-    assert_eq!(back[0].span, (1, 100));
-    assert_eq!(back[0].introns, vec![(31, 59)]);
+    assert_eq!(back, expected);
 }
 
 #[test]
