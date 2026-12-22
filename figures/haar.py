@@ -14,8 +14,7 @@ for _code, _value in zip(b"ACGTacgt", (0, 1, 2, 3, 0, 1, 2, 3), strict=True):
     LUT[_code] = _value
 COMPLEMENT = np.array([3, 2, 1, 0, 4], np.uint8)
 
-HAAR_HALF_WIDTHS: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
-ORTHO_HAAR_HALF_WIDTHS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
+HAAR_HALF_WIDTHS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
 INDEP_MAPS: tuple[int, int, int] = (0, 2, 4)
 ORTHO_HAAR_OPS = np.array(
     [
@@ -339,7 +338,6 @@ __all__ = [
     "LUT",
     "MAPPINGS",
     "ORTHO_HAAR_FEAT_DIM",
-    "ORTHO_HAAR_HALF_WIDTHS",
     "ORTHO_HAAR_WAVELET_SPECS",
     "ROOTS",
     "_motif_mask",

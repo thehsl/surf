@@ -1,8 +1,7 @@
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::ops::{Add, Sub};
 
-pub const HAAR_HALF_WIDTHS: &[usize] = &[1, 2, 4, 8, 16, 32];
-pub const SITE_HAAR_HALF_WIDTHS: &[usize] = &[1, 2, 4, 8, 16, 32, 64];
+pub const HAAR_HALF_WIDTHS: &[usize] = &[1, 2, 4, 8, 16, 32, 64];
 pub const INDEP_MAPS: [usize; 3] = [0, 2, 4];
 pub const SITE_FEAT_DIM: usize = 48;
 

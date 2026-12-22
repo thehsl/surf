@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "figures"))
 
 import haar
 
-TEST_HALF_WIDTHS: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
+TEST_HALF_WIDTHS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
 TEST_SEQ = "ATGGCCGAATTCCGTACGTAACGTNNTTGGCCAAGTACGTACGTACGTTTAGGCTAACCGGTT" * 3
 TOL = 1e-14
 SCALOGRAM_TOL = 1e-5

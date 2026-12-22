@@ -17,8 +17,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from haar import (
     COMPLEMENT,
+    HAAR_HALF_WIDTHS,
     LUT,
-    ORTHO_HAAR_HALF_WIDTHS,
     ORTHO_HAAR_WAVELET_SPECS,
     _motif_mask,
     extract_ortho_haar_features,
@@ -286,7 +286,7 @@ def compute_loading_rows(
             w2 = corr**2
             w2 /= float(np.sum(w2))
             ld_label = f"LD{ld_idx + 1}"
-            for h in ORTHO_HAAR_HALF_WIDTHS:
+            for h in HAAR_HALF_WIDTHS:
                 rows.append(
                     {
                         "species": key,
@@ -359,7 +359,7 @@ def plot_loadings(
     bar_w = 0.175
     offsets = (np.arange(n_sp) - (n_sp - 1) / 2.0) * bar_w
 
-    scale_cats = [str(h) for h in ORTHO_HAAR_HALF_WIDTHS]
+    scale_cats = [str(h) for h in HAAR_HALF_WIDTHS]
     x_scale = np.arange(len(scale_cats), dtype=np.float64)
 
     ld_labels = ("LD1", "LD2")
@@ -413,7 +413,7 @@ def plot_loadings(
 
         if row_idx == len(ld_labels) - 1:
             ax.set_xticklabels(
-                [str(2 * h) for h in ORTHO_HAAR_HALF_WIDTHS],
+                [str(2 * h) for h in HAAR_HALF_WIDTHS],
                 fontsize=10.0,
                 color="#000000",
             )

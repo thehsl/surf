@@ -7,7 +7,7 @@ use surf::eval::{evaluate_splicing, format_eval_report};
 use surf::gff3::{Span, Transcript, merge, parse_attributes, parse_gff3_from};
 use surf::haar::{
     Complex64, HAAR_HALF_WIDTHS, HaarComponent, HaarIndex, HaarMode, INDEP_MAPS, MAPPINGS,
-    SITE_FEAT_DIM, SITE_HAAR_HALF_WIDTHS, haar_dwt_scalogram,
+    SITE_FEAT_DIM, haar_dwt_scalogram,
 };
 use surf::io::{TextReader, TextWriter};
 use surf::length::{N_LEN_BINS, bin_range, len_to_bin};
@@ -120,8 +120,7 @@ fn test_length_bins_and_haar_masking() {
         assert_eq!(len_to_bin(hi), b);
     }
 
-    assert_eq!(HAAR_HALF_WIDTHS, &[1, 2, 4, 8, 16, 32]);
-    assert_eq!(SITE_HAAR_HALF_WIDTHS, &[1, 2, 4, 8, 16, 32, 64]);
+    assert_eq!(HAAR_HALF_WIDTHS, &[1, 2, 4, 8, 16, 32, 64]);
     assert_eq!(SITE_FEAT_DIM, 48);
 
     let all_n = vec![4u8; 100];

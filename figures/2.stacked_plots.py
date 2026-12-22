@@ -82,7 +82,7 @@ COMPONENT_STYLES: dict[str, tuple[str, float, float, str]] = {
 }
 CONTROL_REPLICATES = 2
 ABS_RADIUS = 300
-PERIODS: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 32.0, 64.0)
+PERIODS: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0)
 MAPPINGS: dict[str, NDArray[np.complex64]] = {
     "0": np.array(
         [1.0j, -1.0j, -1.0, 1.0, 0.0j],
