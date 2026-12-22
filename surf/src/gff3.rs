@@ -5,7 +5,7 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use crate::io::TextReader;
-use crate::seq::{Strand, to_tx_interval};
+use crate::seq::{Strand, orient_interval};
 
 pub type Span = (i64, i64);
 
@@ -34,15 +34,14 @@ impl Transcript {
 
     pub fn orient(&self, tx_len: i64) -> Option<OrientedTx<'_>> {
         let strand = self.strand_enum()?;
-        let sc = strand.code();
-        let span = to_tx_interval(self.span.0, self.span.1 - self.span.0 + 1, sc, tx_len);
+        let span = orient_interval(self.span.0, self.span.1, strand, tx_len);
         if span.1 < span.0 {
             return None;
         }
         let mut introns: Vec<Span> = self
             .introns
             .iter()
-            .map(|&(a, b)| to_tx_interval(a, b - a + 1, sc, tx_len))
+            .map(|&(a, b)| orient_interval(a, b, strand, tx_len))
             .filter(|&(a, b)| a > span.0 && b < span.1 && b >= a + 3)
             .collect();
         introns.sort_unstable();
@@ -73,30 +72,24 @@ pub fn merge(spans: &[Span]) -> Vec<Span> {
     out
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-pub fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    if !bytes.contains(&b'%') {
+fn percent_decode(input: &str) -> String {
+    let b = input.as_bytes();
+    if !b.contains(&b'%') {
         return input.to_owned();
     }
-    let (mut out, mut i) = (Vec::with_capacity(bytes.len()), 0);
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (
+                (b[i + 1] as char).to_digit(16),
+                (b[i + 2] as char).to_digit(16),
+            )
         {
-            out.push((hi << 4) | lo);
+            out.push(((h << 4) | l) as u8);
             i += 3;
         } else {
-            out.push(bytes[i]);
+            out.push(b[i]);
             i += 1;
         }
     }
@@ -106,13 +99,11 @@ pub fn percent_decode(input: &str) -> String {
 pub fn parse_attributes(text: &str) -> HashMap<String, String> {
     let mut attrs = HashMap::new();
     for item in text.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        let Some((k_raw, v_raw)) = item.split_once('=') else {
+        let Some((k, v)) = item.split_once('=') else {
             continue;
         };
-        let k = k_raw.trim();
-        let norm = if k != "ID"
-            && k != "Parent"
-            && k.ends_with("ID")
+        let k = k.trim();
+        let norm = if k.ends_with("ID")
             && k.len() > 2
             && k[..k.len() - 2].bytes().all(|b| b.is_ascii_digit())
         {
@@ -120,12 +111,13 @@ pub fn parse_attributes(text: &str) -> HashMap<String, String> {
         } else {
             k
         };
-        attrs.insert(norm.to_owned(), percent_decode(v_raw.trim()));
+        attrs.insert(norm.to_owned(), percent_decode(v.trim()));
     }
     attrs
 }
 
-struct RawTranscript {
+#[derive(Default)]
+struct RawTx {
     seqid: String,
     strand: String,
     gid: String,
@@ -136,162 +128,162 @@ struct RawTranscript {
     intron: Vec<Span>,
 }
 
-fn exons_to_introns(spans: &[Span]) -> Vec<Span> {
-    spans
-        .windows(2)
-        .filter_map(|w| {
-            let iv = (w[0].1 + 1, w[1].0 - 1);
-            (iv.1 >= iv.0).then_some(iv)
-        })
-        .collect()
-}
-
 pub fn parse_gff3_from<R: BufRead + ?Sized>(
-    reader: &mut R,
-    source: &str,
+    r: &mut R,
+    src: &str,
 ) -> Result<Vec<Transcript>, String> {
-    let mut genes: HashMap<String, (String, String)> = HashMap::new();
-    let mut tx_idx: HashMap<String, usize> = HashMap::new();
-    let mut raw_txs: Vec<RawTranscript> = Vec::new();
-    let mut children: Vec<(Vec<String>, String, String, String, i64, i64)> = Vec::new();
+    type Meta = (String, String, String, Option<Span>);
+    let (mut meta, mut tx_idx): (HashMap<String, Meta>, HashMap<String, usize>) =
+        Default::default();
+    let (mut raw_txs, mut children) = (Vec::new(), Vec::new());
 
     let (mut line, mut lno) = (String::new(), 0usize);
-    loop {
-        line.clear();
-        if reader
-            .read_line(&mut line)
-            .map_err(|e| format!("{source}: read error: {e}"))?
-            == 0
-        {
-            break;
-        }
+    while r.read_line(&mut line).map_err(|e| format!("{src}: {e}"))? > 0 {
         lno += 1;
         let s = line.trim_end_matches(&['\r', '\n'][..]);
-        if s.is_empty() || s.starts_with('#') {
-            continue;
-        }
-        let cols: Vec<&str> = s.split('\t').collect();
-        if cols.len() != 9 {
-            println!("{source}:{lno}: malformed GFF3 line");
-            continue;
-        }
-        let (seqid, feat, strand) = (cols[0], cols[2], cols[6]);
-        let (Ok(start), Ok(end)) = (cols[3].parse::<i64>(), cols[4].parse::<i64>()) else {
-            println!("{source}:{lno}: malformed coordinates");
-            continue;
+        let next = || {
+            if s.is_empty() || s.starts_with('#') {
+                return None;
+            }
+            let cols: Vec<&str> = s.split('\t').collect();
+            if cols.len() != 9 {
+                println!("{src}:{lno}: malformed GFF3 line");
+                return None;
+            }
+            let (Ok(start), Ok(end)) = (cols[3].parse::<i64>(), cols[4].parse::<i64>()) else {
+                println!("{src}:{lno}: malformed coordinates");
+                return None;
+            };
+            if start > end {
+                println!("{src}:{lno}: start exceeds end");
+                return None;
+            }
+            Some((
+                cols[0],
+                cols[2],
+                cols[6],
+                (start, end),
+                parse_attributes(cols[8]),
+            ))
         };
-        if start > end {
-            println!("{source}:{lno}: start exceeds end");
-            continue;
-        }
-        let attrs = parse_attributes(cols[8]);
-
-        if feat == "gene" {
-            if let Some(gid) = attrs
-                .get("ID")
-                .or_else(|| attrs.get("Name"))
-                .filter(|v| !v.is_empty())
-            {
-                genes.insert(gid.clone(), (seqid.to_owned(), strand.to_owned()));
+        if let Some((seqid, feat, strand, iv, attrs)) = next() {
+            let get = |k| attrs.get(k).filter(|v| !v.is_empty());
+            match feat {
+                "gene" => {
+                    if let Some(gid) = get("ID").or_else(|| get("Name")) {
+                        meta.insert(
+                            gid.clone(),
+                            (seqid.into(), strand.into(), gid.clone(), None),
+                        );
+                    }
+                }
+                "mRNA" | "transcript" => {
+                    if let Some(tid) = get("ID") {
+                        let gid = get("Parent").unwrap_or(tid);
+                        let tr = RawTx {
+                            seqid: seqid.into(),
+                            strand: strand.into(),
+                            gid: gid.clone(),
+                            tid: tid.clone(),
+                            tx_span: Some(iv),
+                            ..Default::default()
+                        };
+                        if let Some(&idx) = tx_idx.get(tid) {
+                            raw_txs[idx] = tr;
+                        } else {
+                            tx_idx.insert(tid.clone(), raw_txs.len());
+                            raw_txs.push(tr);
+                        }
+                        meta.entry(gid.clone())
+                            .or_insert_with(|| (seqid.into(), strand.into(), gid.clone(), None));
+                    } else {
+                        println!("{src}:{lno}: transcript without ID");
+                    }
+                }
+                "exon" | "CDS" | "intron" => {
+                    if let Some(parent) = get("Parent") {
+                        children.push((
+                            parent.clone(),
+                            feat.as_bytes()[0],
+                            seqid.to_owned(),
+                            strand.to_owned(),
+                            iv,
+                        ));
+                    } else {
+                        println!("{src}:{lno}: {feat} without Parent");
+                    }
+                }
+                _ => {
+                    if let Some(id) = get("ID") {
+                        let gid = get("Parent")
+                            .and_then(|v| v.split(',').next())
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or(id);
+                        meta.insert(
+                            id.clone(),
+                            (seqid.into(), strand.into(), gid.into(), Some(iv)),
+                        );
+                    }
+                }
             }
-        } else if matches!(feat, "mRNA" | "transcript") {
-            let Some(tid) = attrs.get("ID").filter(|v| !v.is_empty()) else {
-                println!("{source}:{lno}: transcript without ID");
-                continue;
-            };
-            let gid = attrs.get("Parent").filter(|v| !v.is_empty()).unwrap_or(tid);
-            let tr = RawTranscript {
-                seqid: seqid.to_owned(),
-                strand: strand.to_owned(),
-                gid: gid.clone(),
-                tid: tid.clone(),
-                tx_span: Some((start, end)),
-                exon: Vec::new(),
-                cds: Vec::new(),
-                intron: Vec::new(),
-            };
-            if let Some(&idx) = tx_idx.get(tid) {
-                raw_txs[idx] = tr;
-            } else {
-                tx_idx.insert(tid.clone(), raw_txs.len());
-                raw_txs.push(tr);
-            }
-            genes
-                .entry(gid.clone())
-                .or_insert_with(|| (seqid.to_owned(), strand.to_owned()));
-        } else if matches!(feat, "exon" | "CDS" | "intron") {
-            let Some(parent) = attrs.get("Parent").filter(|v| !v.is_empty()) else {
-                println!("{source}:{lno}: {feat} without Parent");
-                continue;
-            };
-            children.push((
-                parent.split(',').map(str::to_owned).collect(),
-                feat.to_owned(),
-                seqid.to_owned(),
-                strand.to_owned(),
-                start,
-                end,
-            ));
         }
+        line.clear();
     }
 
-    for (parents, feat, seqid, strand, start, end) in children {
-        for p in parents {
-            let idx = *tx_idx.entry(p.clone()).or_insert_with(|| {
-                let g = genes
-                    .entry(p.clone())
-                    .or_insert_with(|| (seqid.clone(), strand.clone()))
-                    .clone();
-                raw_txs.push(RawTranscript {
-                    seqid: g.0,
-                    strand: g.1,
-                    gid: p.clone(),
-                    tid: p,
-                    tx_span: None,
-                    exon: Vec::new(),
-                    cds: Vec::new(),
-                    intron: Vec::new(),
+    for (parents, kind, seqid, strand, iv) in children {
+        for p in parents.split(',') {
+            let idx = *tx_idx.entry(p.to_owned()).or_insert_with(|| {
+                let (s, st, g, sp) = meta
+                    .get(p)
+                    .cloned()
+                    .unwrap_or_else(|| (seqid.clone(), strand.clone(), p.to_owned(), None));
+                raw_txs.push(RawTx {
+                    seqid: s,
+                    strand: st,
+                    gid: g,
+                    tid: p.to_owned(),
+                    tx_span: sp,
+                    ..Default::default()
                 });
                 raw_txs.len() - 1
             });
-            match feat.as_str() {
-                "exon" => raw_txs[idx].exon.push((start, end)),
-                "CDS" => raw_txs[idx].cds.push((start, end)),
-                "intron" => raw_txs[idx].intron.push((start, end)),
-                _ => {}
+            match kind {
+                b'e' => raw_txs[idx].exon.push(iv),
+                b'C' => raw_txs[idx].cds.push(iv),
+                _ => raw_txs[idx].intron.push(iv),
             }
         }
     }
 
+    let to_introns = |sp: &[Span]| -> Vec<Span> {
+        sp.windows(2)
+            .filter_map(|w| (w[1].0 > w[0].1 + 1).then_some((w[0].1 + 1, w[1].0 - 1)))
+            .collect()
+    };
     Ok(raw_txs
         .into_par_iter()
         .filter_map(|raw| {
-            let exon = merge(&raw.exon);
-            let cds = merge(&raw.cds);
-            let intron = merge(&raw.intron);
-            let span = if !exon.is_empty() {
+            let (exon, cds, intron) = (merge(&raw.exon), merge(&raw.cds), merge(&raw.intron));
+            let mut span = if !exon.is_empty() {
                 (exon[0].0, exon.last().unwrap().1)
             } else if !cds.is_empty() {
                 (cds[0].0, cds.last().unwrap().1)
-            } else if let Some((mut lo, mut hi)) = raw.tx_span {
-                if let Some(&(ilo, _)) = intron.first() {
-                    lo = lo.min(ilo - 1);
-                }
-                if let Some(&(_, ihi)) = intron.last() {
-                    hi = hi.max(ihi + 1);
-                }
-                (lo, hi)
+            } else if let Some(sp) = raw.tx_span {
+                sp
             } else if !intron.is_empty() {
                 (intron[0].0 - 1, intron.last().unwrap().1 + 1)
             } else {
                 return None;
             };
+            if let (Some(&(ilo, _)), Some(&(_, ihi))) = (intron.first(), intron.last()) {
+                span = (span.0.min(ilo - 1), span.1.max(ihi + 1));
+            }
             let introns = if !intron.is_empty() {
                 intron
             } else if !exon.is_empty() {
-                exons_to_introns(&exon)
+                to_introns(&exon)
             } else {
-                exons_to_introns(&cds)
+                to_introns(&cds)
             };
             Some(Transcript {
                 seqid: raw.seqid,
@@ -307,11 +299,8 @@ pub fn parse_gff3_from<R: BufRead + ?Sized>(
 
 pub fn parse_gff3(path: &Path) -> Result<Vec<Transcript>, String> {
     let label = path.display().to_string();
-    let mut reader =
-        TextReader::open(path).map_err(|e| format!("{label}: failed to open GFF3: {e}"))?;
-    let txs = parse_gff3_from(reader.reader(), &label)?;
-    reader
-        .finish()
-        .map_err(|e| format!("{label}: reader error: {e}"))?;
+    let mut r = TextReader::open(path).map_err(|e| format!("{label}: {e}"))?;
+    let txs = parse_gff3_from(r.reader(), &label)?;
+    r.finish().map_err(|e| format!("{label}: {e}"))?;
     Ok(txs)
 }

@@ -1,14 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::AddAssign;
 
 use rayon::prelude::*;
 
 use crate::gff3::{Span, Transcript};
 use crate::seq::Strand;
 
-type TxEvalParts = (HashSet<i64>, HashSet<i64>, HashSet<Span>, Vec<Span>);
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 pub struct MetricRow {
     pub tp: usize,
     pub fp: usize,
@@ -42,7 +41,9 @@ impl MetricRow {
             2.0 * p * r / (p + r)
         }
     }
+}
 
+impl AddAssign for MetricRow {
     fn add_assign(&mut self, rhs: Self) {
         self.tp += rhs.tp;
         self.fp += rhs.fp;
@@ -50,6 +51,7 @@ impl MetricRow {
     }
 }
 
+#[derive(Default)]
 pub struct EvalReport {
     pub n_genes: usize,
     pub ss5: MetricRow,
@@ -90,7 +92,7 @@ impl fmt::Display for EvalReport {
     }
 }
 
-fn tally_set<T: Eq + std::hash::Hash>(truth: &HashSet<T>, pred: &HashSet<T>) -> MetricRow {
+fn tally<T: Eq + std::hash::Hash>(truth: &HashSet<T>, pred: &HashSet<T>) -> MetricRow {
     let tp = pred.iter().filter(|x| truth.contains(*x)).count();
     MetricRow {
         tp,
@@ -99,99 +101,57 @@ fn tally_set<T: Eq + std::hash::Hash>(truth: &HashSet<T>, pred: &HashSet<T>) -> 
     }
 }
 
-fn extract_tx_parts(tr: &Transcript) -> TxEvalParts {
+fn tx_parts(tr: &Transcript) -> (HashSet<i64>, HashSet<i64>, HashSet<Span>, Vec<Span>) {
     let mut ivs = tr.introns.clone();
     ivs.sort_unstable();
     let plus = tr.strand_enum() == Some(Strand::Plus);
-    let (mut d_set, mut a_set, mut i_set) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut d, mut a, mut i) = (HashSet::new(), HashSet::new(), HashSet::new());
     for &iv in &ivs {
         if iv.1 >= iv.0 {
-            i_set.insert(iv);
-            if plus {
-                d_set.insert(iv.0);
-                a_set.insert(iv.1);
-            } else {
-                d_set.insert(iv.1);
-                a_set.insert(iv.0);
-            }
+            i.insert(iv);
+            let (dp, ap) = if plus { iv } else { (iv.1, iv.0) };
+            d.insert(dp);
+            a.insert(ap);
         }
     }
-    (d_set, a_set, i_set, ivs)
+    (d, a, i, ivs)
 }
 
 pub fn evaluate_splicing(truth: &[Transcript], pred: &[Transcript]) -> EvalReport {
     let by_tid: HashMap<&str, &Transcript> = pred.iter().map(|t| (t.tid.as_str(), t)).collect();
-    let (n_genes, ss5, ss3, intron, chain) = truth
+    let mut rep = truth
         .par_iter()
-        .fold(
-            || {
-                (
-                    0usize,
-                    MetricRow::default(),
-                    MetricRow::default(),
-                    MetricRow::default(),
-                    MetricRow::default(),
-                )
-            },
-            |(mut ng, mut s5, mut s3, mut intr, mut ch), t| {
-                let Some(&p) = by_tid.get(t.tid.as_str()) else {
-                    return (ng, s5, s3, intr, ch);
-                };
-                ng += 1;
-                let (td, ta, ti, tc) = extract_tx_parts(t);
-                let (pd, pa, pi, pc) = extract_tx_parts(p);
-                s5.add_assign(tally_set(&td, &pd));
-                s3.add_assign(tally_set(&ta, &pa));
-                intr.add_assign(tally_set(&ti, &pi));
-                if !tc.is_empty() || !pc.is_empty() {
-                    if tc == pc {
-                        ch.tp += 1;
-                    } else {
-                        if !pc.is_empty() {
-                            ch.fp += 1;
-                        }
-                        if !tc.is_empty() {
-                            ch.fn_ += 1;
-                        }
-                    }
+        .fold(EvalReport::default, |mut acc, t| {
+            let Some(&p) = by_tid.get(t.tid.as_str()) else {
+                return acc;
+            };
+            acc.n_genes += 1;
+            let ((td, ta, ti, tc), (pd, pa, pi, pc)) = (tx_parts(t), tx_parts(p));
+            acc.ss5 += tally(&td, &pd);
+            acc.ss3 += tally(&ta, &pa);
+            acc.intron += tally(&ti, &pi);
+            if !tc.is_empty() || !pc.is_empty() {
+                if tc == pc {
+                    acc.chain.tp += 1;
+                } else {
+                    acc.chain.fp += usize::from(!pc.is_empty());
+                    acc.chain.fn_ += usize::from(!tc.is_empty());
                 }
-                (ng, s5, s3, intr, ch)
-            },
-        )
-        .reduce(
-            || {
-                (
-                    0usize,
-                    MetricRow::default(),
-                    MetricRow::default(),
-                    MetricRow::default(),
-                    MetricRow::default(),
-                )
-            },
-            |(ng1, mut s5a, mut s3a, mut ia, mut ca), (ng2, s5b, s3b, ib, cb)| {
-                s5a.add_assign(s5b);
-                s3a.add_assign(s3b);
-                ia.add_assign(ib);
-                ca.add_assign(cb);
-                (ng1 + ng2, s5a, s3a, ia, ca)
-            },
-        );
-
-    let ss_all = MetricRow {
-        tp: ss5.tp + ss3.tp,
-        fp: ss5.fp + ss3.fp,
-        fn_: ss5.fn_ + ss3.fn_,
+            }
+            acc
+        })
+        .reduce(EvalReport::default, |mut a, b| {
+            a.n_genes += b.n_genes;
+            a.ss5 += b.ss5;
+            a.ss3 += b.ss3;
+            a.intron += b.intron;
+            a.chain += b.chain;
+            a
+        });
+    rep.ss_all = MetricRow {
+        tp: rep.ss5.tp + rep.ss3.tp,
+        fp: rep.ss5.fp + rep.ss3.fp,
+        fn_: rep.ss5.fn_ + rep.ss3.fn_,
     };
-    EvalReport {
-        n_genes,
-        ss5,
-        ss3,
-        ss_all,
-        intron,
-        chain,
-    }
-}
-
-pub fn format_eval_report(report: &EvalReport) -> String {
-    report.to_string().trim_end().to_owned()
+    rep
 }
