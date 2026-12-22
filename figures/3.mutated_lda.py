@@ -16,12 +16,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 from haar import (
     COMPLEMENT,
-    HAAR_HALF_WIDTHS,
     LUT,
-    MAPPINGS,
+    ORTHO_HAAR_FEAT_DIM,
     _motif_mask,
-    build_haar_dwt_approx,
-    build_haar_dwt_detail,
+    extract_ortho_haar_features,
     open_text,
     read_fasta,
 )
@@ -35,10 +33,7 @@ plt.rcParams["svg.fonttype"] = "none"
 SEED = 0
 MAX_SAMPLES = 100
 FIT_SAMPLES = 5000
-INDEP_MAPS = (0, 2, 4)
-BATCH_SIZE = 50_000
-SINGLE_FEAT_DIM = 2 * len(HAAR_HALF_WIDTHS) * 6
-FEAT_DIM = 2 * SINGLE_FEAT_DIM
+FEAT_DIM = ORTHO_HAAR_FEAT_DIM
 
 DATASETS: tuple[tuple[str, str, str, str], ...] = (
     (
@@ -181,47 +176,6 @@ def shuffle_intron_interiors(
     return mut
 
 
-def extract_features(
-    seq: np.ndarray,
-    positions: np.ndarray,
-    pair_offsets: tuple[int, int] = (0, 1),
-) -> np.ndarray:
-    d = FEAT_DIM
-    if len(positions) == 0:
-        return np.empty((0, d), dtype=np.float32)
-
-    kernels = [
-        k
-        for h in HAAR_HALF_WIDTHS
-        for k in (build_haar_dwt_detail(h), build_haar_dwt_approx(h))
-    ]
-    radii = [len(k) // 2 for k in kernels]
-    maps3 = MAPPINGS[:, INDEP_MAPS]
-
-    pad = max(radii) + max(abs(pair_offsets[0]), abs(pair_offsets[1])) + 1
-    padded = np.pad(seq, pad, mode="constant", constant_values=4)
-    n = len(positions)
-    out = np.empty((n, d), dtype=np.float32)
-
-    for p_idx, p_off in enumerate(pair_offsets):
-        col_off = p_idx * SINGLE_FEAT_DIM
-        mask_rel = (pair_offsets[0] - p_off, pair_offsets[1] - p_off)
-        for ki, (k, r) in enumerate(zip(kernels, radii, strict=True)):
-            off = np.arange(-r, r + 1, dtype=np.int64)
-            is_dinuc = (off == mask_rel[0]) | (off == mask_rel[1])
-            base = col_off + ki * 6
-            for start in range(0, n, BATCH_SIZE):
-                end = min(n, start + BATCH_SIZE)
-                c = positions[start:end] + p_off + pad
-                win = padded[c[:, None] + off[None, :]].copy()
-                win[:, is_dinuc] = 4
-                resp = np.tensordot(maps3[win], k, axes=([1], [0]))
-                out[start:end, base : base + 3] = resp.real.astype(np.float32)
-                out[start:end, base + 3 : base + 6] = resp.imag.astype(np.float32)
-
-    return out
-
-
 def split_fit_eval(
     n: int,
     rng: np.random.Generator,
@@ -304,7 +258,7 @@ def load_shuffled_4class_dataset(
     def append_class(
         items: list[tuple[str, int, np.ndarray]],
         cls_id: int,
-        pair_offsets: tuple[int, int],
+        dinuc_shift: int,
     ) -> None:
         total = sum(len(c) for _, _, c in items)
         if total == 0:
@@ -327,8 +281,8 @@ def load_shuffled_4class_dataset(
                     m = m_ct & (sel_s == s_idx)
                     if m.any():
                         parts.append(
-                            extract_features(
-                                strand_seqs[(contig, s_idx)], sel_c[m], pair_offsets
+                            extract_ortho_haar_features(
+                                strand_seqs[(contig, s_idx)], sel_c[m] + dinuc_shift
                             )
                         )
             return (
@@ -346,10 +300,9 @@ def load_shuffled_4class_dataset(
             x_eval_parts.append(xe)
             y_eval_parts.append(np.full(len(xe), cls_id, dtype=np.int8))
 
-    for name, _motif, _off, pos_cls_id, neg_cls_id in SITE_SPECS:
-        pair_offsets = (0, 1) if name == "GT" else (-1, 0)
-        append_class(pos_items[name], pos_cls_id, pair_offsets)
-        append_class(neg_items[name], neg_cls_id, pair_offsets)
+    for name, _motif, off, pos_cls_id, neg_cls_id in SITE_SPECS:
+        append_class(pos_items[name], pos_cls_id, -off)
+        append_class(neg_items[name], neg_cls_id, -off)
 
     return (
         np.concatenate(x_fit_parts, axis=0),

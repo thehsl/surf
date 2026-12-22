@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import math
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from itertools import pairwise
@@ -19,26 +18,23 @@ plt.rcParams["svg.fonttype"] = "none"
 import numpy as np
 from haar import (
     COMPLEMENT,
-    HAAR_HALF_WIDTHS,
     LUT,
-    MAPPINGS,
+    ORTHO_HAAR_FEAT_DIM,
     _motif_mask,
+    extract_ortho_haar_features,
     open_text,
 )
 from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
-from numba import njit
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.preprocessing import StandardScaler
 
 SEED = 0
 MAX_SAMPLES = 100
 FIT_SAMPLES = 5000
-INDEP_MAPS = (0, 2, 4)
 EXTRA_HALF_WIDTH = 8192
-ALL_HALF_WIDTHS: tuple[int, ...] = (*HAAR_HALF_WIDTHS, EXTRA_HALF_WIDTH)
-BASE_FEAT_DIM = 2 * len(HAAR_HALF_WIDTHS) * 6
-EXT_FEAT_DIM = 2 * len(ALL_HALF_WIDTHS) * 6
+BASE_FEAT_DIM = ORTHO_HAAR_FEAT_DIM
+EXT_FEAT_DIM = ORTHO_HAAR_FEAT_DIM + 6
 
 DATASETS: tuple[tuple[str, str, str, str], ...] = (
     (
@@ -162,105 +158,6 @@ def build_tx_masks(
     return pos_masks, gene_masks
 
 
-@njit
-def _count_interval(
-    seq: np.ndarray,
-    lo: int,
-    hi: int,
-    m0: int,
-    m1: int,
-    counts: np.ndarray,
-) -> None:
-    n = seq.shape[0]
-    counts[0] = 0.0
-    counts[1] = 0.0
-    counts[2] = 0.0
-    counts[3] = 0.0
-    a = max(lo, 0)
-    b = min(hi, n)
-    for pos in range(a, b):
-        if pos == m0 or pos == m1:
-            continue
-        code = seq[pos]
-        if code < 4:
-            counts[code] += 1.0
-
-
-@njit
-def _extract_single_base_features(
-    seq: np.ndarray,
-    positions: np.ndarray,
-    half_widths: np.ndarray,
-    mask_off0: int,
-    mask_off1: int,
-    maps_re: np.ndarray,
-    maps_im: np.ndarray,
-) -> np.ndarray:
-    n = positions.shape[0]
-    n_scales = half_widths.shape[0]
-    out = np.empty((n, n_scales * 12), dtype=np.float32)
-    rl = np.empty(4, dtype=np.float64)
-    rr = np.empty(4, dtype=np.float64)
-    il = np.empty(4, dtype=np.float64)
-    ir = np.empty(4, dtype=np.float64)
-
-    for i in range(n):
-        c = positions[i]
-        m0 = c + mask_off0
-        m1 = c + mask_off1
-        for si in range(n_scales):
-            h = half_widths[si]
-            q = max(h // 2, 1)
-            val = 1.0 / math.sqrt(4.0 * h)
-            _count_interval(seq, c - h, c, m0, m1, rl)
-            _count_interval(seq, c, c + h, m0, m1, rr)
-            _count_interval(seq, c - h + q, c + q, m0, m1, il)
-            _count_interval(seq, c + q, c + h + q, m0, m1, ir)
-            base = si * 12
-            for mi in range(3):
-                det_re = 0.0
-                det_im = 0.0
-                app_re = 0.0
-                app_im = 0.0
-                for b in range(4):
-                    dr = val * (rl[b] - rr[b])
-                    di = val * (il[b] - ir[b])
-                    ar = val * (rl[b] + rr[b])
-                    ai = val * (il[b] + ir[b])
-                    mr = maps_re[b, mi]
-                    mim = maps_im[b, mi]
-                    det_re += mr * dr - mim * di
-                    det_im += mr * di + mim * dr
-                    app_re += mr * ar - mim * ai
-                    app_im += mr * ai + mim * ar
-                out[i, base + mi] = det_re
-                out[i, base + 3 + mi] = det_im
-                out[i, base + 6 + mi] = app_re
-                out[i, base + 9 + mi] = app_im
-    return out
-
-
-def extract_features(
-    seq: np.ndarray,
-    positions: np.ndarray,
-    mask_offsets: tuple[int, int] = (0, 1),
-    half_widths: Sequence[int] = ALL_HALF_WIDTHS,
-) -> np.ndarray:
-    d = len(half_widths) * 12
-    if len(positions) == 0:
-        return np.empty((0, d), dtype=np.float32)
-    maps3 = MAPPINGS[:4, INDEP_MAPS]
-    return _extract_single_base_features(
-        seq,
-        np.asarray(positions, dtype=np.int64),
-        np.asarray(half_widths, dtype=np.int64),
-        mask_offsets[0],
-        mask_offsets[1],
-        np.ascontiguousarray(maps3.real, dtype=np.float64),
-        np.ascontiguousarray(maps3.imag, dtype=np.float64),
-    )
-
-
 class Reservoir:
     def __init__(self, capacity: int, feat_dim: int) -> None:
         self.capacity = capacity
@@ -271,7 +168,7 @@ class Reservoir:
         self,
         tx: np.ndarray,
         centers: np.ndarray,
-        mask_offsets: tuple[int, int],
+        dinuc_shift: int,
         rng: np.random.Generator,
     ) -> None:
         m = len(centers)
@@ -292,7 +189,11 @@ class Reservoir:
                 pick_idx = np.arange(m, dtype=np.int64)
             pick_keys = u[pick_idx]
 
-        new_feats = extract_features(tx, centers[pick_idx], mask_offsets)
+        new_feats = extract_ortho_haar_features(
+            tx,
+            np.asarray(centers[pick_idx], dtype=np.int64) + dinuc_shift,
+            extra_half_width=EXTRA_HALF_WIDTH,
+        )
         all_keys = np.concatenate((self.keys, pick_keys))
         all_feats = np.concatenate((self.feats, new_feats), axis=0)
         order = np.argsort(all_keys)[: self.capacity]
@@ -315,7 +216,7 @@ def load_4class_dataset(
             center_offset,
             pos_id,
             neg_id,
-            (0, 1) if name == "GT" else (-1, 0),
+            -center_offset,
         )
         for name, motif, center_offset, pos_id, neg_id in SITE_SPECS
     }
@@ -337,7 +238,7 @@ def load_4class_dataset(
             center_offset,
             pos_id,
             neg_id,
-            mask_offsets,
+            dinuc_shift,
         ) in motif_tables.items():
             for s_idx, tx in enumerate(tx_seqs):
                 centers = (
@@ -346,9 +247,9 @@ def load_4class_dataset(
                 is_pos = pos_masks[name][s_idx][centers]
                 is_neg = gene_masks[s_idx][centers] & ~is_pos
                 if is_pos.any():
-                    reservoirs[pos_id].update(tx, centers[is_pos], mask_offsets, rng)
+                    reservoirs[pos_id].update(tx, centers[is_pos], dinuc_shift, rng)
                 if is_neg.any():
-                    reservoirs[neg_id].update(tx, centers[is_neg], mask_offsets, rng)
+                    reservoirs[neg_id].update(tx, centers[is_neg], dinuc_shift, rng)
 
     x_fit_parts: list[np.ndarray] = []
     y_fit_parts: list[np.ndarray] = []
@@ -475,8 +376,8 @@ def save_lda_figure(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output-72", type=Path, default=Path("lda_ss_72d"))
-    parser.add_argument("--output-84", type=Path, default=Path("lda_ss_84d"))
+    parser.add_argument("--output-48", type=Path, default=Path("lda_ss_48d"))
+    parser.add_argument("--output-54", type=Path, default=Path("lda_ss_54d"))
     parser.add_argument("--max-samples", type=int, default=MAX_SAMPLES)
     parser.add_argument("--fit-samples", type=int, default=FIT_SAMPLES)
     args = parser.parse_args()
@@ -492,8 +393,8 @@ def main() -> int:
         )
         species_data.append((key, x_fit, y_fit, x_eval, y_eval))
 
-    save_lda_figure(species_data, BASE_FEAT_DIM, args.output_72)
-    save_lda_figure(species_data, EXT_FEAT_DIM, args.output_84)
+    save_lda_figure(species_data, BASE_FEAT_DIM, args.output_48)
+    save_lda_figure(species_data, EXT_FEAT_DIM, args.output_54)
     return 0
 
 

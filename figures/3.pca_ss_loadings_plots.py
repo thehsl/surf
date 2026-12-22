@@ -17,12 +17,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 from haar import (
     COMPLEMENT,
-    HAAR_HALF_WIDTHS,
     LUT,
-    MAPPINGS,
+    ORTHO_HAAR_HALF_WIDTHS,
+    ORTHO_HAAR_WAVELET_SPECS,
     _motif_mask,
-    build_haar_dwt_approx,
-    build_haar_dwt_detail,
+    extract_ortho_haar_features,
     open_text,
     read_fasta,
 )
@@ -34,11 +33,6 @@ plt.rcParams["svg.fonttype"] = "none"
 
 SEED = 0
 FIT_SAMPLES = 5000
-INDEP_MAPS = (0, 2, 4)
-BATCH_SIZE = 50_000
-N_HAAR = len(HAAR_HALF_WIDTHS)
-SINGLE_FEAT_DIM = 2 * N_HAAR * 6
-FEAT_DIM = 2 * SINGLE_FEAT_DIM
 
 DATASETS: tuple[tuple[str, str, str, str, str], ...] = (
     (
@@ -151,47 +145,6 @@ def build_tx_masks(
     return pos_masks, gene_masks
 
 
-def extract_features(
-    seq: np.ndarray,
-    positions: np.ndarray,
-    pair_offsets: tuple[int, int] = (0, 1),
-) -> np.ndarray:
-    d = FEAT_DIM
-    if len(positions) == 0:
-        return np.empty((0, d), dtype=np.float32)
-
-    kernels = [
-        k
-        for h in HAAR_HALF_WIDTHS
-        for k in (build_haar_dwt_detail(h), build_haar_dwt_approx(h))
-    ]
-    radii = [len(k) // 2 for k in kernels]
-    maps3 = MAPPINGS[:, INDEP_MAPS]
-
-    pad = max(radii) + max(abs(pair_offsets[0]), abs(pair_offsets[1])) + 1
-    padded = np.pad(seq, pad, mode="constant", constant_values=4)
-    n = len(positions)
-    out = np.empty((n, d), dtype=np.float32)
-
-    for p_idx, p_off in enumerate(pair_offsets):
-        col_off = p_idx * SINGLE_FEAT_DIM
-        mask_rel = (pair_offsets[0] - p_off, pair_offsets[1] - p_off)
-        for ki, (k, r) in enumerate(zip(kernels, radii, strict=True)):
-            off = np.arange(-r, r + 1, dtype=np.int64)
-            is_dinuc = (off == mask_rel[0]) | (off == mask_rel[1])
-            base = col_off + ki * 6
-            for start in range(0, n, BATCH_SIZE):
-                end = min(n, start + BATCH_SIZE)
-                c = positions[start:end] + p_off + pad
-                win = padded[c[:, None] + off[None, :]].copy()
-                win[:, is_dinuc] = 4
-                resp = np.tensordot(maps3[win], k, axes=([1], [0]))
-                out[start:end, base : base + 3] = resp.real.astype(np.float32)
-                out[start:end, base + 3 : base + 6] = resp.imag.astype(np.float32)
-
-    return out
-
-
 def select_fit_indices(
     n: int,
     rng: np.random.Generator,
@@ -253,7 +206,7 @@ def load_fit_matrix(
     def append_class(
         items: list[tuple[str, int, np.ndarray]],
         cls_id: int,
-        pair_offsets: tuple[int, int],
+        dinuc_shift: int,
     ) -> None:
         total = sum(len(c) for _, _, c in items)
         if total == 0:
@@ -276,16 +229,17 @@ def load_fit_matrix(
                 m = m_ct & (sel_s == s_idx)
                 if m.any():
                     tx = seq_fwd if s_idx == 0 else COMPLEMENT[seq_fwd[::-1]]
-                    parts.append(extract_features(tx, sel_c[m], pair_offsets))
+                    parts.append(
+                        extract_ortho_haar_features(tx, sel_c[m] + dinuc_shift)
+                    )
         if parts:
             xf = np.concatenate(parts, axis=0)
             x_parts.append(xf)
             y_parts.append(np.full(len(xf), cls_id, dtype=np.int8))
 
-    for name, _motif, _off, pos_id, neg_id in SITE_SPECS:
-        pair_offsets = (0, 1) if name == "GT" else (-1, 0)
-        append_class(pos_items[name], pos_id, pair_offsets)
-        append_class(neg_items[name], neg_id, pair_offsets)
+    for name, _motif, off, pos_id, neg_id in SITE_SPECS:
+        append_class(pos_items[name], pos_id, -off)
+        append_class(neg_items[name], neg_id, -off)
 
     return np.concatenate(x_parts, axis=0), np.concatenate(y_parts)
 
@@ -293,12 +247,10 @@ def load_fit_matrix(
 def feature_metadata() -> tuple[np.ndarray, np.ndarray]:
     scales: list[int] = []
     kernels: list[str] = []
-    for _p_idx in range(2):
-        for h in HAAR_HALF_WIDTHS:
-            for kname in KERNEL_NAMES:
-                for _c in range(6):
-                    scales.append(h)
-                    kernels.append(kname)
+    for h, kname in ORTHO_HAAR_WAVELET_SPECS:
+        for _c in range(3):
+            scales.append(h)
+            kernels.append(kname)
     return np.array(scales, dtype=np.int64), np.array(kernels, dtype=object)
 
 
@@ -334,7 +286,7 @@ def compute_loading_rows(
             w2 = corr**2
             w2 /= float(np.sum(w2))
             ld_label = f"LD{ld_idx + 1}"
-            for h in HAAR_HALF_WIDTHS:
+            for h in ORTHO_HAAR_HALF_WIDTHS:
                 rows.append(
                     {
                         "species": key,
@@ -407,7 +359,7 @@ def plot_loadings(
     bar_w = 0.175
     offsets = (np.arange(n_sp) - (n_sp - 1) / 2.0) * bar_w
 
-    scale_cats = [str(h) for h in HAAR_HALF_WIDTHS]
+    scale_cats = [str(h) for h in ORTHO_HAAR_HALF_WIDTHS]
     x_scale = np.arange(len(scale_cats), dtype=np.float64)
 
     ld_labels = ("LD1", "LD2")
@@ -461,7 +413,9 @@ def plot_loadings(
 
         if row_idx == len(ld_labels) - 1:
             ax.set_xticklabels(
-                [str(2 * h) for h in HAAR_HALF_WIDTHS], fontsize=10.0, color="#000000"
+                [str(2 * h) for h in ORTHO_HAAR_HALF_WIDTHS],
+                fontsize=10.0,
+                color="#000000",
             )
             ax.tick_params(axis="x", length=0, pad=6)
             ax.set_xlabel("Haar width (bp)", fontsize=10.5, color="#000000")
