@@ -4,8 +4,9 @@ use rayon::prelude::*;
 
 use crate::eval::{EvalReport, evaluate_splicing};
 use crate::gff3::{OrientedTx, Span, Transcript, merge};
-use crate::haar::SITE_FEAT_DIM;
-use crate::pair::MotifPairModel;
+use crate::haar::{PAIR_SITE_DIM, SITE_FEAT_DIM};
+use crate::mlp::MLP_HIDDEN;
+use crate::pair::{MotifPairModel, PairClassifier, fit_pair_classifier};
 use crate::seq::{Motif2, Strand, TxSeqs, to_genomic_interval, to_tx_interval};
 use crate::site::{IndexedGenome, SiteClassifier, StrandView, fit_site_classifier};
 
@@ -29,6 +30,7 @@ struct SiteNode {
     pos: i64,
     motif: Motif2,
     score: f64,
+    pair_h: [f64; MLP_HIDDEN],
 }
 
 fn exon_total_len(t: &Transcript) -> i64 {
@@ -88,6 +90,7 @@ fn select_locus_representatives(transcripts: &[Transcript]) -> Vec<&Transcript> 
 fn scan_candidates(
     donor: &SiteClassifier,
     acceptor: &SiteClassifier,
+    pair: Option<&PairClassifier>,
     view: StrandView<'_>,
     (tx_lo, tx_hi): Span,
 ) -> (Vec<SiteNode>, Vec<SiteNode>) {
@@ -96,6 +99,7 @@ fn scan_candidates(
     }
     let (mut donors, mut accs) = (Vec::new(), Vec::new());
     let mut feat = [0.0; SITE_FEAT_DIM];
+    let mut pfeat = [0.0; PAIR_SITE_DIM];
     for p in (tx_lo + 1)..=(tx_hi - 2) {
         let Some(m) = Motif2::at(view.seq, p) else {
             continue;
@@ -106,76 +110,128 @@ fn scan_candidates(
             continue;
         }
         view.haar.eval_site_features(p, &mut feat);
-        if is_d {
-            let sc = donor.score(&feat);
-            if sc > 0.0 {
-                donors.push(SiteNode {
-                    pos: p,
-                    motif: m,
-                    score: sc,
-                });
-            }
+        let d_sc = if is_d {
+            donor.score(&feat)
+        } else {
+            f64::NEG_INFINITY
+        };
+        let a_sc = if is_a {
+            acceptor.score(&feat)
+        } else {
+            f64::NEG_INFINITY
+        };
+        let d_hit = is_d && donor.is_candidate(d_sc);
+        let a_hit = is_a && acceptor.is_candidate(a_sc);
+        if !d_hit && !a_hit {
+            continue;
         }
-        if is_a {
-            let sc = acceptor.score(&feat);
-            if sc > 0.0 {
-                accs.push(SiteNode {
-                    pos: p,
-                    motif: m,
-                    score: sc,
-                });
-            }
+        if pair.is_some() {
+            view.haar.eval_pair_features(p, &mut pfeat);
+        }
+        if d_hit {
+            let pair_h = pair.map_or([0.0; MLP_HIDDEN], |pc| pc.prep_donor(&pfeat));
+            donors.push(SiteNode {
+                pos: p,
+                motif: m,
+                score: d_sc,
+                pair_h,
+            });
+        }
+        if a_hit {
+            let pair_h = pair.map_or([0.0; MLP_HIDDEN], |pc| pc.prep_acceptor(&pfeat));
+            accs.push(SiteNode {
+                pos: p,
+                motif: m,
+                score: a_sc,
+                pair_h,
+            });
         }
     }
     (donors, accs)
 }
 
-fn pair_candidates(donors: &[SiteNode], accs: &[SiteNode], motifs: &MotifPairModel) -> Vec<Span> {
-    let mut introns = Vec::new();
-    let mut di = 0usize;
-    let mut ai = 0usize;
-    while di < donors.len() && ai < accs.len() {
-        while ai < accs.len() && accs[ai].pos < donors[di].pos + 2 {
-            ai += 1;
-        }
-        if ai >= accs.len() {
-            break;
-        }
-        let d_start = di;
-        while di < donors.len() && donors[di].pos + 2 <= accs[ai].pos {
-            di += 1;
-        }
-        let a_start = ai;
-        while ai < accs.len() && (di == donors.len() || accs[ai].pos + 3 <= donors[di].pos) {
-            ai += 1;
-        }
-        if ai == a_start {
-            ai += 1;
-        }
-        let mut best: Option<(f64, i64, i64)> = None;
-        for d in &donors[d_start..di] {
-            for a in &accs[a_start..ai] {
-                if motifs.contains(d.motif, a.motif) {
-                    let sc = d.score + a.score;
-                    if best.is_none_or(|b| sc > b.0) {
-                        best = Some((sc, d.pos, a.pos + 1));
-                    }
+fn decode_pairs(
+    donors: &[SiteNode],
+    accs: &[SiteNode],
+    motifs: &MotifPairModel,
+    pair: Option<&PairClassifier>,
+) -> Vec<Span> {
+    if donors.is_empty() || accs.is_empty() {
+        return Vec::new();
+    }
+    let mut don_sc = vec![f64::NEG_INFINITY; donors.len()];
+    let mut don_prev = vec![usize::MAX; donors.len()];
+    let mut acc_sc = vec![f64::NEG_INFINITY; accs.len()];
+    let mut acc_prev = vec![usize::MAX; accs.len()];
+    let mut di_ready = 0usize;
+    let mut aj_ready = 0usize;
+    let mut best_pre_sc = 0.0f64;
+    let mut best_pre_aj = usize::MAX;
+
+    for (j, a_node) in accs.iter().enumerate() {
+        while di_ready < donors.len() && donors[di_ready].pos + 2 <= a_node.pos {
+            let d_pos = donors[di_ready].pos;
+            while aj_ready < j && accs[aj_ready].pos + 3 <= d_pos {
+                if acc_sc[aj_ready] > best_pre_sc {
+                    best_pre_sc = acc_sc[aj_ready];
+                    best_pre_aj = aj_ready;
                 }
+                aj_ready += 1;
+            }
+            don_sc[di_ready] = best_pre_sc;
+            don_prev[di_ready] = best_pre_aj;
+            di_ready += 1;
+        }
+
+        let mut best_sc = f64::NEG_INFINITY;
+        let mut best_i = usize::MAX;
+        for (i, d_node) in donors[..di_ready].iter().enumerate() {
+            if !motifs.contains(d_node.motif, a_node.motif) {
+                continue;
+            }
+            let pre = don_sc[i];
+            if pre == f64::NEG_INFINITY {
+                continue;
+            }
+            let pair_sc = pair.map_or(0.0, |pc| pc.score_logit(&d_node.pair_h, &a_node.pair_h));
+            let edge = d_node.score + a_node.score + pair_sc;
+            if edge <= 0.0 {
+                continue;
+            }
+            let sc = pre + edge;
+            if sc > best_sc {
+                best_sc = sc;
+                best_i = i;
             }
         }
-        if let Some((_, is, ie)) = best {
-            introns.push((is, ie));
-            while di < donors.len() && donors[di].pos < ie + 2 {
-                di += 1;
-            }
+        acc_sc[j] = best_sc;
+        acc_prev[j] = best_i;
+    }
+
+    let mut best_end = (0.0f64, usize::MAX);
+    for (j, &sc) in acc_sc.iter().enumerate() {
+        if sc > best_end.0 {
+            best_end = (sc, j);
         }
     }
+    if best_end.1 == usize::MAX {
+        return Vec::new();
+    }
+
+    let (mut introns, mut cur_j) = (Vec::new(), best_end.1);
+    while cur_j != usize::MAX {
+        let cur_i = acc_prev[cur_j];
+        introns.push((donors[cur_i].pos, accs[cur_j].pos + 1));
+        cur_j = don_prev[cur_i];
+    }
+    introns.reverse();
     introns
 }
 
 pub struct SpliceModel {
     donor: SiteClassifier,
     acceptor: SiteClassifier,
+    pair: Option<PairClassifier>,
     motifs: MotifPairModel,
 }
 
@@ -221,10 +277,12 @@ impl SpliceModel {
 
         let donor = fit_site_classifier(genome, &merged, &donor_pos, motifs.donor_mask)?;
         let acceptor = fit_site_classifier(genome, &merged, &acc_pos, motifs.acc_mask)?;
+        let pair = fit_pair_classifier(&oriented, genome, &motifs);
 
         Some(Self {
             donor,
             acceptor,
+            pair,
             motifs,
         })
     }
@@ -232,8 +290,14 @@ impl SpliceModel {
 
 impl TranscriptPredictor for SpliceModel {
     fn predict_introns(&self, view: StrandView<'_>, tx_span: Span) -> Vec<Span> {
-        let (donors, accs) = scan_candidates(&self.donor, &self.acceptor, view, tx_span);
-        pair_candidates(&donors, &accs, &self.motifs)
+        let (donors, accs) = scan_candidates(
+            &self.donor,
+            &self.acceptor,
+            self.pair.as_ref(),
+            view,
+            tx_span,
+        );
+        decode_pairs(&donors, &accs, &self.motifs, self.pair.as_ref())
     }
 }
 

@@ -4,7 +4,7 @@ use rayon::prelude::*;
 
 use crate::gff3::{Span, Transcript};
 use crate::haar::{HaarIndex, SITE_FEAT_DIM};
-use crate::logreg::{LinearModel, RowSource, fit_logreg};
+use crate::mlp::{MlpModel, RowSource, fit_mlp};
 use crate::seq::{Motif2, NUM_MOTIF2, Strand, TxSeqs};
 
 #[derive(Clone, Copy)]
@@ -51,9 +51,9 @@ impl<'a> IndexedGenome<'a> {
     }
 }
 
-pub struct SiteFeatures<'a> {
-    pub segments: &'a [(&'a HaarIndex, &'a [i64], usize)],
-    pub n_samples: usize,
+struct SiteFeatures<'a> {
+    segments: &'a [(&'a HaarIndex, &'a [i64], usize)],
+    n_samples: usize,
 }
 
 impl RowSource for SiteFeatures<'_> {
@@ -85,7 +85,8 @@ impl RowSource for SiteFeatures<'_> {
 }
 
 pub struct SiteClassifier {
-    model: LinearModel,
+    model: MlpModel,
+    prior_logit: f64,
     motif_mask: [bool; NUM_MOTIF2],
 }
 
@@ -98,6 +99,11 @@ impl SiteClassifier {
     #[inline]
     pub fn score(&self, feat: &[f64; SITE_FEAT_DIM]) -> f64 {
         self.model.score(feat)
+    }
+
+    #[inline]
+    pub fn is_candidate(&self, score: f64) -> bool {
+        score > self.prior_logit
     }
 }
 
@@ -173,7 +179,12 @@ pub fn fit_site_classifier<'a>(
         segments: &segments,
         n_samples: total_n,
     };
-    let (model, _) = fit_logreg(&mat, &y, 1.0)?;
+    let model = fit_mlp(&mat, &y, 1e-5, 15, 42)?;
+    let prior_logit = (n_pos as f64 / n_neg as f64).ln();
 
-    Some(SiteClassifier { model, motif_mask })
+    Some(SiteClassifier {
+        model,
+        prior_logit,
+        motif_mask,
+    })
 }

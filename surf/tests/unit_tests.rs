@@ -6,16 +6,17 @@ use surf::bed::{write_bed, write_bed_to};
 use surf::eval::{evaluate_splicing, format_eval_report};
 use surf::gff3::{Span, Transcript, merge, parse_attributes, parse_gff3_from};
 use surf::haar::{
-    Complex64, HAAR_HALF_WIDTHS, HaarIndex, INDEP_MAPS, MAPPINGS, ORTHO_HAAR_OPS, SITE_FEAT_DIM,
+    Complex64, HaarIndex, INDEP_MAPS, MAPPINGS, ORTHO_HAAR_OPS, PAIR_FEAT_DIM, PAIR_SITE_DIM,
+    SITE_FEAT_DIM,
 };
 use surf::io::{TextReader, TextWriter};
-use surf::logreg::fit_logreg;
+use surf::mlp::{RowSource, fit_mlp};
 use surf::pair::MotifPairModel;
 use surf::seq::{
     Genome, LUT, Motif2, Strand, TxSeqs, read_fasta, read_fasta_from, revcomp, to_genomic_interval,
     to_tx_interval,
 };
-use surf::site::{IndexedGenome, SiteFeatures, StrandView};
+use surf::site::{IndexedGenome, StrandView};
 use surf::splice::{
     TranscriptPredictor, assign_locus_folds, predict_self, predict_transcripts, run_study,
     select_canonical_transcripts,
@@ -112,7 +113,6 @@ fn test_gff3_stream_and_file_roundtrip() {
 
 #[test]
 fn test_haar_ortho_features_and_masking() {
-    assert_eq!(HAAR_HALF_WIDTHS, &[1, 2, 4, 8, 16, 32, 64]);
     assert_eq!(SITE_FEAT_DIM, 48);
 
     let all_n = vec![4u8; 100];
@@ -175,40 +175,6 @@ fn test_haar_ortho_features_and_masking() {
             assert!((a - b).abs() < 1e-12);
         }
     }
-}
-
-#[test]
-fn test_logreg_optimality() {
-    let mut dna = Vec::new();
-    for i in 0..400 {
-        dna.extend_from_slice(if i % 4 == 0 {
-            b"CCCCCCCCCCGTAAAAAAAAAA"
-        } else {
-            b"GGGGGGGGGGGTCCCCCCCCCC"
-        });
-    }
-    let codes: Vec<u8> = dna.iter().map(|&b| LUT[b as usize]).collect();
-    let mut pos = Vec::new();
-    for i in 0..codes.len().saturating_sub(1) {
-        if codes[i] == 2 && codes[i + 1] == 3 {
-            pos.push((i + 1) as i64);
-        }
-    }
-    let y: Vec<bool> = (0..pos.len()).map(|i| i % 4 == 0).collect();
-    let idx = HaarIndex::new(&codes);
-    let segments = [(&idx, pos.as_slice(), 0usize)];
-    let mat = SiteFeatures {
-        segments: &segments,
-        n_samples: pos.len(),
-    };
-    let (mdl, post) = fit_logreg(&mat, &y, 1.0).unwrap();
-    assert_eq!(post.len(), pos.len());
-    let sum_resid: f64 = post
-        .iter()
-        .zip(&y)
-        .map(|(&eta, &yi)| 1.0 / (1.0 + (-eta).exp()) - if yi { 1.0 } else { 0.0 })
-        .sum();
-    assert!(sum_resid.abs() < 1e-4 && mdl.b_eff.is_finite());
 }
 
 struct FixedPredictor(Span);
@@ -329,4 +295,54 @@ fn test_splice_study_predictor_trait_and_motif_filter() {
     let tt = Motif2::from_codes(3, 3).unwrap();
     assert!(mpm.contains(gt, ag));
     assert!(!mpm.contains(cc, tt));
+}
+
+struct DenseRows<'a> {
+    rows: &'a [[f64; 4]],
+}
+
+impl RowSource for DenseRows<'_> {
+    fn nrows(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn ncols(&self) -> usize {
+        4
+    }
+
+    fn for_each_row<F: FnMut(usize, &[f64])>(&self, start: usize, end: usize, mut f: F) {
+        for (i, r) in self.rows[start..end].iter().enumerate() {
+            f(start + i, r);
+        }
+    }
+}
+
+#[test]
+fn test_mlp_nonlinear_and_split_preact() {
+    assert_eq!(PAIR_SITE_DIM, 24);
+    assert_eq!(PAIR_FEAT_DIM, 48);
+
+    let mut rows = Vec::with_capacity(400);
+    let mut y = Vec::with_capacity(400);
+    for i in 0..400 {
+        let a = if i % 4 < 2 { 1.0 } else { -1.0 };
+        let b = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let jitter = ((i % 7) as f64 - 3.0) * 0.03;
+        rows.push([a + jitter, -a, b - jitter, -b]);
+        y.push((a * b) > 0.0);
+    }
+    let mat = DenseRows { rows: &rows };
+    let mdl = fit_mlp(&mat, &y, 1e-3, 40, 7).unwrap();
+    let mut correct = 0usize;
+    for (r, &lab) in rows.iter().zip(&y) {
+        let s_full = mdl.score(r);
+        let hx = mdl.project_slice(&r[..2], 0, true);
+        let hy = mdl.project_slice(&r[2..], 2, false);
+        let s_split = mdl.score_from_preact(&hx, &hy);
+        assert!((s_full - s_split).abs() < 1e-11);
+        if (s_full > 0.0) == lab {
+            correct += 1;
+        }
+    }
+    assert!(correct >= 390, "mlp xor correct = {correct}/400");
 }

@@ -1,7 +1,6 @@
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::ops::Add;
 
-pub const HAAR_HALF_WIDTHS: &[usize] = &[1, 2, 4, 8, 16, 32, 64];
 pub const INDEP_MAPS: [usize; 3] = [0, 2, 4];
 pub const ORTHO_HAAR_OPS: [(i64, i64, i64, i64, f64); 16] = [
     (-64, 0, 0, 64, 1.0),
@@ -22,6 +21,18 @@ pub const ORTHO_HAAR_OPS: [(i64, i64, i64, i64, f64); 16] = [
     (2, 3, 3, 4, -1.0),
 ];
 pub const SITE_FEAT_DIM: usize = 3 * ORTHO_HAAR_OPS.len();
+pub const PAIR_HAAR_OPS: [(i64, i64, i64, i64, f64); 8] = [
+    (-2048, 0, 0, 2048, 1.0),
+    (-2048, 0, 0, 2048, -1.0),
+    (-4096, 0, 0, 4096, 1.0),
+    (-4096, 0, 0, 4096, -1.0),
+    (-8192, 0, 0, 8192, 1.0),
+    (-8192, 0, 0, 8192, -1.0),
+    (-16384, 0, 0, 16384, 1.0),
+    (-16384, 0, 0, 16384, -1.0),
+];
+pub const PAIR_SITE_DIM: usize = 3 * PAIR_HAAR_OPS.len();
+pub const PAIR_FEAT_DIM: usize = 2 * PAIR_SITE_DIM;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Complex64 {
@@ -124,7 +135,7 @@ impl HaarIndex {
     }
 
     #[inline]
-    pub fn eval_site_features(&self, tx_pos: i64, out: &mut [f64; SITE_FEAT_DIM]) {
+    fn eval_ops(&self, tx_pos: i64, ops: &[(i64, i64, i64, i64, f64)], out: &mut [f64]) {
         let p0 = tx_pos - 1;
         let p2 = p0 + 2;
         let excised = |lo: i64, hi: i64| {
@@ -134,12 +145,22 @@ impl HaarIndex {
                 self.range_counts(p2 + lo, p2 + hi)
             }
         };
-        for (wi, &(a0, a1, b0, b1, sign)) in ORTHO_HAAR_OPS.iter().enumerate() {
+        for (wi, &(a0, a1, b0, b1, sign)) in ops.iter().enumerate() {
             let ca = excised(a0, a1);
             let cb = excised(b0, b1);
             let norm = 1.0 / ((a1 - a0 + b1 - b0) as f64).sqrt();
             let w = std::array::from_fn(|b| ca[b] + sign * cb[b]);
             map_complex_ortho3(w, norm, &mut out[wi * 3..wi * 3 + 3]);
         }
+    }
+
+    #[inline]
+    pub fn eval_site_features(&self, tx_pos: i64, out: &mut [f64; SITE_FEAT_DIM]) {
+        self.eval_ops(tx_pos, &ORTHO_HAAR_OPS, out);
+    }
+
+    #[inline]
+    pub fn eval_pair_features(&self, tx_pos: i64, out: &mut [f64; PAIR_SITE_DIM]) {
+        self.eval_ops(tx_pos, &PAIR_HAAR_OPS, out);
     }
 }
