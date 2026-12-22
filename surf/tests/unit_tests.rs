@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use surf::bed::{write_bed, write_bed_to};
 use surf::eval::{evaluate_splicing, format_eval_report};
 use surf::gff3::{Span, Transcript, merge, parse_attributes, parse_gff3_from};
-use surf::haar::{HaarIndex, SITE_FEAT_DIM, SITE_RINGS};
+use surf::haar::{
+    Complex64, HAAR_HALF_WIDTHS, HaarComponent, HaarIndex, HaarMode, INDEP_MAPS, MAPPINGS,
+    SITE_FEAT_DIM, SITE_HAAR_HALF_WIDTHS, haar_dwt_scalogram,
+};
 use surf::io::{TextReader, TextWriter};
 use surf::length::{N_LEN_BINS, bin_range, len_to_bin};
 use surf::logreg::fit_logreg;
@@ -117,7 +120,8 @@ fn test_length_bins_and_haar_masking() {
         assert_eq!(len_to_bin(hi), b);
     }
 
-    assert_eq!(SITE_RINGS.len(), 16);
+    assert_eq!(HAAR_HALF_WIDTHS, &[1, 2, 4, 8, 16, 32]);
+    assert_eq!(SITE_HAAR_HALF_WIDTHS, &[1, 2, 4, 8, 16, 32, 64]);
     assert_eq!(SITE_FEAT_DIM, 48);
 
     let all_n = vec![4u8; 100];
@@ -141,6 +145,83 @@ fn test_length_bins_and_haar_masking() {
     for (a, b) in fg.iter().zip(&fa) {
         assert!((a - b).abs() < 1e-10);
     }
+
+    let sample_seq: Vec<u8> = b"ATGGCCGAATTCCGTACGTAACGTNNTTGGCCAAGTACGTACGTACGTTTAGGCTAACCGGTT"
+        .iter()
+        .map(|&b| LUT[b as usize])
+        .collect();
+    let sample_idx = HaarIndex::new(&sample_seq);
+    let specs: [(i64, i64, i64, i64, f64); 16] = [
+        (-64, 0, 0, 64, 1.0),
+        (-64, 0, 0, 64, -1.0),
+        (-64, -32, -32, 0, -1.0),
+        (-32, -16, -16, 0, -1.0),
+        (-16, -8, -8, 0, -1.0),
+        (-8, -4, -4, 0, -1.0),
+        (-4, -2, -2, 0, -1.0),
+        (-4, -3, -3, -2, -1.0),
+        (-2, -1, -1, 0, -1.0),
+        (0, 32, 32, 64, -1.0),
+        (0, 16, 16, 32, -1.0),
+        (0, 8, 8, 16, -1.0),
+        (0, 4, 4, 8, -1.0),
+        (0, 2, 2, 4, -1.0),
+        (0, 1, 1, 2, -1.0),
+        (2, 3, 3, 4, -1.0),
+    ];
+    for tx_pos in [1i64, 5, 25, sample_seq.len() as i64 - 1] {
+        let mut got = [0.0f64; SITE_FEAT_DIM];
+        sample_idx.eval_site_features(tx_pos, &mut got);
+        let p0 = tx_pos - 1;
+        let mut expected = [0.0f64; SITE_FEAT_DIM];
+        for (wi, &(a0, a1, b0, b1, sign)) in specs.iter().enumerate() {
+            let norm = 1.0 / ((a1 - a0 + b1 - b0) as f64).sqrt();
+            let mut z = [Complex64::ZERO; 3];
+            for (mi, &col) in INDEP_MAPS.iter().enumerate() {
+                let mut acc = Complex64::ZERO;
+                for off in a0..a1 {
+                    let pos = if off < 0 { p0 + off } else { p0 + 2 + off };
+                    if pos >= 0 && pos < sample_seq.len() as i64 {
+                        acc = acc + MAPPINGS[sample_seq[pos as usize] as usize][col];
+                    }
+                }
+                for off in b0..b1 {
+                    let pos = if off < 0 { p0 + off } else { p0 + 2 + off };
+                    if pos >= 0 && pos < sample_seq.len() as i64 {
+                        acc = acc + MAPPINGS[sample_seq[pos as usize] as usize][col].scale(sign);
+                    }
+                }
+                z[mi] = acc;
+            }
+            let base = wi * 3;
+            expected[base] = z[2].re * std::f64::consts::FRAC_1_SQRT_2 * norm;
+            expected[base + 1] = -z[2].im * std::f64::consts::FRAC_1_SQRT_2 * norm;
+            expected[base + 2] = (z[0].re + z[1].re - z[2].re) * 0.5 * norm;
+        }
+        for (a, b) in got.iter().zip(&expected) {
+            assert!((a - b).abs() < 1e-12);
+        }
+    }
+
+    let sig: Vec<Complex64> = sample_seq
+        .iter()
+        .map(|&c| MAPPINGS[c as usize][0])
+        .collect();
+    let sc_e = haar_dwt_scalogram(
+        &sig,
+        HAAR_HALF_WIDTHS,
+        HaarComponent::Detail,
+        HaarMode::Energy,
+    );
+    let sc_p = haar_dwt_scalogram(
+        &sig,
+        HAAR_HALF_WIDTHS,
+        HaarComponent::Approx,
+        HaarMode::Phase,
+    );
+    assert_eq!(sc_e.len(), sig.len() * HAAR_HALF_WIDTHS.len());
+    assert_eq!(sc_p.len(), sig.len() * HAAR_HALF_WIDTHS.len());
+    assert!(sc_e.iter().all(|&v| v >= 0.0));
 }
 
 #[test]
