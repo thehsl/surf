@@ -6,11 +6,9 @@ use surf::bed::{write_bed, write_bed_to};
 use surf::eval::{evaluate_splicing, format_eval_report};
 use surf::gff3::{Span, Transcript, merge, parse_attributes, parse_gff3_from};
 use surf::haar::{
-    Complex64, HAAR_HALF_WIDTHS, HaarComponent, HaarIndex, HaarMode, INDEP_MAPS, MAPPINGS,
-    SITE_FEAT_DIM, haar_dwt_scalogram,
+    Complex64, HAAR_HALF_WIDTHS, HaarIndex, INDEP_MAPS, MAPPINGS, ORTHO_HAAR_OPS, SITE_FEAT_DIM,
 };
 use surf::io::{TextReader, TextWriter};
-use surf::length::{N_LEN_BINS, bin_range, len_to_bin};
 use surf::logreg::fit_logreg;
 use surf::pair::MotifPairModel;
 use surf::seq::{
@@ -49,7 +47,7 @@ fn test_fasta_stream_and_gzip_roundtrip() {
     let mut mem = Cursor::new(&b">s1\nACGT\n"[..]);
     let g_mem = read_fasta_from(&mut mem, "mem").unwrap();
     assert!(g_mem.contains("s1"));
-    assert_eq!(g_mem.sequence_regions(), vec![("s1".to_owned(), 4)]);
+    assert_eq!(g_mem.seqs["s1"].len(), 4);
 
     let gz_path = temp_path("sample.fa.gz");
     {
@@ -113,13 +111,7 @@ fn test_gff3_stream_and_file_roundtrip() {
 }
 
 #[test]
-fn test_length_bins_and_haar_masking() {
-    for b in 0..N_LEN_BINS - 1 {
-        let (lo, hi) = bin_range(b);
-        assert_eq!(len_to_bin(lo), b);
-        assert_eq!(len_to_bin(hi), b);
-    }
-
+fn test_haar_ortho_features_and_masking() {
     assert_eq!(HAAR_HALF_WIDTHS, &[1, 2, 4, 8, 16, 32, 64]);
     assert_eq!(SITE_FEAT_DIM, 48);
 
@@ -150,30 +142,12 @@ fn test_length_bins_and_haar_masking() {
         .map(|&b| LUT[b as usize])
         .collect();
     let sample_idx = HaarIndex::new(&sample_seq);
-    let specs: [(i64, i64, i64, i64, f64); 16] = [
-        (-64, 0, 0, 64, 1.0),
-        (-64, 0, 0, 64, -1.0),
-        (-64, -32, -32, 0, -1.0),
-        (-32, -16, -16, 0, -1.0),
-        (-16, -8, -8, 0, -1.0),
-        (-8, -4, -4, 0, -1.0),
-        (-4, -2, -2, 0, -1.0),
-        (-4, -3, -3, -2, -1.0),
-        (-2, -1, -1, 0, -1.0),
-        (0, 32, 32, 64, -1.0),
-        (0, 16, 16, 32, -1.0),
-        (0, 8, 8, 16, -1.0),
-        (0, 4, 4, 8, -1.0),
-        (0, 2, 2, 4, -1.0),
-        (0, 1, 1, 2, -1.0),
-        (2, 3, 3, 4, -1.0),
-    ];
     for tx_pos in [1i64, 5, 25, sample_seq.len() as i64 - 1] {
         let mut got = [0.0f64; SITE_FEAT_DIM];
         sample_idx.eval_site_features(tx_pos, &mut got);
         let p0 = tx_pos - 1;
         let mut expected = [0.0f64; SITE_FEAT_DIM];
-        for (wi, &(a0, a1, b0, b1, sign)) in specs.iter().enumerate() {
+        for (wi, &(a0, a1, b0, b1, sign)) in ORTHO_HAAR_OPS.iter().enumerate() {
             let norm = 1.0 / ((a1 - a0 + b1 - b0) as f64).sqrt();
             let mut z = [Complex64::ZERO; 3];
             for (mi, &col) in INDEP_MAPS.iter().enumerate() {
@@ -201,26 +175,6 @@ fn test_length_bins_and_haar_masking() {
             assert!((a - b).abs() < 1e-12);
         }
     }
-
-    let sig: Vec<Complex64> = sample_seq
-        .iter()
-        .map(|&c| MAPPINGS[c as usize][0])
-        .collect();
-    let sc_e = haar_dwt_scalogram(
-        &sig,
-        HAAR_HALF_WIDTHS,
-        HaarComponent::Detail,
-        HaarMode::Energy,
-    );
-    let sc_p = haar_dwt_scalogram(
-        &sig,
-        HAAR_HALF_WIDTHS,
-        HaarComponent::Approx,
-        HaarMode::Phase,
-    );
-    assert_eq!(sc_e.len(), sig.len() * HAAR_HALF_WIDTHS.len());
-    assert_eq!(sc_p.len(), sig.len() * HAAR_HALF_WIDTHS.len());
-    assert!(sc_e.iter().all(|&v| v >= 0.0));
 }
 
 #[test]

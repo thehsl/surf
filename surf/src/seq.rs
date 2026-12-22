@@ -75,13 +75,6 @@ impl Genome {
     pub fn contains(&self, seqid: &str) -> bool {
         self.seqs.contains_key(seqid)
     }
-
-    pub fn sequence_regions(&self) -> Vec<(String, usize)> {
-        self.order
-            .iter()
-            .map(|id| (id.clone(), self.seqs[id].len()))
-            .collect()
-    }
 }
 
 pub struct TxSeqs<'a> {
@@ -100,17 +93,12 @@ impl<'a> TxSeqs<'a> {
     }
 
     #[inline]
-    pub fn get(&self, seqid: &str, strand: u8) -> &[u8] {
-        if strand == 0 {
+    pub fn get_strand(&self, seqid: &str, strand: Strand) -> &[u8] {
+        if strand == Strand::Plus {
             &self.genome.seqs[seqid]
         } else {
             &self.rev_seqs[seqid]
         }
-    }
-
-    #[inline]
-    pub fn get_strand(&self, seqid: &str, strand: Strand) -> &[u8] {
-        self.get(seqid, strand.code())
     }
 }
 

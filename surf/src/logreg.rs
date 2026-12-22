@@ -19,6 +19,16 @@ fn softplus(eta: f64) -> f64 {
     }
 }
 
+#[inline]
+fn logistic_loss(eta: f64, y: bool) -> f64 {
+    softplus(eta) - if y { eta } else { 0.0 }
+}
+
+#[inline]
+fn l2_sq(w: &[f64]) -> f64 {
+    w.iter().map(|&v| v * v).sum()
+}
+
 fn cholesky_solve(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
     let mut l = vec![0.0f64; n * n];
     for i in 0..n {
@@ -56,7 +66,7 @@ fn cholesky_solve(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
     x.iter().all(|v| v.is_finite()).then_some(x)
 }
 
-fn solve_newton_step(hess_upper: &[f64], grad: &[f64], p: usize) -> Vec<f64> {
+fn solve_newton_step(hess_upper: &[f64], grad: &[f64], p: usize) -> Option<Vec<f64>> {
     let mut sym = vec![0.0f64; p * p];
     for i in 0..p {
         for j in i..p {
@@ -66,19 +76,7 @@ fn solve_newton_step(hess_upper: &[f64], grad: &[f64], p: usize) -> Vec<f64> {
         }
     }
     let rhs: Vec<f64> = grad.iter().map(|&g| -g).collect();
-    if let Some(step) = cholesky_solve(&sym, &rhs, p) {
-        return step;
-    }
-    for &ridge in &[1e-10, 1e-8, 1e-6, 1e-4, 1e-2, 1.0] {
-        let mut reg = sym.clone();
-        for i in 0..p {
-            reg[i * p + i] += ridge;
-        }
-        if let Some(step) = cholesky_solve(&reg, &rhs, p) {
-            return step;
-        }
-    }
-    rhs
+    cholesky_solve(&sym, &rhs, p)
 }
 
 pub trait RowSource: Sync {
@@ -104,56 +102,6 @@ impl LinearModel {
     }
 }
 
-fn compute_mean_inv_std<M: RowSource>(mat: &M) -> (Vec<f64>, Vec<f64>) {
-    let (n_samples, d) = (mat.nrows(), mat.ncols());
-    let blk = 4096usize;
-    let (total_n, mu, m2) = (0..n_samples.div_ceil(blk))
-        .into_par_iter()
-        .fold(
-            || (0usize, vec![0.0; d], vec![0.0; d]),
-            |(mut cnt, mut mean, mut m2), b| {
-                mat.for_each_row(b * blk, ((b + 1) * blk).min(n_samples), |_, feat| {
-                    cnt += 1;
-                    let inv_c = 1.0 / cnt as f64;
-                    for j in 0..d {
-                        let delta = feat[j] - mean[j];
-                        mean[j] += delta * inv_c;
-                        m2[j] += delta * (feat[j] - mean[j]);
-                    }
-                });
-                (cnt, mean, m2)
-            },
-        )
-        .reduce(
-            || (0usize, vec![0.0; d], vec![0.0; d]),
-            |(na, mut ma, mut m2a), (nb, mb, m2b)| {
-                if na == 0 {
-                    return (nb, mb, m2b);
-                }
-                if nb == 0 {
-                    return (na, ma, m2a);
-                }
-                let n = (na + nb) as f64;
-                let (r, fac) = (nb as f64 / n, (na as f64 * nb as f64) / n);
-                for j in 0..d {
-                    let delta = mb[j] - ma[j];
-                    ma[j] += delta * r;
-                    m2a[j] += m2b[j] + delta * delta * fac;
-                }
-                (na + nb, ma, m2a)
-            },
-        );
-    let inv_n = 1.0 / total_n.max(1) as f64;
-    let inv_sd = m2
-        .iter()
-        .map(|&s| {
-            let sd = (s * inv_n).sqrt();
-            if sd == 0.0 { 1.0 } else { 1.0 / sd }
-        })
-        .collect();
-    (mu, inv_sd)
-}
-
 pub fn fit_logreg<M: RowSource>(
     mat: &M,
     y: &[bool],
@@ -169,7 +117,6 @@ pub fn fit_logreg<M: RowSource>(
         return None;
     }
 
-    let (mu, inv_sd) = compute_mean_inv_std(mat);
     let p = d + 1;
     let mut theta = vec![0.0f64; p];
     theta[d] = (n_pos as f64 / n_neg as f64).ln();
@@ -250,39 +197,29 @@ pub fn fit_logreg<M: RowSource>(
             .par_chunks_mut(blk)
             .enumerate()
             .fold(
-                || {
-                    (
-                        0.0,
-                        vec![0.0; p],
-                        vec![0.0; p * p],
-                        vec![0.0; p * B],
-                        vec![0.0; d],
-                    )
-                },
-                |(mut ll, mut lg, mut lh, mut zw, mut z), (bi, chunk)| {
+                || (0.0, vec![0.0; p], vec![0.0; p * p], vec![0.0; p * B]),
+                |(mut ll, mut lg, mut lh, mut zw), (bi, chunk)| {
                     let start = bi * blk;
                     let mut tc = 0usize;
                     mat.for_each_row(start, start + chunk.len(), |r, feat| {
                         let mut eta = b;
                         for j in 0..d {
-                            let zj = (feat[j] - mu[j]) * inv_sd[j];
-                            z[j] = zj;
-                            eta += w[j] * zj;
+                            eta += w[j] * feat[j];
                         }
                         chunk[r - start] = eta;
                         let yi = y[r];
-                        ll += softplus(eta) - if yi { eta } else { 0.0 };
+                        ll += logistic_loss(eta, yi);
                         let prob = sigmoid(eta);
                         let resid = prob - if yi { 1.0 } else { 0.0 };
                         for j in 0..d {
-                            lg[j] += resid * z[j];
+                            lg[j] += resid * feat[j];
                         }
                         lg[d] += resid;
                         let wt = prob * (1.0 - prob);
                         if wt > 1e-24 {
                             let sw = wt.sqrt();
                             for j in 0..d {
-                                zw[j * B + tc] = sw * z[j];
+                                zw[j * B + tc] = sw * feat[j];
                             }
                             zw[d * B + tc] = sw;
                             tc += 1;
@@ -295,10 +232,10 @@ pub fn fit_logreg<M: RowSource>(
                     if tc > 0 {
                         flush_tile(&zw, tc, &mut lh);
                     }
-                    (ll, lg, lh, zw, z)
+                    (ll, lg, lh, zw)
                 },
             )
-            .map(|(l, g, h, _, _)| (l, g, h))
+            .map(|(l, g, h, _)| (l, g, h))
             .reduce(
                 || (0.0, vec![0.0; p], vec![0.0; p * p]),
                 |(l1, mut g1, mut h1), (l2, g2, h2)| {
@@ -311,20 +248,19 @@ pub fn fit_logreg<M: RowSource>(
                     (l1 + l2, g1, h1)
                 },
             );
-        let mut l2 = 0.0;
         for j in 0..d {
-            l2 += w[j] * w[j];
             grad[j] += l2_reg * w[j];
             hess[j * p + j] += l2_reg;
         }
-        loss += 0.5 * l2_reg * l2;
+        loss += 0.5 * l2_reg * l2_sq(w);
         (loss, grad, hess)
     };
 
     let to_linear = |th: &[f64]| -> LinearModel {
-        let w_eff: Vec<f64> = (0..d).map(|j| th[j] * inv_sd[j]).collect();
-        let b_eff = th[d] - (0..d).map(|j| w_eff[j] * mu[j]).sum::<f64>();
-        LinearModel { w_eff, b_eff }
+        LinearModel {
+            w_eff: th[..d].to_vec(),
+            b_eff: th[d],
+        }
     };
 
     let eval_loss = |th: &[f64]| -> f64 {
@@ -335,12 +271,12 @@ pub fn fit_logreg<M: RowSource>(
                 let mut ll = 0.0;
                 mat.for_each_row(bi * blk, ((bi + 1) * blk).min(n_samples), |r, feat| {
                     let eta = mdl.score(feat);
-                    ll += softplus(eta) - if y[r] { eta } else { 0.0 };
+                    ll += logistic_loss(eta, y[r]);
                 });
                 ll
             })
             .sum();
-        dl + 0.5 * l2_reg * th[..d].iter().map(|&v| v * v).sum::<f64>()
+        dl + 0.5 * l2_reg * l2_sq(&th[..d])
     };
 
     let (mut loss, mut grad, mut hess) = eval_gh(&theta, &mut post);
@@ -350,15 +286,11 @@ pub fn fit_logreg<M: RowSource>(
         if mg < 1e-5 && mg * inv_n < 1e-8 {
             break;
         }
-        let mut step = solve_newton_step(&hess, &grad, p);
-        let mut gd: f64 = grad.iter().zip(&step).map(|(g, s)| g * s).sum();
-        if gd >= 0.0 || !gd.is_finite() {
-            for j in 0..p {
-                step[j] = -grad[j];
-            }
-            gd = -grad.iter().map(|g| g * g).sum::<f64>();
-        }
-        if 0.5 * (-gd) * inv_n < 1e-12 {
+        let Some(step) = solve_newton_step(&hess, &grad, p) else {
+            break;
+        };
+        let gd: f64 = grad.iter().zip(&step).map(|(g, s)| g * s).sum();
+        if gd >= 0.0 || !gd.is_finite() || 0.5 * (-gd) * inv_n < 1e-12 {
             break;
         }
         let mut trial: Vec<f64> = (0..p).map(|j| theta[j] + step[j]).collect();

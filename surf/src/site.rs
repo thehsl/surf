@@ -87,7 +87,6 @@ impl RowSource for SiteFeatures<'_> {
 pub struct SiteClassifier {
     model: LinearModel,
     motif_mask: [bool; NUM_MOTIF2],
-    motif_offset: [f64; NUM_MOTIF2],
 }
 
 impl SiteClassifier {
@@ -97,8 +96,8 @@ impl SiteClassifier {
     }
 
     #[inline]
-    pub fn score(&self, feat: &[f64; SITE_FEAT_DIM], motif: Motif2) -> f64 {
-        self.model.score(feat) + self.motif_offset[motif.index()]
+    pub fn score(&self, feat: &[f64; SITE_FEAT_DIM]) -> f64 {
+        self.model.score(feat)
     }
 }
 
@@ -110,7 +109,7 @@ pub fn fit_site_classifier<'a>(
 ) -> Option<SiteClassifier> {
     let mut keys: Vec<(&'a str, Strand)> = spans_by_ss.keys().copied().collect();
     keys.sort_unstable();
-    type ScannedSeg<'b> = (&'b str, Strand, StrandView<'b>, Vec<i64>, Vec<Motif2>);
+    type ScannedSeg<'b> = (&'b str, Strand, StrandView<'b>, Vec<i64>);
     let mut scanned: Vec<ScannedSeg<'_>> = Vec::with_capacity(keys.len());
     for &(seqid, strand) in &keys {
         let Some(spans) = spans_by_ss.get(&(seqid, strand)) else {
@@ -120,35 +119,31 @@ pub fn fit_site_classifier<'a>(
             continue;
         };
         let n = view.seq.len() as i64;
-        let per_span: Vec<(Vec<i64>, Vec<Motif2>)> = spans
+        let per_span: Vec<Vec<i64>> = spans
             .par_iter()
             .map(|&(s0, s1)| {
                 let lo = (s0 - 1).max(0) as usize;
                 let hi = (s1 - 1).min(n - 1).max(0) as usize;
                 let mut pos_v = Vec::new();
-                let mut mot_v = Vec::new();
                 for p in lo..hi {
                     if let Some(m) = Motif2::from_codes(view.seq[p], view.seq[p + 1])
                         && motif_mask[m.index()]
                     {
                         pos_v.push((p + 1) as i64);
-                        mot_v.push(m);
                     }
                 }
-                (pos_v, mot_v)
+                pos_v
             })
             .collect();
-        let cap: usize = per_span.iter().map(|p| p.0.len()).sum();
+        let cap: usize = per_span.iter().map(Vec::len).sum();
         if cap == 0 {
             continue;
         }
         let mut pos_v = Vec::with_capacity(cap);
-        let mut mot_v = Vec::with_capacity(cap);
-        for (pv, mv) in per_span {
+        for pv in per_span {
             pos_v.extend(pv);
-            mot_v.extend(mv);
         }
-        scanned.push((seqid, strand, view, pos_v, mot_v));
+        scanned.push((seqid, strand, view, pos_v));
     }
 
     let total_n: usize = scanned.iter().map(|s| s.3.len()).sum();
@@ -158,21 +153,14 @@ pub fn fit_site_classifier<'a>(
 
     let mut segments = Vec::with_capacity(scanned.len());
     let mut y = Vec::with_capacity(total_n);
-    let mut m_counts = [(0usize, 0usize); NUM_MOTIF2];
     let (mut off, mut n_pos) = (0usize, 0usize);
-    for (seqid, strand, view, pos_v, mot_v) in &scanned {
+    for (seqid, strand, view, pos_v) in &scanned {
         segments.push((view.haar, pos_v.as_slice(), off));
         off += pos_v.len();
         let pset = pos_sites.get(&(*seqid, *strand));
-        for (&p, &m) in pos_v.iter().zip(mot_v.iter()) {
+        for &p in pos_v {
             let is_p = pset.is_some_and(|s| s.contains(&p));
             n_pos += usize::from(is_p);
-            let e = &mut m_counts[m.index()];
-            if is_p {
-                e.0 += 1;
-            } else {
-                e.1 += 1;
-            }
             y.push(is_p);
         }
     }
@@ -186,18 +174,6 @@ pub fn fit_site_classifier<'a>(
         n_samples: total_n,
     };
     let (model, _) = fit_logreg(&mat, &y, 1.0)?;
-    let pooled_prior = (n_pos as f64 / n_neg as f64).ln();
-    let mut motif_offset = [f64::NEG_INFINITY; NUM_MOTIF2];
-    for i in 0..NUM_MOTIF2 {
-        if motif_mask[i] && (m_counts[i].0 + m_counts[i].1) > 0 {
-            let motif_prior = ((m_counts[i].0 as f64 + 0.5) / (m_counts[i].1 as f64 + 0.5)).ln();
-            motif_offset[i] = motif_prior - 2.0 * pooled_prior;
-        }
-    }
 
-    Some(SiteClassifier {
-        model,
-        motif_mask,
-        motif_offset,
-    })
+    Some(SiteClassifier { model, motif_mask })
 }
