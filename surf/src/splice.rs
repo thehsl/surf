@@ -163,6 +163,26 @@ fn laplace_logit(n_pos: usize, n_neg: usize) -> f64 {
     ((n_pos as f64 + 1.0) / (n_neg as f64 + 1.0)).ln()
 }
 
+#[inline]
+fn softplus(x: f64) -> f64 {
+    if x > 0.0 {
+        x + (-x).exp().ln_1p()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+#[inline]
+fn prob_prod_logit(ld: f64, la: f64) -> f64 {
+    let log_p = -softplus(-ld) - softplus(-la);
+    let log_q = if log_p > -std::f64::consts::LN_2 {
+        (-log_p.exp_m1()).ln()
+    } else {
+        (-log_p.exp()).ln_1p()
+    };
+    log_p - log_q
+}
+
 struct SiteFeatures<'a> {
     segments: &'a [(&'a HaarIndex, &'a [i64], usize)],
     n_rows: usize,
@@ -444,30 +464,18 @@ impl SpliceModel {
                 continue;
             }
             view.haar.eval_site_features(pos, &mut site_features);
-            let donor_llr = if can_be_donor {
-                self.donor_classifier.llr(&site_features, motif)
-            } else {
-                f64::NEG_INFINITY
-            };
-            let acceptor_llr = if can_be_acceptor {
-                self.acceptor_classifier.llr(&site_features, motif)
-            } else {
-                f64::NEG_INFINITY
-            };
-            let is_donor = donor_llr > 0.0;
-            let is_acceptor = acceptor_llr > 0.0;
-            if is_donor {
+            if can_be_donor {
                 donor_candidates.push(CandidateSite {
                     pos,
                     motif,
-                    llr: donor_llr,
+                    llr: self.donor_classifier.llr(&site_features, motif),
                 });
             }
-            if is_acceptor {
+            if can_be_acceptor {
                 acceptor_candidates.push(CandidateSite {
                     pos,
                     motif,
-                    llr: acceptor_llr,
+                    llr: self.acceptor_classifier.llr(&site_features, motif),
                 });
             }
         }
@@ -488,7 +496,7 @@ impl SpliceModel {
                     continue;
                 }
                 let donor_logit = donor.llr + self.donor_classifier.prior_logit;
-                if donor_logit + acceptor_logit > 0.0 {
+                if prob_prod_logit(donor_logit, acceptor_logit) > 0.0 {
                     introns.push((donor.pos, acceptor.pos + 1));
                 }
             }
@@ -995,8 +1003,10 @@ fn repair_invalid_tx(
         let d_cands = gather_repair_cands(model, view, d_lo, d_hi, true);
         let a_cands = gather_repair_cands(model, view, a_lo, a_hi, false);
         let d_ext_st = prefix_orf_state(view.seq, d, out[k].0, d_frame);
-        let threshold = (model.wavelet_site_llr(view, d, true)
-            + model.wavelet_site_llr(view, a, false))
+        let threshold = prob_prod_logit(
+            model.wavelet_site_llr(view, d, true),
+            model.wavelet_site_llr(view, a, false),
+        )
         .max(0.0);
         let mut best: Option<(f64, i64, i64)> = None;
         for dc in &d_cands {
@@ -1006,7 +1016,7 @@ fn repair_invalid_tx(
             let next_frame = (frame + ((dc.pos - out[k].0) as usize % 3)) % 3;
             let junc_st = prefix_orf_state(view.seq, dc.pos, out[k].0, next_frame);
             for ac in &a_cands {
-                let score = dc.llr + ac.llr;
+                let score = prob_prod_logit(dc.llr, ac.llr);
                 if ac.pos < dc.pos + 2
                     || !model.motif_pairs.contains(dc.motif, ac.motif)
                     || ((dc.pos - d) - (ac.pos - a)) % 3 != 0
@@ -1134,8 +1144,10 @@ pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -
                 .windows(2)
                 .filter(|w| w[1].0 > w[0].1 + 1)
                 .map(|w| {
-                    model.wavelet_site_llr(view, w[0].1 + 1, true)
-                        + model.wavelet_site_llr(view, w[1].0 - 2, false)
+                    prob_prod_logit(
+                        model.wavelet_site_llr(view, w[0].1 + 1, true),
+                        model.wavelet_site_llr(view, w[1].0 - 2, false),
+                    )
                 })
                 .sum();
             let pruned = ss_sum < 0.0;
