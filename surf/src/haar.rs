@@ -21,6 +21,18 @@ pub const ORTHO_HAAR_OPS: [(i64, i64, i64, i64, f64); 16] = [
     (2, 3, 3, 4, -1.0),
 ];
 pub const SITE_FEAT_DIM: usize = 3 * ORTHO_HAAR_OPS.len();
+pub const PAIR_HAAR_OPS: [(i64, i64, i64, i64, f64); 8] = [
+    (-2048, 0, 0, 2048, 1.0),
+    (-2048, 0, 0, 2048, -1.0),
+    (-4096, 0, 0, 4096, 1.0),
+    (-4096, 0, 0, 4096, -1.0),
+    (-8192, 0, 0, 8192, 1.0),
+    (-8192, 0, 0, 8192, -1.0),
+    (-16384, 0, 0, 16384, 1.0),
+    (-16384, 0, 0, 16384, -1.0),
+];
+pub const PAIR_SITE_DIM: usize = 3 * PAIR_HAAR_OPS.len();
+pub const PAIR_FEAT_DIM: usize = 2 * PAIR_SITE_DIM;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Complex64 {
@@ -92,58 +104,63 @@ pub struct HaarIndex {
 }
 
 impl HaarIndex {
-    pub fn new(tx: &[u8]) -> Self {
-        let mut csum = Vec::with_capacity(tx.len() + 1);
-        let mut acc = [0u32; 4];
-        csum.push(acc);
-        for &b in tx {
-            if b < 4 {
-                acc[b as usize] += 1;
+    pub fn new(seq: &[u8]) -> Self {
+        let mut csum = Vec::with_capacity(seq.len() + 1);
+        let mut counts = [0u32; 4];
+        csum.push(counts);
+        for &base in seq {
+            if base < 4 {
+                counts[base as usize] += 1;
             }
-            csum.push(acc);
+            csum.push(counts);
         }
         Self { csum }
     }
 
     #[inline]
     fn range_counts(&self, lo: i64, hi: i64) -> [f64; 4] {
-        let n = (self.csum.len() - 1) as i64;
-        let a = lo.clamp(0, n) as usize;
-        let b = hi.clamp(0, n) as usize;
-        if b <= a {
+        let seq_len = (self.csum.len() - 1) as i64;
+        let start = lo.clamp(0, seq_len) as usize;
+        let end = hi.clamp(0, seq_len) as usize;
+        if end <= start {
             return [0.0; 4];
         }
-        let (ca, cb) = (self.csum[a], self.csum[b]);
+        let (start_counts, end_counts) = (self.csum[start], self.csum[end]);
         [
-            (cb[0] - ca[0]) as f64,
-            (cb[1] - ca[1]) as f64,
-            (cb[2] - ca[2]) as f64,
-            (cb[3] - ca[3]) as f64,
+            (end_counts[0] - start_counts[0]) as f64,
+            (end_counts[1] - start_counts[1]) as f64,
+            (end_counts[2] - start_counts[2]) as f64,
+            (end_counts[3] - start_counts[3]) as f64,
         ]
     }
 
     #[inline]
-    fn eval_ops(&self, tx_pos: i64, ops: &[(i64, i64, i64, i64, f64)], out: &mut [f64]) {
-        let p0 = tx_pos - 1;
-        let p2 = p0 + 2;
-        let excised = |lo: i64, hi: i64| {
+    fn eval_ops(&self, pos_1b: i64, ops: &[(i64, i64, i64, i64, f64)], out: &mut [f64]) {
+        let motif_start = pos_1b - 1;
+        let motif_end = motif_start + 2;
+        let excised_counts = |lo: i64, hi: i64| {
             if hi <= 0 {
-                self.range_counts(p0 + lo, p0 + hi)
+                self.range_counts(motif_start + lo, motif_start + hi)
             } else {
-                self.range_counts(p2 + lo, p2 + hi)
+                self.range_counts(motif_end + lo, motif_end + hi)
             }
         };
-        for (wi, &(a0, a1, b0, b1, sign)) in ops.iter().enumerate() {
-            let ca = excised(a0, a1);
-            let cb = excised(b0, b1);
+        for (op_idx, &(a0, a1, b0, b1, sign)) in ops.iter().enumerate() {
+            let counts_a = excised_counts(a0, a1);
+            let counts_b = excised_counts(b0, b1);
             let norm = 1.0 / ((a1 - a0 + b1 - b0) as f64).sqrt();
-            let w = std::array::from_fn(|b| ca[b] + sign * cb[b]);
-            map_complex_ortho3(w, norm, &mut out[wi * 3..wi * 3 + 3]);
+            let diff = std::array::from_fn(|base| counts_a[base] + sign * counts_b[base]);
+            map_complex_ortho3(diff, norm, &mut out[op_idx * 3..op_idx * 3 + 3]);
         }
     }
 
     #[inline]
-    pub fn eval_site_features(&self, tx_pos: i64, out: &mut [f64; SITE_FEAT_DIM]) {
-        self.eval_ops(tx_pos, &ORTHO_HAAR_OPS, out);
+    pub fn eval_site_features(&self, pos_1b: i64, out: &mut [f64; SITE_FEAT_DIM]) {
+        self.eval_ops(pos_1b, &ORTHO_HAAR_OPS, out);
+    }
+
+    #[inline]
+    pub fn eval_pair_features(&self, pos_1b: i64, out: &mut [f64; PAIR_SITE_DIM]) {
+        self.eval_ops(pos_1b, &PAIR_HAAR_OPS, out);
     }
 }

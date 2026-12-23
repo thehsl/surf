@@ -4,16 +4,16 @@ use std::path::PathBuf;
 
 use surf::eval::evaluate_splicing;
 use surf::gff3::{Transcript, merge, parse_attributes, parse_gff3_from};
-use surf::haar::{HaarIndex, ORTHO_HAAR_OPS, SITE_FEAT_DIM};
+use surf::haar::{HaarIndex, ORTHO_HAAR_OPS, PAIR_FEAT_DIM, PAIR_SITE_DIM, SITE_FEAT_DIM};
 use surf::io::{TextReader, TextWriter, write_bed, write_bed_to};
 use surf::mlp::{RowSource, fit_mlp};
 use surf::seq::{
-    Genome, Motif2, Strand, TxSeqs, base_code, orient_interval, read_fasta, read_fasta_from,
+    Genome, Motif2, Strand, StrandSeqs, base_code, orient_interval, read_fasta, read_fasta_from,
     revcomp,
 };
 use surf::splice::{
-    IndexedGenome, PairModel, assign_locus_folds, predict_self, predict_transcripts, run_study,
-    select_canonical_transcripts,
+    IndexedGenome, MotifPairFilter, assign_locus_folds, predict_self, predict_transcripts,
+    run_study, select_canonical_transcripts,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -138,6 +138,16 @@ fn test_haar_ortho_features_and_masking() {
     HaarIndex::new(&seq_ag).eval_site_features(20, &mut fa);
     assert!(fg.iter().zip(&fa).all(|(a, b)| (a - b).abs() < 1e-10));
 
+    assert_eq!(PAIR_SITE_DIM, 24);
+    assert_eq!(PAIR_FEAT_DIM, 48);
+    let mut pfeat = [1.0f64; PAIR_SITE_DIM];
+    HaarIndex::new(&[4u8; 100]).eval_pair_features(50, &mut pfeat);
+    assert!(pfeat.iter().all(|&v| v == 0.0));
+    let (mut pg, mut pa) = ([0.0; PAIR_SITE_DIM], [0.0; PAIR_SITE_DIM]);
+    HaarIndex::new(&seq_gt).eval_pair_features(20, &mut pg);
+    HaarIndex::new(&seq_ag).eval_pair_features(20, &mut pa);
+    assert!(pg.iter().zip(&pa).all(|(a, b)| (a - b).abs() < 1e-10));
+
     let sample_seq: Vec<u8> = b"ATGGCCGAATTCCGTACGTAACGTNNTTGGCCAAGTACGTACGTACGTTTAGGCTAACCGGTT"
         .iter()
         .map(|&b| base_code(b))
@@ -181,9 +191,12 @@ fn test_splice_study_and_motif_filter() {
     let mut txs = Vec::new();
     let exon_body = b"GCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCC";
     let intron_body = b"ATATATATATATATATATATATATATATATATATATATATATATATATATATATATATAT";
+    let flank_a = vec![b'A'; 1000];
+    let flank_c = vec![b'C'; 1000];
 
     for g in 0..20 {
         let start = seq.len() as i64 + 1;
+        seq.extend_from_slice(&flank_a);
         seq.extend_from_slice(exon_body);
         seq.extend_from_slice(b"CAG");
         let i1_start = seq.len() as i64 + 1;
@@ -192,6 +205,9 @@ fn test_splice_study_and_motif_filter() {
         seq.extend_from_slice(b"TTTTTTTCAG");
         let i1_end = seq.len() as i64;
         seq.extend_from_slice(exon_body);
+        seq.extend_from_slice(&flank_a);
+        seq.extend_from_slice(&flank_c);
+        seq.extend_from_slice(exon_body);
         seq.extend_from_slice(b"CAG");
         let i2_start = seq.len() as i64 + 1;
         seq.extend_from_slice(b"GTAAGT");
@@ -199,6 +215,7 @@ fn test_splice_study_and_motif_filter() {
         seq.extend_from_slice(b"TTTTTTTCAG");
         let i2_end = seq.len() as i64;
         seq.extend_from_slice(exon_body);
+        seq.extend_from_slice(&flank_c);
         let end = seq.len() as i64;
         seq.extend_from_slice(b"GGGGGGGGGGGGGGGGGGGG");
 
@@ -214,7 +231,7 @@ fn test_splice_study_and_motif_filter() {
 
     let mut genome = Genome::new();
     genome.insert("chr1".into(), seq.iter().map(|&b| base_code(b)).collect());
-    let tx_seqs = TxSeqs::new(&genome);
+    let tx_seqs = StrandSeqs::new(&genome);
     let canon = select_canonical_transcripts(&txs);
     assert_eq!(canon.len(), 20);
     assert_eq!(assign_locus_folds(&canon, 5).len(), 20);
@@ -230,9 +247,12 @@ fn test_splice_study_and_motif_filter() {
     assert_eq!(self_pred[0].introns, txs[0].introns);
 
     let indexed = IndexedGenome::build(&txs[..1], &tx_seqs);
-    let custom = predict_transcripts(|_, _| vec![(10, 25)], &txs[..1], &indexed);
-    assert_eq!(custom[0].introns, vec![(10, 25)]);
+    let custom = predict_transcripts(|_, _| vec![(10, 25), (10, 40)], &txs[..1], &indexed);
+    assert_eq!(custom[0].introns, vec![(10, 25), (10, 40)]);
     assert_eq!(evaluate_splicing(&custom, &custom).intron.f1(), 1.0);
+    let mut multi_buf = Vec::new();
+    write_bed_to(&mut multi_buf, &custom, "mem").unwrap();
+    assert_eq!(String::from_utf8(multi_buf).unwrap().lines().count(), 2);
 
     let mut big_seq = vec![0u8; 40_000];
     for k in 0..200 {
@@ -247,7 +267,7 @@ fn test_splice_study_and_motif_filter() {
     (big_seq[100], big_seq[101], big_seq[140], big_seq[141]) = (1, 1, 3, 3);
     let mut big_g = Genome::new();
     big_g.insert("c".into(), big_seq);
-    let big_txs_seq = TxSeqs::new(&big_g);
+    let big_txs_seq = StrandSeqs::new(&big_g);
     let mut many_txs: Vec<_> = (0..200)
         .map(|i| {
             let base = (i as i64) * 200;
@@ -271,7 +291,7 @@ fn test_splice_study_and_motif_filter() {
     });
     let big_idx = IndexedGenome::build(&many_txs, &big_txs_seq);
     let oriented: Vec<_> = many_txs.iter().filter_map(|t| t.orient(40_000)).collect();
-    let mpm = PairModel::fit(&oriented, &big_idx).unwrap();
+    let mpm = MotifPairFilter::fit(&oriented, &big_idx).unwrap();
     assert!(mpm.contains(
         Motif2::from_codes(2, 3).unwrap(),
         Motif2::from_codes(0, 2).unwrap()

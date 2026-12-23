@@ -19,7 +19,7 @@ fn wait_child(child: Option<Child>, op: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn is_gz(path: &Path) -> bool {
+fn is_gzip(path: &Path) -> bool {
     path.to_str().is_some_and(|s| s.ends_with(".gz"))
 }
 
@@ -30,15 +30,21 @@ pub struct TextReader {
 
 impl TextReader {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let (inner, child): (Box<dyn BufRead>, Option<Child>) = if is_gz(path) {
-            let mut c = Command::new("gzip")
+        let (inner, child): (Box<dyn BufRead>, Option<Child>) = if is_gzip(path) {
+            let mut child = Command::new("gzip")
                 .args(["-dc"])
                 .arg(path)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
                 .spawn()?;
-            let out = c.stdout.take().ok_or_else(|| io::Error::other("gzip"))?;
-            (Box::new(BufReader::with_capacity(IO_BUF, out)), Some(c))
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("gzip"))?;
+            (
+                Box::new(BufReader::with_capacity(IO_BUF, stdout)),
+                Some(child),
+            )
         } else {
             (
                 Box::new(BufReader::with_capacity(IO_BUF, File::open(path)?)),
@@ -66,15 +72,18 @@ pub struct TextWriter {
 impl TextWriter {
     pub fn create(path: &Path) -> io::Result<Self> {
         let file = File::create(path)?;
-        let (inner, child): (Box<dyn Write>, Option<Child>) = if is_gz(path) {
-            let mut c = Command::new("gzip")
+        let (inner, child): (Box<dyn Write>, Option<Child>) = if is_gzip(path) {
+            let mut child = Command::new("gzip")
                 .arg("-c")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::from(file))
                 .stderr(Stdio::inherit())
                 .spawn()?;
-            let inp = c.stdin.take().ok_or_else(|| io::Error::other("gzip"))?;
-            (Box::new(BufWriter::with_capacity(IO_BUF, inp)), Some(c))
+            let stdin = child.stdin.take().ok_or_else(|| io::Error::other("gzip"))?;
+            (
+                Box::new(BufWriter::with_capacity(IO_BUF, stdin)),
+                Some(child),
+            )
         } else {
             (Box::new(BufWriter::with_capacity(IO_BUF, file)), None)
         };
@@ -89,8 +98,8 @@ impl TextWriter {
     }
 
     pub fn finish(mut self) -> io::Result<()> {
-        if let Some(mut w) = self.inner.take() {
-            w.flush()?;
+        if let Some(mut writer) = self.inner.take() {
+            writer.flush()?;
         }
         wait_child(self.child, "compression")
     }
@@ -104,9 +113,16 @@ pub fn write_bed_to<W: Write + ?Sized>(
     let mut rows: Vec<_> = transcripts
         .par_iter()
         .flat_map_iter(|tr| {
-            tr.introns.iter().filter_map(move |&(is, ie)| {
-                (is >= 1 && ie >= is).then_some((tr.seqid.as_str(), is - 1, ie, tr.gid.as_str()))
-            })
+            tr.introns
+                .iter()
+                .filter_map(move |&(intron_start, intron_end)| {
+                    (intron_start >= 1 && intron_end >= intron_start).then_some((
+                        tr.seqid.as_str(),
+                        intron_start - 1,
+                        intron_end,
+                        tr.gid.as_str(),
+                    ))
+                })
         })
         .collect();
     rows.par_sort_unstable();
@@ -123,7 +139,7 @@ pub fn write_bed_to<W: Write + ?Sized>(
 
 pub fn write_bed(path: &Path, transcripts: &[Transcript]) -> Result<(), String> {
     let label = path.display().to_string();
-    let mut w = TextWriter::create(path).map_err(|e| format!("{label}: {e}"))?;
-    write_bed_to(w.writer(), transcripts, &label)?;
-    w.finish().map_err(|e| format!("{label}: {e}"))
+    let mut writer = TextWriter::create(path).map_err(|e| format!("{label}: {e}"))?;
+    write_bed_to(writer.writer(), transcripts, &label)?;
+    writer.finish().map_err(|e| format!("{label}: {e}"))
 }
