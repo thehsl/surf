@@ -10,6 +10,7 @@ use crate::seq::{Motif2, NUM_MOTIF2, Strand, StrandSeqs, orient_interval};
 
 const STUDY_FOLDS: usize = 5;
 const MIN_MOTIF_PAIR_DIV: usize = 100;
+const PAIR_NEG_PER_POS: usize = 3;
 
 type StrandKey<'a> = (&'a str, Strand);
 type LocusEntry = (i64, i64, usize);
@@ -356,25 +357,30 @@ impl PairClassifier {
                     ^ (tr.span.1 as u64).rotate_left(17)
                     ^ (tr.strand as u64);
                 let mut samples = Vec::with_capacity(n_valid * 2);
-                for (idx, &(donor_pos, donor_motif, acceptor_pos, _)) in
-                    valid_introns.iter().enumerate()
-                {
+                for &(donor_pos, donor_motif, acceptor_pos, _) in &valid_introns {
                     samples.push(((tr.seqid, tr.strand, donor_pos, acceptor_pos), true));
-                    let start_offset = 1 + (splitmix64(&mut rng) as usize) % (n_valid - 1);
-                    for step in 0..(n_valid - 1) {
-                        let (_, _, neg_acceptor_pos, neg_acceptor_motif) =
-                            valid_introns[(idx + start_offset + step) % n_valid];
-                        if motif_pairs.contains(donor_motif, neg_acceptor_motif)
-                            && !true_pairs.contains(&(
-                                tr.seqid,
-                                tr.strand,
-                                donor_pos,
-                                neg_acceptor_pos,
-                            ))
-                        {
+                    let forward_negs: Vec<_> = valid_introns
+                        .iter()
+                        .filter(|&&(_, _, neg_acceptor_pos, neg_acceptor_motif)| {
+                            neg_acceptor_pos >= donor_pos + 2
+                                && motif_pairs.contains(donor_motif, neg_acceptor_motif)
+                                && !true_pairs.contains(&(
+                                    tr.seqid,
+                                    tr.strand,
+                                    donor_pos,
+                                    neg_acceptor_pos,
+                                ))
+                        })
+                        .map(|&(_, _, neg_acceptor_pos, _)| neg_acceptor_pos)
+                        .collect();
+                    if !forward_negs.is_empty() {
+                        let take_count = PAIR_NEG_PER_POS.min(forward_negs.len());
+                        let start_offset = (splitmix64(&mut rng) as usize) % forward_negs.len();
+                        for step in 0..take_count {
+                            let neg_acceptor_pos =
+                                forward_negs[(start_offset + step) % forward_negs.len()];
                             samples
                                 .push(((tr.seqid, tr.strand, donor_pos, neg_acceptor_pos), false));
-                            break;
                         }
                     }
                 }
@@ -436,7 +442,7 @@ impl PairClassifier {
                 pair_indices: &pair_indices,
             },
             &labels,
-            1e-4,
+            1e-3,
             30,
             1337,
         )?;
