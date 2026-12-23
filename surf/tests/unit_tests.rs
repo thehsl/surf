@@ -357,6 +357,8 @@ fn test_gff3_dataset_phase_utr_and_passthrough() {
     let stats = refine_dataset(&mut ds, &strand_seqs);
     assert!(stats.passed_through);
     assert_eq!(stats.repaired_tx, 0);
+    assert_eq!(stats.pruned_tx, 0);
     assert!(!ds.txs[0].modified);
+    assert!(!ds.txs[0].pruned);
     assert_eq!(ds.txs[0].cds, vec![(51, 97), (150, 180)]);
 }

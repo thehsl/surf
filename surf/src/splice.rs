@@ -621,6 +621,7 @@ pub struct RefineStats {
     pub passed_through: bool,
     pub repaired_tx: usize,
     pub boundaries_shifted: usize,
+    pub pruned_tx: usize,
     pub accepted_motifs: Vec<(usize, usize)>,
     pub rejected_motifs: Vec<(usize, usize)>,
 }
@@ -1223,16 +1224,36 @@ pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -
         .txs
         .par_iter()
         .map(|tr| {
-            let view = genome.view(&tr.seqid, tr.strand)?;
+            let Some(view) = genome.view(&tr.seqid, tr.strand) else {
+                return (None, 0usize, false);
+            };
             let seq_len = view.seq.len() as i64;
             let orig_cds = orient_cds(&tr.cds, tr.strand, seq_len);
-            let (repaired, shifted) = repair_invalid_tx(&model, view, &orig_cds, min_intron)?;
-            Some((orient_cds(&repaired, tr.strand, seq_len), shifted))
+            if orig_cds.len() < 2 {
+                return (None, 0usize, false);
+            }
+            let (cur_cds, shifted) = repair_invalid_tx(&model, view, &orig_cds, min_intron)
+                .unwrap_or_else(|| (orig_cds.clone(), 0));
+            let ss_sum: f64 = cur_cds
+                .windows(2)
+                .filter(|w| w[1].0 > w[0].1 + 1)
+                .map(|w| {
+                    model.wavelet_site_llr(view, w[0].1 + 1, true)
+                        + model.wavelet_site_llr(view, w[1].0 - 2, false)
+                })
+                .sum();
+            let pruned = ss_sum < 0.0;
+            let changed =
+                (!pruned && shifted > 0).then(|| orient_cds(&cur_cds, tr.strand, seq_len));
+            (changed, shifted, pruned)
         })
         .collect();
 
-    for (tr, edit) in dataset.txs.iter_mut().zip(edits) {
-        if let Some((cds, sh)) = edit {
+    for (tr, (new_cds, sh, pruned)) in dataset.txs.iter_mut().zip(edits) {
+        if pruned {
+            tr.pruned = true;
+            stats.pruned_tx += 1;
+        } else if let Some(cds) = new_cds {
             tr.apply_cds(cds);
             stats.repaired_tx += 1;
             stats.boundaries_shifted += sh;

@@ -73,13 +73,14 @@ fn main() -> ExitCode {
         let stats = refine_dataset(&mut dataset, &strand_seqs);
         if verbose {
             eprintln!(
-                "tx={} clean={} introns={} pass={} repaired={} boundaries={} motifs_ok=[{}] motifs_rej=[{}]",
+                "tx={} clean={} introns={} pass={} repaired={} boundaries={} pruned={} motifs_ok=[{}] motifs_rej=[{}]",
                 stats.total_tx,
                 stats.clean_tx,
                 stats.clean_introns,
                 stats.passed_through,
                 stats.repaired_tx,
                 stats.boundaries_shifted,
+                stats.pruned_tx,
                 fmt_pairs(&stats.accepted_motifs),
                 fmt_pairs(&stats.rejected_motifs),
             );

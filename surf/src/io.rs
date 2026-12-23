@@ -192,7 +192,7 @@ pub fn write_gff3_to<W: Write + ?Sized>(
         writeln_checked(format_args!("##gff-version 3"))?;
     }
     let mut by_gene: BTreeMap<(&str, &str), Vec<&RefinedTx>> = BTreeMap::new();
-    for tr in &dataset.txs {
+    for tr in dataset.txs.iter().filter(|tr| !tr.pruned) {
         by_gene.entry((&tr.seqid, &tr.gid)).or_default().push(tr);
     }
     for ((seqid, gid), group) in by_gene {
