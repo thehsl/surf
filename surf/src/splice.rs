@@ -4,7 +4,7 @@ use rayon::prelude::*;
 
 use crate::eval::{EvalReport, evaluate_splicing};
 use crate::gff3::{Gff3Dataset, OrientedTx, Span, Transcript, merge};
-use crate::haar::{HaarIndex, SITE_FEAT_DIM};
+use crate::haar::{HAAR_HALF_WIDTH, HaarIndex, SITE_FEAT_DIM};
 use crate::mlp::{MlpModel, RowSource, fit_mlp};
 use crate::seq::{Motif2, NUM_MOTIF2, Strand, StrandSeqs, base_code, orient_interval};
 
@@ -640,15 +640,222 @@ impl SpliceModel {
     }
 
     #[inline]
-    fn wavelet_site_llr(&self, view: StrandView<'_>, pos: i64, is_donor: bool) -> f64 {
+    fn site_score(&self, view: StrandView<'_>, pos: i64, is_donor: bool) -> (f64, f64) {
         let mut feat = [0.0f64; SITE_FEAT_DIM];
         view.haar.eval_site_features(pos, &mut feat);
-        if is_donor {
-            self.donor_classifier.wavelet_llr(&feat)
+        let clf = if is_donor {
+            &self.donor_classifier
         } else {
-            self.acceptor_classifier.wavelet_llr(&feat)
+            &self.acceptor_classifier
+        };
+        let logit = clf.model.score(&feat);
+        (logit, logit - clf.prior_logit)
+    }
+}
+
+fn prefix_state(seq: &[u8], cds: &[Span], mut idx: usize, mut hi: i64, frame: usize) -> u8 {
+    let need = frame % 3;
+    let (mut bases, mut got) = ([0u8; 2], 0);
+    while got < need {
+        while hi > cds[idx].0 && got < need {
+            hi -= 1;
+            bases[got] = seq[(hi - 1) as usize];
+            got += 1;
+        }
+        if got < need {
+            if idx == 0 {
+                return [0, 1, 3][need];
+            }
+            idx -= 1;
+            hi = cds[idx].1 + 1;
         }
     }
+    bases[..need]
+        .iter()
+        .rev()
+        .fold(0, |st, &b| step_orf_base(st, b, true).unwrap_or(0))
+}
+
+fn no_stop(
+    seq: &[u8],
+    cds: &[Span],
+    mut idx: usize,
+    mut pos: i64,
+    mut rem: i64,
+    mut st: u8,
+) -> bool {
+    while rem > 0 && idx < cds.len() {
+        if pos > cds[idx].1 {
+            idx += 1;
+            if idx == cds.len() {
+                break;
+            }
+            pos = cds[idx].0;
+            continue;
+        }
+        let allow = idx + 1 == cds.len() && pos == cds[idx].1;
+        let Some(next) = step_orf_base(st, seq[(pos - 1) as usize], allow) else {
+            return false;
+        };
+        st = next;
+        pos += 1;
+        rem -= 1;
+    }
+    true
+}
+
+fn positive_sites(
+    model: &SpliceModel,
+    view: StrandView<'_>,
+    lo: i64,
+    hi: i64,
+    is_donor: bool,
+) -> Vec<(i64, f64)> {
+    let mask = if is_donor {
+        &model.donor_classifier.motif_mask
+    } else {
+        &model.acceptor_classifier.motif_mask
+    };
+    (lo.max(1)..=hi.min(view.seq.len() as i64 - 1))
+        .filter_map(|pos| {
+            let motif = Motif2::at(view.seq, pos)?;
+            if !mask[motif.index()] {
+                return None;
+            }
+            let logit = model.site_score(view, pos, is_donor).0;
+            (logit > 0.0).then_some((pos, logit))
+        })
+        .collect()
+}
+
+fn refine_tx_cds(
+    model: &SpliceModel,
+    view: StrandView<'_>,
+    orig_cds: &[Span],
+) -> (Vec<Span>, usize) {
+    let mut out = orig_cds.to_vec();
+    let (mut shifted, mut k, mut frame) = (0usize, 0usize, 0usize);
+    while k + 1 < out.len() {
+        let (d, a) = (out[k].1 + 1, out[k + 1].0 - 2);
+        let d_frame = (frame + (out[k].1 - out[k].0 + 1) as usize) % 3;
+        let (wd, wa) = if a >= d + 2 {
+            (
+                model.site_score(view, d, true).1,
+                model.site_score(view, a, false).1,
+            )
+        } else {
+            (f64::NEG_INFINITY, f64::NEG_INFINITY)
+        };
+        if a >= d + 2 && prob_prod_logit(wd, wa) >= 0.0 {
+            frame = d_frame;
+            k += 1;
+            continue;
+        }
+        let d_lo = (d - HAAR_HALF_WIDTH).max(out[k].0 + if k == 0 { 3 } else { 1 });
+        let d_hi = (d + HAAR_HALF_WIDTH).min(a - 2);
+        let a_lo = (a - HAAR_HALF_WIDTH).max(d + 2);
+        let a_hi = (a + HAAR_HALF_WIDTH).min(out[k + 1].1 - if k + 2 == out.len() { 5 } else { 2 });
+        let d_cands = positive_sites(model, view, d_lo, d_hi, true);
+        let a_cands = positive_sites(model, view, a_lo, a_hi, false);
+        let d_st = prefix_state(view.seq, &out, k, d, d_frame);
+        let mut best: Option<(f64, i64, i64)> = None;
+        for &(nd, dl) in &d_cands {
+            if (d..nd)
+                .try_fold(d_st, |st, p| {
+                    step_orf_base(st, view.seq[(p - 1) as usize], false)
+                })
+                .is_none()
+            {
+                continue;
+            }
+            let nf = (frame + (nd - out[k].0) as usize) % 3;
+            let j_st = prefix_state(view.seq, &out, k, nd, nf);
+            for &(na, al) in &a_cands {
+                if na < nd + 2 || ((nd - d) - (na - a)).rem_euclid(3) != 0 {
+                    continue;
+                }
+                let score = prob_prod_logit(dl, al);
+                if score <= 0.0 || best.is_some_and(|(cur, _, _)| score <= cur) {
+                    continue;
+                }
+                let count = if na < a {
+                    (a - na) + ((3 - d_frame) % 3) as i64
+                } else {
+                    ((3 - nf) % 3) as i64
+                };
+                if no_stop(view.seq, &out, k + 1, na + 2, count, j_st) {
+                    best = Some((score, nd, na));
+                }
+            }
+        }
+        if let Some((_, nd, na)) = best {
+            out[k].1 = nd - 1;
+            out[k + 1].0 = na + 2;
+            shifted += usize::from(nd != d) + usize::from(na != a);
+            frame = (frame + (out[k].1 - out[k].0 + 1) as usize) % 3;
+            k += 1;
+            continue;
+        }
+        let tail = ((3 - d_frame) % 3) as i64;
+        if a >= d + 2
+            && wd < 0.0
+            && wa < 0.0
+            && (a - d + 2).rem_euclid(3) == 0
+            && (d..=a + 1)
+                .try_fold(d_st, |st, p| {
+                    step_orf_base(st, view.seq[(p - 1) as usize], false)
+                })
+                .is_some_and(|st| no_stop(view.seq, &out, k + 1, a + 2, tail, st))
+        {
+            out[k].1 = out[k + 1].1;
+            out.remove(k + 1);
+            continue;
+        }
+        frame = d_frame;
+        k += 1;
+    }
+
+    let (mut final_cds, mut seg_frame, total) = (Vec::with_capacity(out.len()), 0usize, out.len());
+    for (idx, &(ex_lo, ex_hi)) in out.iter().enumerate() {
+        let lo = ex_lo + if idx == 0 { 3 } else { 1 };
+        let hi = ex_hi - if idx + 1 == total { 5 } else { 2 };
+        let mut pairs = Vec::new();
+        if hi >= lo + 2 {
+            let d_cands = positive_sites(model, view, lo, hi - 2, true);
+            let a_cands = positive_sites(model, view, lo + 2, hi, false);
+            for &(d, dl) in &d_cands {
+                let jf = (seg_frame + (d - ex_lo) as usize) % 3;
+                let j_st = prefix_state(view.seq, &out, idx, d, jf);
+                let tail = ((3 - jf) % 3) as i64;
+                for &(a, al) in &a_cands {
+                    let score = prob_prod_logit(dl, al);
+                    if a >= d + 2
+                        && (a - d + 2).rem_euclid(3) == 0
+                        && score > 0.0
+                        && no_stop(view.seq, &out, idx, a + 2, tail, j_st)
+                    {
+                        pairs.push((score, d, a));
+                    }
+                }
+            }
+        }
+        pairs.sort_unstable_by(|x, y| y.0.total_cmp(&x.0));
+        let mut chosen: Vec<(i64, i64)> = Vec::new();
+        for (_, d, a) in pairs {
+            if chosen.iter().all(|&(pd, pa)| a + 3 <= pd || pa + 3 <= d) {
+                chosen.push((d, a));
+            }
+        }
+        chosen.sort_unstable();
+        let mut cur_lo = ex_lo;
+        for (d, a) in chosen {
+            final_cds.push((cur_lo, d - 1));
+            cur_lo = a + 2;
+        }
+        final_cds.push((cur_lo, ex_hi));
+        seg_frame = (seg_frame + (ex_hi - ex_lo + 1) as usize) % 3;
+    }
+    (final_cds, shifted)
 }
 
 pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -> RefineStats {
@@ -701,40 +908,38 @@ pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -
         return stats;
     };
 
-    let pruned_flags: Vec<bool> = dataset
+    let edits: Vec<_> = dataset
         .txs
         .par_iter()
         .map(|tr| {
             let Some(view) = genome.view(&tr.seqid, tr.strand) else {
-                return false;
+                return (None, 0usize);
             };
             let seq_len = view.seq.len() as i64;
             let orig_cds = orient_cds(&tr.cds, tr.strand, seq_len);
-            if orig_cds.len() < 2 {
-                return false;
-            }
             let (atg, stop, _, _) = cds_valid_orf(&orig_cds, view.seq);
-            if !atg || !stop {
-                return false;
+            let all_gt_ag = orig_cds.windows(2).all(|w| {
+                w[1].0 <= w[0].1 + 1
+                    || (w[1].0 - w[0].1 > MIN_INTRON_LEN
+                        && model
+                            .motif_pairs
+                            .intron_ok(view.seq, w[0].1 + 1, w[1].0 - 1))
+            });
+            if !atg || !stop || !all_gt_ag {
+                return (None, 0usize);
             }
-            let ss_sum: f64 = orig_cds
-                .windows(2)
-                .filter(|w| w[1].0 > w[0].1 + 1)
-                .map(|w| {
-                    prob_prod_logit(
-                        model.wavelet_site_llr(view, w[0].1 + 1, true),
-                        model.wavelet_site_llr(view, w[1].0 - 2, false),
-                    )
-                })
-                .sum();
-            ss_sum < 0.0
+            let (new_cds, sh) = refine_tx_cds(&model, view, &orig_cds);
+            let changed =
+                Some(orient_cds(&new_cds, tr.strand, seq_len)).filter(|cds| *cds != tr.cds);
+            (changed, sh)
         })
         .collect();
 
-    for (tr, pruned) in dataset.txs.iter_mut().zip(pruned_flags) {
-        if pruned {
-            tr.pruned = true;
-            stats.pruned_tx += 1;
+    for (tr, (new_cds, sh)) in dataset.txs.iter_mut().zip(edits) {
+        if let Some(cds) = new_cds {
+            tr.apply_cds(cds);
+            stats.repaired_tx += 1;
+            stats.boundaries_shifted += sh;
         }
     }
     stats

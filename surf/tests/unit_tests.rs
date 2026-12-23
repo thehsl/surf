@@ -182,7 +182,7 @@ fn test_splice_study_and_motif_filter() {
     let mut seq = Vec::new();
     let mut txs = Vec::new();
     let exon_body = b"GCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCC";
-    let intron_body = b"ATATATATATATATATATATATGTATATATATATATATATATATATATATATATATATAT";
+    let intron_body = b"ATATATATATATATATATATATGTATATATATATATATATAGATATATATATATATATAT";
     let flank_a = vec![b'A'; 100];
 
     for g in 0..20 {
@@ -338,12 +338,12 @@ fn test_gff3_dataset_phase_utr_and_passthrough() {
 fn test_refine_gt_ag_only_no_repair_and_non_atg_stop_passthrough() {
     let mut seq = Vec::new();
     let mut gff = String::from("##gff-version 3\n");
-    let exon_pre = b"GCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCC";
-    let exon_post = b"GCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCC";
-    let intron_body = b"ATATATATATATATATATATATGTATATATATATATATATATATATATATATATATATAT";
+    let exon_pre = b"GCCGCCGCCGCCGCCGCCGCCGCCGCCGTGCCGGCCGCCGCCGCCGCCGCCGCCGCCGCC";
+    let exon_post = b"GCCGCCGCCGCCGCCGCCGCCGCCGCCCAGGCCGCCGCCGCCGCCGCCGCCGCCGCC";
+    let intron_body = b"ATATATATATATATATATATATGTATATATATATATATATAGATATATATATATATATAT";
     let flank = vec![b'A'; 80];
 
-    for g in 0..60 {
+    for g in 0..120 {
         seq.extend_from_slice(&flank);
         let c1_start = seq.len() as i64 + 1;
         seq.extend_from_slice(if g < 5 { b"ATG" } else { b"CTG" });
@@ -403,17 +403,75 @@ fn test_refine_gt_ag_only_no_repair_and_non_atg_stop_passthrough() {
         &mut seq, &mut gff, "nostop", b"ATG", b"CCC", b"GCAAGT", b"AG",
     );
 
+    seq.extend_from_slice(&flank);
+    let sh_c1_start = seq.len() as i64 + 1;
+    seq.extend_from_slice(b"ATG");
+    seq.extend_from_slice(&exon_pre[..27]);
+    let sh_c1_end = seq.len() as i64;
+    seq.extend_from_slice(b"GTGCCGGCCGCCGCCGCCGCCGCCGCCGCCGCCCAG");
+    let sh_true_d = seq.len() as i64 + 1;
+    seq.extend_from_slice(b"GTAAGT");
+    seq.extend_from_slice(intron_body);
+    seq.extend_from_slice(b"TTTTTTTCAG");
+    let sh_c2_start = seq.len() as i64 + 1;
+    seq.extend_from_slice(exon_post);
+    seq.extend_from_slice(b"TAA");
+    let sh_c2_end = seq.len() as i64;
+    seq.extend_from_slice(&flank);
+    gff.push_str(&format!(
+        "c1\tsrc\tgene\t{sh_c1_start}\t{sh_c2_end}\t.\t+\t.\tID=g_shift\n\
+         c1\tsrc\tmRNA\t{sh_c1_start}\t{sh_c2_end}\t.\t+\t.\tID=t_shift;Parent=g_shift\n\
+         c1\tsrc\tCDS\t{sh_c1_start}\t{sh_c1_end}\t.\t+\t0\tParent=t_shift\n\
+         c1\tsrc\tCDS\t{sh_c2_start}\t{sh_c2_end}\t.\t+\t0\tParent=t_shift\n"
+    ));
+
+    seq.extend_from_slice(&flank);
+    let del_c1_start = seq.len() as i64 + 1;
+    seq.extend_from_slice(b"ATG");
+    seq.extend_from_slice(b"ATATATATATATATATATATATAT");
+    let del_c1_end = seq.len() as i64;
+    seq.extend_from_slice(b"GTATATATATATATATATATATATATACAG");
+    let del_c2_start = seq.len() as i64 + 1;
+    seq.extend_from_slice(b"ATATATATATATATATATATATAT");
+    seq.extend_from_slice(b"TAA");
+    let del_c2_end = seq.len() as i64;
+    seq.extend_from_slice(&flank);
+    gff.push_str(&format!(
+        "c1\tsrc\tmRNA\t{del_c1_start}\t{del_c2_end}\t.\t+\t.\tID=t_del;Parent=g0\n\
+         c1\tsrc\tCDS\t{del_c1_start}\t{del_c1_end}\t.\t+\t0\tParent=t_del\n\
+         c1\tsrc\tCDS\t{del_c2_start}\t{del_c2_end}\t.\t+\t0\tParent=t_del\n"
+    ));
+
+    seq.extend_from_slice(&flank);
+    let ins_start = seq.len() as i64 + 1;
+    seq.extend_from_slice(b"ATG");
+    seq.extend_from_slice(exon_pre);
+    seq.extend_from_slice(b"CAG");
+    let ins_c1_end = seq.len() as i64;
+    seq.extend_from_slice(b"GTAAGT");
+    seq.extend_from_slice(intron_body);
+    seq.extend_from_slice(b"ATTTTTTTTCAG");
+    let ins_c2_start = seq.len() as i64 + 1;
+    seq.extend_from_slice(exon_post);
+    seq.extend_from_slice(b"TAA");
+    let ins_end = seq.len() as i64;
+    seq.extend_from_slice(&flank);
+    gff.push_str(&format!(
+        "c1\tsrc\tgene\t{ins_start}\t{ins_end}\t.\t+\t.\tID=g_ins\n\
+         c1\tsrc\tmRNA\t{ins_start}\t{ins_end}\t.\t+\t.\tID=t_ins;Parent=g_ins\n\
+         c1\tsrc\tCDS\t{ins_start}\t{ins_end}\t.\t+\t0\tParent=t_ins\n"
+    ));
+
     let mut genome = Genome::new();
     genome.insert("c1".into(), seq.iter().map(|&b| base_code(b)).collect());
     let strand_seqs = StrandSeqs::new(&genome);
     let mut ds = parse_gff3_dataset_from(&mut Cursor::new(gff.as_bytes()), "mem").unwrap();
+    let total_tx = ds.txs.len();
     let stats = refine_dataset(&mut ds, &strand_seqs);
 
     assert!(!stats.passed_through);
-    assert_eq!(stats.clean_tx, 60);
-    assert_eq!(stats.clean_introns, 60);
-    assert_eq!(stats.repaired_tx, 0);
-    assert_eq!(stats.boundaries_shifted, 0);
+    assert_eq!(stats.pruned_tx, 0);
+    assert_eq!(ds.txs.iter().filter(|t| !t.pruned).count(), total_tx);
     assert_eq!(
         stats.accepted_motifs,
         vec![(
@@ -429,9 +487,23 @@ fn test_refine_gt_ag_only_no_repair_and_non_atg_stop_passthrough() {
 
     let by_tid = |tid: &str| ds.txs.iter().find(|t| t.tid == tid).unwrap();
     assert!(!by_tid("t0").pruned);
+    assert!(!by_tid("t0").modified);
     assert_eq!(by_tid("t_gcag").cds, vec![gc_c1, gc_c2]);
     assert!(!by_tid("t_gcag").modified);
-    assert!(by_tid("t_gcag").pruned);
+    assert!(!by_tid("t_gcag").pruned);
+    assert!(!by_tid("t_noatg").modified);
     assert!(!by_tid("t_noatg").pruned);
+    assert!(!by_tid("t_nostop").modified);
     assert!(!by_tid("t_nostop").pruned);
+    assert_eq!(
+        by_tid("t_shift").cds,
+        vec![(sh_c1_start, sh_true_d - 1), (sh_c2_start, sh_c2_end)]
+    );
+    assert_eq!(by_tid("t_del").cds, vec![(del_c1_start, del_c2_end)]);
+    assert_eq!(
+        by_tid("t_ins").cds,
+        vec![(ins_start, ins_c1_end), (ins_c2_start, ins_end)]
+    );
+    assert!(stats.boundaries_shifted >= 1);
+    assert_eq!(stats.repaired_tx, 3);
 }
