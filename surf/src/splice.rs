@@ -307,7 +307,8 @@ impl RowSource for PairRows<'_> {
 
 struct PairClassifier {
     model: MlpModel,
-    prior_logit: f64,
+    train_prior_logit: f64,
+    cond_prior_logit: f64,
 }
 
 impl PairClassifier {
@@ -446,9 +447,55 @@ impl PairClassifier {
             30,
             1337,
         )?;
+        let (n_true_introns, n_fwd_true_pairs) = transcripts
+            .par_iter()
+            .filter_map(|tr| {
+                let view = genome.view(tr.seqid, tr.strand)?;
+                let valid: Vec<_> = tr
+                    .introns
+                    .iter()
+                    .filter_map(|&(intron_start, intron_end)| {
+                        let (donor_pos, acceptor_pos) = (intron_start, intron_end - 1);
+                        let (donor_motif, acceptor_motif) = (
+                            Motif2::at(view.seq, donor_pos)?,
+                            Motif2::at(view.seq, acceptor_pos)?,
+                        );
+                        motif_pairs
+                            .contains(donor_motif, acceptor_motif)
+                            .then_some((donor_pos, donor_motif, acceptor_pos, acceptor_motif))
+                    })
+                    .collect();
+                let true_count = valid
+                    .iter()
+                    .map(|&(dp, _, ap, _)| (dp, ap))
+                    .collect::<HashSet<_>>()
+                    .len();
+                let mut donors: Vec<_> = valid.iter().map(|&(dp, dm, _, _)| (dp, dm)).collect();
+                donors.sort_unstable_by_key(|x| x.0);
+                donors.dedup_by_key(|x| x.0);
+                let mut acceptors: Vec<_> = valid.iter().map(|&(_, _, ap, am)| (ap, am)).collect();
+                acceptors.sort_unstable_by_key(|x| x.0);
+                acceptors.dedup_by_key(|x| x.0);
+                let mut fwd_pairs = 0usize;
+                for &(dp, dm) in &donors {
+                    for &(ap, am) in &acceptors {
+                        if dp + 2 <= ap && motif_pairs.contains(dm, am) {
+                            fwd_pairs += 1;
+                        }
+                    }
+                }
+                Some((true_count, fwd_pairs))
+            })
+            .reduce(|| (0usize, 0usize), |(t1, f1), (t2, f2)| (t1 + t2, f1 + f2));
+        let cond_prior_logit = laplace_logit(
+            n_true_introns,
+            n_fwd_true_pairs.saturating_sub(n_true_introns),
+        );
+
         Some(Self {
             model,
-            prior_logit: laplace_logit(n_pos, n_neg),
+            train_prior_logit: laplace_logit(n_pos, n_neg),
+            cond_prior_logit,
         })
     }
 
@@ -463,13 +510,14 @@ impl PairClassifier {
 
     #[inline]
     fn llr(&self, donor_hidden: &[f64; MLP_HIDDEN], acceptor_hidden: &[f64; MLP_HIDDEN]) -> f64 {
-        self.model.score_from_preact(donor_hidden, acceptor_hidden) - self.prior_logit
+        self.model.score_from_preact(donor_hidden, acceptor_hidden) - self.train_prior_logit
     }
 }
 
 struct CandidateSite {
     pos: i64,
     motif: Motif2,
+    llr: f64,
     pair_hidden: [f64; MLP_HIDDEN],
 }
 
@@ -604,18 +652,28 @@ impl SpliceModel {
                 continue;
             }
             view.haar.eval_site_features(pos, &mut site_features);
-            let is_donor = can_be_donor && self.donor_classifier.llr(&site_features, motif) > 0.0;
-            let is_acceptor =
-                can_be_acceptor && self.acceptor_classifier.llr(&site_features, motif) > 0.0;
+            let donor_llr = if can_be_donor {
+                self.donor_classifier.llr(&site_features, motif)
+            } else {
+                f64::NEG_INFINITY
+            };
+            let acceptor_llr = if can_be_acceptor {
+                self.acceptor_classifier.llr(&site_features, motif)
+            } else {
+                f64::NEG_INFINITY
+            };
+            let is_donor = donor_llr > 0.0;
+            let is_acceptor = acceptor_llr > 0.0;
             if !is_donor && !is_acceptor {
                 continue;
             }
             if self.pair_classifier.is_some() {
                 view.haar.eval_pair_features(pos, &mut pair_features);
             }
-            let make_candidate = |is_donor_role: bool| CandidateSite {
+            let make_candidate = |llr: f64, is_donor_role: bool| CandidateSite {
                 pos,
                 motif,
+                llr,
                 pair_hidden: self
                     .pair_classifier
                     .as_ref()
@@ -624,10 +682,10 @@ impl SpliceModel {
                     }),
             };
             if is_donor {
-                donor_candidates.push(make_candidate(true));
+                donor_candidates.push(make_candidate(donor_llr, true));
             }
             if is_acceptor {
-                acceptor_candidates.push(make_candidate(false));
+                acceptor_candidates.push(make_candidate(acceptor_llr, false));
             }
         }
         if donor_candidates.is_empty() || acceptor_candidates.is_empty() {
@@ -641,13 +699,21 @@ impl SpliceModel {
             {
                 donor_end += 1;
             }
+            let acceptor_logit = acceptor.llr + self.acceptor_classifier.prior_logit;
             for donor in &donor_candidates[..donor_end] {
-                if self.motif_pairs.contains(donor.motif, acceptor.motif)
-                    && self
-                        .pair_classifier
-                        .as_ref()
-                        .is_none_or(|clf| clf.llr(&donor.pair_hidden, &acceptor.pair_hidden) > 0.0)
-                {
+                if !self.motif_pairs.contains(donor.motif, acceptor.motif) {
+                    continue;
+                }
+                let donor_logit = donor.llr + self.donor_classifier.prior_logit;
+                let passes = match self.pair_classifier.as_ref() {
+                    Some(clf) => {
+                        let pair_llr = clf.llr(&donor.pair_hidden, &acceptor.pair_hidden);
+                        pair_llr > 0.0
+                            && donor_logit + acceptor_logit + pair_llr + clf.cond_prior_logit > 0.0
+                    }
+                    None => donor_logit + acceptor_logit > 0.0,
+                };
+                if passes {
                     introns.push((donor.pos, acceptor.pos + 1));
                 }
             }
