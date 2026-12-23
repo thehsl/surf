@@ -4,26 +4,19 @@ use rayon::prelude::*;
 
 use crate::eval::{EvalReport, evaluate_splicing};
 use crate::gff3::{Gff3Dataset, OrientedTx, Span, Transcript, merge};
-use crate::haar::{HaarIndex, SITE_FEAT_DIM};
+use crate::haar::{HAAR_HALF_WIDTH, HaarIndex, SITE_FEAT_DIM};
 use crate::mlp::{MlpModel, RowSource, fit_mlp};
 use crate::seq::{Motif2, NUM_MOTIF2, Strand, StrandSeqs, orient_interval};
 
 const STUDY_FOLDS: usize = 5;
 const MIN_MOTIF_PAIR_DIV: usize = 100;
-const PRIMARY_MOTIF_DIV: usize = 20;
-const MINOR_MOTIF_DIV: usize = 200;
-const MINOR_CHECK_LIMIT: usize = 200;
-const MINOR_BEATEN_MAX: f64 = 0.22;
-const MIN_CLEAN_TX: usize = 40;
-const MIN_CLEAN_INTRONS: usize = 40;
-const REPAIR_WINDOW: i64 = 90;
-const MAX_REPAIR_CANDS: usize = 16;
-const N_ORF_STATES: usize = 6;
+const MOTIF_SIGN_ALPHA: f64 = 0.05;
+const MIN_INTRON_LEN: i64 = 4;
 
 type StrandKey<'a> = (&'a str, Strand);
 type StrandSpans<'a> = HashMap<StrandKey<'a>, Vec<Span>>;
 type StrandSites<'a> = HashMap<StrandKey<'a>, HashSet<i64>>;
-type ValidatedMotifs = (MotifPairFilter, i64, Vec<(usize, usize)>);
+type ValidatedMotifs = (MotifPairFilter, Vec<(usize, usize)>);
 type LocusEntry = (i64, i64, usize);
 
 #[derive(Clone, Copy)]
@@ -647,15 +640,55 @@ fn step_orf_base(state: u8, base: u8, allow_stop: bool) -> Option<u8> {
 }
 
 #[inline]
-fn advance_orf(trans: &mut [Option<u8>; N_ORF_STATES], base: u8, allow_stop: bool) -> bool {
-    let mut alive = false;
-    for slot in trans.iter_mut() {
-        if let Some(st) = *slot {
-            *slot = step_orf_base(st, base, allow_stop);
-            alive |= slot.is_some();
+fn frame_state(frame: usize) -> u8 {
+    match frame % 3 {
+        0 => 0,
+        1 => 1,
+        _ => 3,
+    }
+}
+
+fn prefix_orf_state(seq: &[u8], end_excl_1b: i64, min_lo_1b: i64, frame: usize) -> u8 {
+    let prefix = frame % 3;
+    if prefix > 0 && end_excl_1b - prefix as i64 >= min_lo_1b {
+        let mut st = 0u8;
+        for pos in (end_excl_1b - prefix as i64)..end_excl_1b {
+            st = step_orf_base(st, seq[(pos - 1) as usize], true).unwrap_or(0);
+        }
+        st
+    } else {
+        frame_state(frame)
+    }
+}
+
+fn range_has_stop(seq: &[u8], mut st: u8, lo_1b: i64, hi_1b: i64, allow_last_stop: bool) -> bool {
+    for pos in lo_1b..=hi_1b {
+        let Some(next) =
+            step_orf_base(st, seq[(pos - 1) as usize], allow_last_stop && pos == hi_1b)
+        else {
+            return true;
+        };
+        st = next;
+    }
+    false
+}
+
+fn binom_half_upper_tail(n: usize, k: usize) -> f64 {
+    if k == 0 {
+        return 1.0;
+    }
+    let log_p = -(n as f64) * std::f64::consts::LN_2;
+    let mut log_binom = 0.0f64;
+    let mut sum = 0.0f64;
+    for i in 0..=n {
+        if i >= k {
+            sum += (log_p + log_binom).exp();
+        }
+        if i < n {
+            log_binom += ((n - i) as f64 / (i + 1) as f64).ln();
         }
     }
-    alive
+    sum.min(1.0)
 }
 
 fn orient_cds(cds: &[Span], strand: Strand, seq_len: i64) -> Vec<Span> {
@@ -699,40 +732,31 @@ fn cds_valid_orf(cds: &[Span], seq: &[u8]) -> (bool, bool, bool, i64) {
     (has_atg, has_stop, ok && st == 0, total_len)
 }
 
-fn quantile_in_place(vals: &mut [f64], q: f64) -> f64 {
-    if vals.is_empty() {
-        return 0.0;
-    }
-    vals.sort_unstable_by(f64::total_cmp);
-    vals[((vals.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize]
-}
-
 fn fit_validated_motifs(
     oriented: &[&OrientedTx<'_>],
     genome: &IndexedGenome<'_>,
 ) -> Option<ValidatedMotifs> {
     let (counts, total) = MotifPairFilter::count_pairs(oriented.iter().copied(), genome);
-    if total < 4 {
+    if total < MIN_INTRON_LEN as usize {
         return None;
     }
-    let mut motifs = MotifPairFilter::from_counts(&counts, 1.max(total / PRIMARY_MOTIF_DIV))?;
-    let mut lens: Vec<f64> = oriented
-        .iter()
-        .flat_map(|tr| tr.introns.iter().map(|&(s, e)| (e - s + 1) as f64))
-        .collect();
-    let min_intron = (quantile_in_place(&mut lens, 0.01).round() as i64).clamp(20, 45);
-    let minor_min = 4.max(total / MINOR_MOTIF_DIV);
+    let max_c = counts.iter().flatten().copied().max().unwrap_or(0);
+    let mut motifs = MotifPairFilter::from_counts(&counts, max_c.max(1))?;
     let mut minor_cands = Vec::new();
+    let mut rejected = Vec::new();
     for (di, row) in counts.iter().enumerate() {
         for (ai, &cnt) in row.iter().enumerate() {
-            if cnt >= minor_min && (motifs.allowed_pairs[di] & (1u16 << ai)) == 0 {
-                minor_cands.push((di, ai));
+            if cnt > 0 && (motifs.allowed_pairs[di] & (1u16 << ai)) == 0 {
+                if 0.5f64.powi(cnt as i32) < MOTIF_SIGN_ALPHA {
+                    minor_cands.push((di, ai));
+                } else {
+                    rejected.push((di, ai));
+                }
             }
         }
     }
-    let mut rejected = Vec::new();
     if minor_cands.is_empty() {
-        return Some((motifs, min_intron, rejected));
+        return Some((motifs, rejected));
     }
     let primary_oriented: Vec<_> = oriented
         .iter()
@@ -740,20 +764,20 @@ fn fit_validated_motifs(
         .filter(|tr| {
             genome.view(tr.seqid, tr.strand).is_some_and(|view| {
                 !tr.introns.is_empty()
-                    && tr
-                        .introns
-                        .iter()
-                        .all(|&(s, e)| e - s + 1 >= min_intron && motifs.intron_ok(view.seq, s, e))
+                    && tr.introns.iter().all(|&(s, e)| {
+                        e - s + 1 >= MIN_INTRON_LEN && motifs.intron_ok(view.seq, s, e)
+                    })
             })
         })
         .collect();
-    if primary_oriented.len() < MIN_CLEAN_TX {
+    let primary_introns: usize = primary_oriented.iter().map(|t| t.introns.len()).sum();
+    if primary_introns < SITE_FEAT_DIM {
         rejected.extend(minor_cands);
-        return Some((motifs, min_intron, rejected));
+        return Some((motifs, rejected));
     }
     let Some((d_clf, a_clf)) = SiteClassifier::fit_pair(genome, primary_oriented, &motifs) else {
         rejected.extend(minor_cands);
-        return Some((motifs, min_intron, rejected));
+        return Some((motifs, rejected));
     };
     let mut by_pair: HashMap<(usize, usize), Vec<(&OrientedTx<'_>, usize)>> = HashMap::new();
     let mut seen_iv = HashSet::new();
@@ -768,10 +792,7 @@ fn fit_validated_motifs(
             if let (Some(dm), Some(am)) = (Motif2::at(view.seq, s), Motif2::at(view.seq, e - 1)) {
                 let key = (dm.index(), am.index());
                 if minor_cands.contains(&key) {
-                    let slot = by_pair.entry(key).or_default();
-                    if slot.len() < MINOR_CHECK_LIMIT {
-                        slot.push((tr, k));
-                    }
+                    by_pair.entry(key).or_default().push((tr, k));
                 }
             }
         }
@@ -806,10 +827,9 @@ fn fit_validated_motifs(
                 alt.push((eval_w(view, p, is_donor), p, m));
             }
         }
-        alt.sort_unstable_by(|x, y| y.0.total_cmp(&x.0));
-        alt.truncate(8);
         alt
     };
+    let alpha_adj = MOTIF_SIGN_ALPHA / minor_cands.len() as f64;
     let mut accepted = Vec::new();
     for (di, ai) in minor_cands {
         let Some(samples) = by_pair.get(&(di, ai)) else {
@@ -817,7 +837,7 @@ fn fit_validated_motifs(
             continue;
         };
         let mut scores = Vec::with_capacity(samples.len());
-        let mut beaten = 0usize;
+        let mut wins = 0usize;
         for &(tr, k) in samples {
             let Some(view) = genome.view(tr.seqid, tr.strand) else {
                 continue;
@@ -837,8 +857,8 @@ fn fit_validated_motifs(
                 s,
                 dm0,
                 d0_sc,
-                (s - 30).max(tr.span.0 + 1),
-                (s + 30).min(a_pos - min_intron),
+                (s - HAAR_HALF_WIDTH).max(tr.span.0 + 1),
+                (s + HAAR_HALF_WIDTH).min(a_pos - 2),
                 true,
             );
             let a_alt = gather_alt(
@@ -846,15 +866,15 @@ fn fit_validated_motifs(
                 a_pos,
                 am0,
                 a0_sc,
-                (a_pos - 30).max(s + min_intron),
-                (a_pos + 30).min(tr.span.1 - 1),
+                (a_pos - HAAR_HALF_WIDTH).max(s + 2),
+                (a_pos + HAAR_HALF_WIDTH).min(tr.span.1 - 1),
                 false,
             );
             let mut best = f64::NEG_INFINITY;
             for &(ds, dp, dm) in &d_alt {
                 for &(as_, ap, am) in &a_alt {
                     if (dp != s || ap != a_pos)
-                        && ap + 1 - dp + 1 >= min_intron
+                        && ap >= dp + 2
                         && motifs.contains(dm, am)
                         && ((dp - s) - (ap - a_pos)) % 3 == 0
                     {
@@ -862,8 +882,8 @@ fn fit_validated_motifs(
                     }
                 }
             }
-            if best > base + 2.0 {
-                beaten += 1;
+            if base >= best {
+                wins += 1;
             }
         }
         scores.sort_unstable_by(f64::total_cmp);
@@ -872,8 +892,8 @@ fn fit_validated_motifs(
         } else {
             scores[(scores.len() - 1) / 2]
         };
-        let frac = beaten as f64 / scores.len().max(1) as f64;
-        if frac < MINOR_BEATEN_MAX && med > 0.0 {
+        if !scores.is_empty() && med > 0.0 && binom_half_upper_tail(scores.len(), wins) < alpha_adj
+        {
             accepted.push((di, ai));
         } else {
             rejected.push((di, ai));
@@ -882,7 +902,7 @@ fn fit_validated_motifs(
     for (di, ai) in accepted {
         motifs.add_pair(di, ai);
     }
-    Some((motifs, min_intron, rejected))
+    Some((motifs, rejected))
 }
 
 impl SpliceModel {
@@ -915,19 +935,15 @@ impl SpliceModel {
     }
 }
 
-#[derive(Clone)]
 struct RepairCand {
     pos: i64,
     motif: Motif2,
-    is_seed: bool,
-    valid: bool,
     llr: f64,
 }
 
 fn gather_repair_cands(
     model: &SpliceModel,
     view: StrandView<'_>,
-    seed_pos: i64,
     lo: i64,
     hi: i64,
     is_donor: bool,
@@ -939,37 +955,17 @@ fn gather_repair_cands(
         &model.acceptor_classifier.motif_mask
     };
     let mut cands = Vec::new();
-    let mut seed_cand = None;
     for pos in lo.max(1)..=hi.min(seq_len - 1) {
-        let Some(motif) = Motif2::at(view.seq, pos) else {
-            continue;
-        };
-        let is_seed = pos == seed_pos;
-        let valid = mask[motif.index()];
-        if !valid && !is_seed {
-            continue;
-        }
-        let cand = RepairCand {
-            pos,
-            motif,
-            is_seed,
-            valid,
-            llr: model.wavelet_site_llr(view, pos, is_donor),
-        };
-        if is_seed {
-            seed_cand = Some(cand);
-        } else {
-            cands.push(cand);
+        if let Some(motif) = Motif2::at(view.seq, pos)
+            && mask[motif.index()]
+        {
+            cands.push(RepairCand {
+                pos,
+                motif,
+                llr: model.wavelet_site_llr(view, pos, is_donor),
+            });
         }
     }
-    if cands.len() > MAX_REPAIR_CANDS {
-        cands.sort_unstable_by(|a, b| b.llr.total_cmp(&a.llr));
-        cands.truncate(MAX_REPAIR_CANDS);
-    }
-    if let Some(sc) = seed_cand {
-        cands.push(sc);
-    }
-    cands.sort_unstable_by_key(|c| c.pos);
     cands
 }
 
@@ -977,178 +973,78 @@ fn repair_invalid_tx(
     model: &SpliceModel,
     view: StrandView<'_>,
     cds: &[Span],
-    min_intron: i64,
 ) -> Option<(Vec<Span>, usize)> {
     let m = cds.len();
     if m < 2 {
         return None;
     }
-    let has_invalid = cds.windows(2).any(|w| {
-        !model
-            .motif_pairs
-            .intron_ok(view.seq, w[0].1 + 1, w[1].0 - 1)
-    });
-    if !has_invalid {
-        return None;
-    }
-    let mut intron_d = Vec::with_capacity(m - 1);
-    let mut intron_a = Vec::with_capacity(m - 1);
+    let mut out = cds.to_vec();
+    let mut shifted = 0usize;
+    let mut frame = 0usize;
     for k in 0..(m - 1) {
-        let (d, a) = (cds[k].1 + 1, cds[k + 1].0 - 2);
-        intron_d.push(gather_repair_cands(
-            model,
-            view,
-            d,
-            (d - REPAIR_WINDOW).max(cds[k].0 + 3),
-            (d + REPAIR_WINDOW).min(a - 3),
-            true,
-        ));
-        intron_a.push(gather_repair_cands(
-            model,
-            view,
-            a,
-            (a - REPAIR_WINDOW).max(d + 3),
-            (a + REPAIR_WINDOW).min(cds[k + 1].1 - 3),
-            false,
-        ));
-    }
-    let ex_start = |k: usize, ai: usize| {
-        if k == 0 {
-            cds[0].0
-        } else {
-            intron_a[k - 1][ai].pos + 2
+        let (d, a) = (out[k].1 + 1, out[k + 1].0 - 2);
+        let d_frame = (frame + ((out[k].1 - out[k].0 + 1) as usize % 3)) % 3;
+        if a >= d + 2 && model.motif_pairs.intron_ok(view.seq, d, a + 1) {
+            frame = d_frame;
+            continue;
         }
-    };
-    let cand_bias = |c: &RepairCand| {
-        if !c.valid {
-            -14.0
-        } else if c.is_seed {
-            12.0
-        } else {
-            0.0
-        }
-    };
-    let mut cur_dp: Vec<[Option<f64>; N_ORF_STATES]> = vec![[None; N_ORF_STATES]; 1];
-    cur_dp[0][0] = Some(0.0);
-    let mut back_don = Vec::with_capacity(m - 1);
-    let mut back_acc = Vec::with_capacity(m - 1);
-    for k in 0..(m - 1) {
-        let (d_cands, a_cands) = (&intron_d[k], &intron_a[k]);
-        let mut don_dp: Vec<[Option<f64>; N_ORF_STATES]> =
-            vec![[None; N_ORF_STATES]; d_cands.len()];
-        let mut don_prev = vec![[(usize::MAX, usize::MAX); N_ORF_STATES]; d_cands.len()];
-        for (ai, acc_states) in cur_dp.iter().enumerate() {
-            if acc_states.iter().all(Option::is_none) {
+        let d_lo = (d - HAAR_HALF_WIDTH).max(out[k].0 + if k == 0 { 3 } else { 1 });
+        let d_hi = (d + HAAR_HALF_WIDTH).min(a - 2);
+        let a_lo = (a - HAAR_HALF_WIDTH).max(d + 2);
+        let a_hi = (a + HAAR_HALF_WIDTH).min(out[k + 1].1 - if k + 1 == m - 1 { 4 } else { 2 });
+        let d_cands = gather_repair_cands(model, view, d_lo, d_hi, true);
+        let a_cands = gather_repair_cands(model, view, a_lo, a_hi, false);
+        let d_ext_st = prefix_orf_state(view.seq, d, out[k].0, d_frame);
+        let threshold = (model.wavelet_site_llr(view, d, true)
+            + model.wavelet_site_llr(view, a, false))
+        .max(0.0);
+        let mut best: Option<(f64, i64, i64)> = None;
+        for dc in &d_cands {
+            if dc.pos > d && range_has_stop(view.seq, d_ext_st, d, dc.pos - 1, false) {
                 continue;
             }
-            let start = ex_start(k, ai);
-            let mut trans: [Option<u8>; N_ORF_STATES] = std::array::from_fn(|s| Some(s as u8));
-            let mut pos = start;
-            for (di, dc) in d_cands.iter().enumerate() {
-                let end = dc.pos - 1;
-                if end < start {
+            let next_frame = (frame + ((dc.pos - out[k].0) as usize % 3)) % 3;
+            let junc_st = prefix_orf_state(view.seq, dc.pos, out[k].0, next_frame);
+            for ac in &a_cands {
+                let score = dc.llr + ac.llr;
+                if ac.pos < dc.pos + 2
+                    || !model.motif_pairs.contains(dc.motif, ac.motif)
+                    || ((dc.pos - d) - (ac.pos - a)) % 3 != 0
+                    || score <= threshold
+                {
                     continue;
                 }
-                while pos <= end {
-                    if !advance_orf(&mut trans, view.seq[(pos - 1) as usize], false) {
-                        break;
-                    }
-                    pos += 1;
+                let check_hi = if ac.pos < a {
+                    (a + 1 + ((3 - d_frame) % 3) as i64).min(out[k + 1].1)
+                } else {
+                    (ac.pos + 1 + ((3 - next_frame) % 3) as i64).min(out[k + 1].1)
+                };
+                if check_hi >= ac.pos + 2
+                    && range_has_stop(
+                        view.seq,
+                        junc_st,
+                        ac.pos + 2,
+                        check_hi,
+                        k + 1 == m - 1 && check_hi == out[k + 1].1,
+                    )
+                {
+                    continue;
                 }
-                if pos <= end {
-                    break;
-                }
-                let bias = cand_bias(dc);
-                for (st_in, &opt_sc) in acc_states.iter().enumerate() {
-                    let (Some(prev_sc), Some(st_out)) = (opt_sc, trans[st_in]) else {
-                        continue;
-                    };
-                    let sc = prev_sc + dc.llr + bias;
-                    let out_i = st_out as usize;
-                    if don_dp[di][out_i].is_none_or(|cur| sc > cur) {
-                        don_dp[di][out_i] = Some(sc);
-                        don_prev[di][out_i] = (ai, st_in);
-                    }
+                if best.is_none_or(|(cur, _, _)| score > cur) {
+                    best = Some((score, dc.pos, ac.pos));
                 }
             }
         }
-        back_don.push(don_prev);
-        let mut next_dp: Vec<[Option<f64>; N_ORF_STATES]> =
-            vec![[None; N_ORF_STATES]; a_cands.len()];
-        let mut acc_prev = vec![[usize::MAX; N_ORF_STATES]; a_cands.len()];
-        for (ai, ac) in a_cands.iter().enumerate() {
-            let bias = cand_bias(ac);
-            for (di, dc) in d_cands.iter().enumerate() {
-                if ac.pos + 1 - dc.pos + 1 < min_intron {
-                    continue;
-                }
-                let pair_ok =
-                    dc.valid && ac.valid && model.motif_pairs.contains(dc.motif, ac.motif);
-                if !pair_ok && !(dc.is_seed && ac.is_seed) {
-                    continue;
-                }
-                if !(dc.is_seed && ac.is_seed) && pair_ok && dc.llr + ac.llr <= 0.0 {
-                    continue;
-                }
-                let pair_sc = if pair_ok { 0.0 } else { -16.0 };
-                for st in 0..N_ORF_STATES {
-                    let Some(d_sc) = don_dp[di][st] else {
-                        continue;
-                    };
-                    let sc = d_sc + ac.llr + pair_sc + bias;
-                    if next_dp[ai][st].is_none_or(|cur| sc > cur) {
-                        next_dp[ai][st] = Some(sc);
-                        acc_prev[ai][st] = di;
-                    }
-                }
-            }
-        }
-        back_acc.push(acc_prev);
-        cur_dp = next_dp;
-    }
-    let last_end = cds[m - 1].1;
-    let mut best_final: Option<(f64, usize, usize)> = None;
-    for (ai, acc_states) in cur_dp.iter().enumerate() {
-        let start = ex_start(m - 1, ai);
-        if start > last_end || acc_states.iter().all(Option::is_none) {
-            continue;
-        }
-        let mut trans: [Option<u8>; N_ORF_STATES] = std::array::from_fn(|s| Some(s as u8));
-        let mut alive = true;
-        for pos in start..last_end {
-            if !advance_orf(&mut trans, view.seq[(pos - 1) as usize], false) {
-                alive = false;
-                break;
-            }
-        }
-        if !alive || !advance_orf(&mut trans, view.seq[(last_end - 1) as usize], true) {
-            continue;
-        }
-        for (st_in, &opt_sc) in acc_states.iter().enumerate() {
-            if let Some(sc) = opt_sc
-                && trans[st_in] == Some(0)
-                && best_final.is_none_or(|(cur, _, _)| sc > cur)
-            {
-                best_final = Some((sc, ai, st_in));
-            }
+        if let Some((_, nd, na)) = best {
+            out[k].1 = nd - 1;
+            out[k + 1].0 = na + 2;
+            shifted += usize::from(nd != d) + usize::from(na != a);
+            frame = (frame + ((out[k].1 - out[k].0 + 1) as usize % 3)) % 3;
+        } else {
+            frame = d_frame;
         }
     }
-    let (_, mut cur_ai, mut cur_st) = best_final?;
-    let mut new_cds = vec![(0i64, 0i64); m];
-    let mut shifted = 0usize;
-    let mut end_pos = last_end;
-    for k in (0..(m - 1)).rev() {
-        new_cds[k + 1] = (ex_start(k + 1, cur_ai), end_pos);
-        shifted += usize::from(!intron_a[k][cur_ai].is_seed);
-        let di = back_acc[k][cur_ai][cur_st];
-        shifted += usize::from(!intron_d[k][di].is_seed);
-        let (prev_ai, prev_st) = back_don[k][di][cur_st];
-        end_pos = intron_d[k][di].pos - 1;
-        cur_ai = prev_ai;
-        cur_st = prev_st;
-    }
-    new_cds[0] = (cds[0].0, end_pos);
-    (shifted > 0 && new_cds != cds).then_some((new_cds, shifted))
+    (shifted > 0 && out != cds).then_some((out, shifted))
 }
 
 pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -> RefineStats {
@@ -1170,8 +1066,8 @@ pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -
                 strand,
                 view.seq.len() as i64,
             );
-            let (atg, stop, ok, len) = cds_valid_orf(&cds, view.seq);
-            (ok && len >= 90).then_some((tr, atg, stop))
+            let (atg, stop, ok, _) = cds_valid_orf(&cds, view.seq);
+            ok.then_some((tr, atg, stop))
         })
         .collect();
     let valid_oriented: Vec<(OrientedTx<'_>, bool, bool)> = valid_raw
@@ -1183,7 +1079,7 @@ pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -
         .filter(|(tr, _, _)| !tr.introns.is_empty())
         .map(|(tr, _, _)| tr)
         .collect();
-    let Some((motifs, min_intron, rejected)) = fit_validated_motifs(&with_introns, &genome) else {
+    let Some((motifs, rejected)) = fit_validated_motifs(&with_introns, &genome) else {
         stats.passed_through = true;
         return stats;
     };
@@ -1194,8 +1090,8 @@ pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -
         .fold((0usize, 0usize), |(a, s), &(_, atg, stop)| {
             (a + usize::from(atg), s + usize::from(stop))
         });
-    let need_atg = n_atg * 4 >= valid_oriented.len() * 3;
-    let need_stop = n_stop * 4 >= valid_oriented.len() * 3;
+    let need_atg = n_atg * 2 > valid_oriented.len();
+    let need_stop = n_stop * 2 > valid_oriented.len();
     let clean: Vec<OrientedTx<'_>> = valid_oriented
         .into_iter()
         .filter_map(|(otx, atg, stop)| {
@@ -1205,13 +1101,13 @@ pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -
             let view = genome.view(otx.seqid, otx.strand)?;
             otx.introns
                 .iter()
-                .all(|&(s, e)| e - s + 1 >= min_intron && motifs.intron_ok(view.seq, s, e))
+                .all(|&(s, e)| e - s + 1 >= MIN_INTRON_LEN && motifs.intron_ok(view.seq, s, e))
                 .then_some(otx)
         })
         .collect();
     stats.clean_tx = clean.len();
     stats.clean_introns = clean.iter().map(|t| t.introns.len()).sum();
-    if stats.clean_tx < MIN_CLEAN_TX || stats.clean_introns < MIN_CLEAN_INTRONS {
+    if stats.clean_introns < SITE_FEAT_DIM {
         stats.passed_through = true;
         return stats;
     }
@@ -1232,8 +1128,8 @@ pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -
             if orig_cds.len() < 2 {
                 return (None, 0usize, false);
             }
-            let (cur_cds, shifted) = repair_invalid_tx(&model, view, &orig_cds, min_intron)
-                .unwrap_or_else(|| (orig_cds.clone(), 0));
+            let (cur_cds, shifted) =
+                repair_invalid_tx(&model, view, &orig_cds).unwrap_or_else(|| (orig_cds.clone(), 0));
             let ss_sum: f64 = cur_cds
                 .windows(2)
                 .filter(|w| w[1].0 > w[0].1 + 1)

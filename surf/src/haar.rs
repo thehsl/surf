@@ -2,17 +2,18 @@ use std::f64::consts::FRAC_1_SQRT_2;
 use std::ops::Add;
 
 pub const INDEP_MAPS: [usize; 3] = [0, 2, 4];
+pub const HAAR_HALF_WIDTH: i64 = 64;
 pub const ORTHO_HAAR_OPS: [(i64, i64, i64, i64, f64); 16] = [
-    (-64, 0, 0, 64, 1.0),
-    (-64, 0, 0, 64, -1.0),
-    (-64, -32, -32, 0, -1.0),
+    (-HAAR_HALF_WIDTH, 0, 0, HAAR_HALF_WIDTH, 1.0),
+    (-HAAR_HALF_WIDTH, 0, 0, HAAR_HALF_WIDTH, -1.0),
+    (-HAAR_HALF_WIDTH, -32, -32, 0, -1.0),
     (-32, -16, -16, 0, -1.0),
     (-16, -8, -8, 0, -1.0),
     (-8, -4, -4, 0, -1.0),
     (-4, -2, -2, 0, -1.0),
     (-4, -3, -3, -2, -1.0),
     (-2, -1, -1, 0, -1.0),
-    (0, 32, 32, 64, -1.0),
+    (0, 32, 32, HAAR_HALF_WIDTH, -1.0),
     (0, 16, 16, 32, -1.0),
     (0, 8, 8, 16, -1.0),
     (0, 4, 4, 8, -1.0),
