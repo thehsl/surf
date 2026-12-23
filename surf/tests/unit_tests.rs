@@ -12,8 +12,8 @@ use surf::seq::{
     revcomp,
 };
 use surf::splice::{
-    IndexedGenome, MotifPairModel, assign_locus_folds, predict_self, predict_transcripts,
-    run_study, select_canonical_transcripts,
+    IndexedGenome, PairModel, assign_locus_folds, predict_self, predict_transcripts, run_study,
+    select_canonical_transcripts,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -271,7 +271,7 @@ fn test_splice_study_and_motif_filter() {
     });
     let big_idx = IndexedGenome::build(&many_txs, &big_txs_seq);
     let oriented: Vec<_> = many_txs.iter().filter_map(|t| t.orient(40_000)).collect();
-    let mpm = MotifPairModel::fit(&oriented, &big_idx).unwrap();
+    let mpm = PairModel::fit(&oriented, &big_idx).unwrap();
     assert!(mpm.contains(
         Motif2::from_codes(2, 3).unwrap(),
         Motif2::from_codes(0, 2).unwrap()

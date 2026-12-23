@@ -56,13 +56,13 @@ impl<'a> IndexedGenome<'a> {
     }
 }
 
-pub struct MotifPairModel {
+pub struct PairModel {
     pub donor_mask: [bool; NUM_MOTIF2],
     pub acc_mask: [bool; NUM_MOTIF2],
     allowed: [u16; NUM_MOTIF2],
 }
 
-impl MotifPairModel {
+impl PairModel {
     pub fn fit(oriented: &[OrientedTx<'_>], genome: &IndexedGenome<'_>) -> Option<Self> {
         let uniq: HashSet<_> = oriented
             .iter()
@@ -231,10 +231,10 @@ impl SiteClassifier {
             return None;
         }
         let model = fit_mlp(&SiteFeatures(&segs, total_n), &y, 1e-5, 15, 42)?;
-        let prior_logit = (n_pos as f64 / n_neg as f64).ln();
+        let prior_logit = ((n_pos as f64 + 1.0) / (n_neg as f64 + 1.0)).ln();
         let motif_offset = std::array::from_fn(|i| {
-            if motif_mask[i] && mc[i].0 > 0 && mc[i].1 > 0 {
-                (mc[i].0 as f64 / mc[i].1 as f64).ln() - prior_logit
+            if motif_mask[i] {
+                ((mc[i].0 as f64 + 1.0) / (mc[i].1 as f64 + 1.0)).ln() - prior_logit
             } else {
                 0.0
             }
@@ -254,7 +254,6 @@ impl SiteClassifier {
     }
 }
 
-#[derive(Clone)]
 struct LogKde {
     u_lo: f64,
     u_hi: f64,
@@ -315,14 +314,9 @@ impl LogKde {
         let log_f = (0..m)
             .map(|gi| {
                 let g = gi as f64;
-                let max_z = nz
-                    .iter()
-                    .map(|&(b, lw)| lw - 0.5 * ((g - b) * du * inv_h).powi(2))
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let acc: f64 = nz
-                    .iter()
-                    .map(|&(b, lw)| (lw - 0.5 * ((g - b) * du * inv_h).powi(2) - max_z).exp())
-                    .sum();
+                let k = |&(b, lw): &(f64, f64)| lw - 0.5 * ((g - b) * du * inv_h).powi(2);
+                let max_z = nz.iter().map(k).fold(f64::NEG_INFINITY, f64::max);
+                let acc: f64 = nz.iter().map(|x| (k(x) - max_z).exp()).sum();
                 log_norm + max_z + acc.ln()
             })
             .collect();
@@ -357,10 +351,7 @@ impl LogKde {
 
 struct StructureModel {
     intron: LogKde,
-    exon_int: LogKde,
-    exon_init: LogKde,
-    exon_term: LogKde,
-    exon_single: LogKde,
+    exon: LogKde,
     log_p_multi: f64,
     log_p_single: f64,
     log_q_cont: f64,
@@ -369,33 +360,24 @@ struct StructureModel {
 
 impl StructureModel {
     fn fit(oriented: &[OrientedTx<'_>]) -> Option<Self> {
-        let (mut int_l, mut ex_int, mut ex_init, mut ex_term, mut ex_s, mut ex_all) = (
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
+        let (mut int_l, mut ex_all) = (Vec::new(), Vec::new());
         let (mut n_multi, mut n_single, mut n_introns) = (0usize, 0usize, 0usize);
         for tr in oriented {
             if tr.introns.is_empty() {
                 let l = tr.span.1 - tr.span.0 + 1;
                 if l >= 1 {
                     n_single += 1;
-                    ex_s.push(l);
                     ex_all.push(l);
                 }
                 continue;
             }
             n_multi += 1;
             n_introns += tr.introns.len();
-            for (l, dst) in [
-                (tr.introns[0].0 - tr.span.0, &mut ex_init),
-                (tr.span.1 - tr.introns.last().unwrap().1, &mut ex_term),
+            for l in [
+                tr.introns[0].0 - tr.span.0,
+                tr.span.1 - tr.introns.last().unwrap().1,
             ] {
                 if l >= 1 {
-                    dst.push(l);
                     ex_all.push(l);
                 }
             }
@@ -408,7 +390,6 @@ impl StructureModel {
             for w in tr.introns.windows(2) {
                 let l = w[1].0 - w[0].1 - 1;
                 if l >= 1 {
-                    ex_int.push(l);
                     ex_all.push(l);
                 }
             }
@@ -417,15 +398,12 @@ impl StructureModel {
             return None;
         }
         let intron = LogKde::fit(&int_l, 4)?;
-        let ex_fb = LogKde::fit(&ex_all, 1)?;
-        let p_multi = (n_multi as f64 + 0.5) / ((n_multi + n_single) as f64 + 1.0);
-        let q_cont = ((n_introns - n_multi) as f64 + 0.5) / (n_introns as f64 + 1.0);
+        let exon = LogKde::fit(&ex_all, 1)?;
+        let p_multi = (n_multi as f64 + 1.0) / ((n_multi + n_single) as f64 + 2.0);
+        let q_cont = ((n_introns - n_multi) as f64 + 1.0) / (n_introns as f64 + 2.0);
         Some(Self {
             intron,
-            exon_int: LogKde::fit(&ex_int, 1).unwrap_or_else(|| ex_fb.clone()),
-            exon_init: LogKde::fit(&ex_init, 1).unwrap_or_else(|| ex_fb.clone()),
-            exon_term: LogKde::fit(&ex_term, 1).unwrap_or_else(|| ex_fb.clone()),
-            exon_single: LogKde::fit(&ex_s, 1).unwrap_or(ex_fb),
+            exon,
             log_p_multi: p_multi.ln(),
             log_p_single: (1.0 - p_multi).ln(),
             log_q_cont: q_cont.ln(),
@@ -478,7 +456,7 @@ fn orient_tx<'a>(tr: &'a Transcript, genome: &IndexedGenome<'_>) -> Option<Orien
 pub struct SpliceModel {
     donor: SiteClassifier,
     acceptor: SiteClassifier,
-    motifs: MotifPairModel,
+    pairs: PairModel,
     structure: StructureModel,
 }
 
@@ -501,7 +479,7 @@ impl SpliceModel {
         if all.is_empty() || reps.is_empty() {
             return None;
         }
-        let motifs = MotifPairModel::fit(&all, genome)?;
+        let pairs = PairModel::fit(&all, genome)?;
         let structure = StructureModel::fit(&reps)?;
         let mut raw_spans: HashMap<SsKey<'_>, Vec<Span>> = HashMap::new();
         let mut donor_pos: HashMap<SsKey<'_>, HashSet<i64>> = HashMap::new();
@@ -515,7 +493,7 @@ impl SpliceModel {
             for &(is, ie) in &tr.introns {
                 if let (Some(dm), Some(am)) =
                     (Motif2::at(view.seq, is), Motif2::at(view.seq, ie - 1))
-                    && motifs.contains(dm, am)
+                    && pairs.contains(dm, am)
                 {
                     donor_pos.entry(key).or_default().insert(is);
                     acc_pos.entry(key).or_default().insert(ie - 1);
@@ -524,9 +502,9 @@ impl SpliceModel {
         }
         let merged: HashMap<_, _> = raw_spans.into_iter().map(|(k, v)| (k, merge(&v))).collect();
         Some(Self {
-            donor: SiteClassifier::fit(genome, &merged, &donor_pos, motifs.donor_mask)?,
-            acceptor: SiteClassifier::fit(genome, &merged, &acc_pos, motifs.acc_mask)?,
-            motifs,
+            donor: SiteClassifier::fit(genome, &merged, &donor_pos, pairs.donor_mask)?,
+            acceptor: SiteClassifier::fit(genome, &merged, &acc_pos, pairs.acc_mask)?,
+            pairs,
             structure,
         })
     }
@@ -546,17 +524,14 @@ impl SpliceModel {
                 continue;
             }
             view.haar.eval_site_features(p, &mut feat);
-            if is_d {
-                let llr = self.donor.llr(&feat, m);
-                if llr > 0.0 {
-                    donors.push((p, m, llr - self.donor.log_density));
-                }
+            let score_if = |cond: bool, clf: &SiteClassifier| {
+                cond.then(|| clf.llr(&feat, m)).filter(|&v| v > 0.0)
+            };
+            if let Some(d_llr) = score_if(is_d, &self.donor) {
+                donors.push((p, m, d_llr - self.donor.log_density));
             }
-            if is_a {
-                let llr = self.acceptor.llr(&feat, m);
-                if llr > 0.0 {
-                    accs.push((p, m, llr - self.acceptor.log_density));
-                }
+            if let Some(a_llr) = score_if(is_a, &self.acceptor) {
+                accs.push((p, m, a_llr - self.acceptor.log_density));
             }
         }
         if donors.is_empty() || accs.is_empty() {
@@ -577,14 +552,14 @@ impl SpliceModel {
         for (j, &(a_pos, a_m, a_emit)) in accs.iter().enumerate() {
             while di < donors.len() && donors[di].0 + 2 <= a_pos {
                 let d_pos = donors[di].0;
-                let mut best = (init_c + st.exon_init.log_prob(d_pos - tx_lo), usize::MAX);
+                let mut best = (init_c + st.exon.log_prob(d_pos - tx_lo), usize::MAX);
                 for (aj, &prev) in acc_sc[..j].iter().enumerate() {
                     let ex_len = d_pos - accs[aj].0 - 2;
                     if ex_len < 1 {
                         break;
                     }
                     if prev > f64::NEG_INFINITY {
-                        let sc = prev + st.log_q_cont + st.exon_int.log_prob(ex_len);
+                        let sc = prev + st.log_q_cont + st.exon.log_prob(ex_len);
                         if sc > best.0 {
                             best = (sc, aj);
                         }
@@ -595,7 +570,7 @@ impl SpliceModel {
             }
             let mut best = (f64::NEG_INFINITY, usize::MAX);
             for (i, &(d_pos, d_m, d_emit)) in donors[..di].iter().enumerate() {
-                if self.motifs.contains(d_m, a_m) && don_sc[i] > f64::NEG_INFINITY {
+                if self.pairs.contains(d_m, a_m) && don_sc[i] > f64::NEG_INFINITY {
                     let sc = don_sc[i] + d_emit + a_emit + st.intron.log_prob(a_pos - d_pos + 2);
                     if sc > best.0 {
                         best = (sc, i);
@@ -605,12 +580,12 @@ impl SpliceModel {
             (acc_sc[j], acc_prev[j]) = best;
         }
         let mut best_end = (
-            st.log_p_single + st.exon_single.log_prob(tx_hi - tx_lo + 1),
+            st.log_p_single + st.exon.log_prob(tx_hi - tx_lo + 1),
             usize::MAX,
         );
         for (j, &sc) in acc_sc.iter().enumerate() {
             if sc > f64::NEG_INFINITY {
-                let total = sc + st.exon_term.log_prob(tx_hi - accs[j].0 - 1);
+                let total = sc + st.exon.log_prob(tx_hi - accs[j].0 - 1);
                 if total > best_end.0 {
                     best_end = (total, j);
                 }
