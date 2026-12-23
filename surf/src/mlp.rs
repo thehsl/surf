@@ -9,7 +9,7 @@ pub trait RowSource: Sync {
 }
 
 #[inline]
-pub(crate) fn splitmix64(state: &mut u64) -> u64 {
+fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -43,38 +43,14 @@ pub struct MlpModel {
 impl MlpModel {
     #[inline]
     pub fn score(&self, x: &[f64]) -> f64 {
-        let hidden = self.project_slice(x, 0, true);
-        self.b2
-            + hidden
-                .iter()
-                .zip(&self.w2)
-                .filter_map(|(&z, &w)| (z > 0.0).then_some(w * z))
-                .sum::<f64>()
-    }
-
-    #[inline]
-    pub fn project_slice(&self, x: &[f64], col_offset: usize, add_bias: bool) -> [f64; MLP_HIDDEN] {
-        let input_dim = self.input_dim;
         let len = x.len();
-        std::array::from_fn(|h| {
-            let row = &self.w1[h * input_dim + col_offset..h * input_dim + col_offset + len];
-            let mut preact = if add_bias { self.b1[h] } else { 0.0 };
+        let mut out = self.b2;
+        for h in 0..MLP_HIDDEN {
+            let row = &self.w1[h * self.input_dim..h * self.input_dim + len];
+            let mut preact = self.b1[h];
             for i in 0..len {
                 preact += row[i] * x[i];
             }
-            preact
-        })
-    }
-
-    #[inline]
-    pub fn score_from_preact(
-        &self,
-        lhs_preact: &[f64; MLP_HIDDEN],
-        rhs_preact: &[f64; MLP_HIDDEN],
-    ) -> f64 {
-        let mut out = self.b2;
-        for h in 0..MLP_HIDDEN {
-            let preact = lhs_preact[h] + rhs_preact[h];
             if preact > 0.0 {
                 out += self.w2[h] * preact;
             }

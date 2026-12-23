@@ -21,18 +21,6 @@ pub const ORTHO_HAAR_OPS: [(i64, i64, i64, i64, f64); 16] = [
     (2, 3, 3, 4, -1.0),
 ];
 pub const SITE_FEAT_DIM: usize = 3 * ORTHO_HAAR_OPS.len();
-pub const PAIR_HAAR_OPS: [(i64, i64, i64, i64, f64); 8] = [
-    (-256, 0, 0, 256, 1.0),
-    (-256, 0, 0, 256, -1.0),
-    (-1024, 0, 0, 1024, 1.0),
-    (-1024, 0, 0, 1024, -1.0),
-    (-4096, 0, 0, 4096, 1.0),
-    (-4096, 0, 0, 4096, -1.0),
-    (-16384, 0, 0, 16384, 1.0),
-    (-16384, 0, 0, 16384, -1.0),
-];
-pub const PAIR_SITE_DIM: usize = 3 * PAIR_HAAR_OPS.len();
-pub const PAIR_FEAT_DIM: usize = 2 * PAIR_SITE_DIM;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Complex64 {
@@ -173,10 +161,5 @@ impl HaarIndex {
                 &mut out[SITE_FEAT_DIM..SITE_FEAT_DIM + 6],
             );
         }
-    }
-
-    #[inline]
-    pub fn eval_pair_features(&self, pos_1b: i64, out: &mut [f64; PAIR_SITE_DIM]) {
-        self.eval_ops(pos_1b, &PAIR_HAAR_OPS, out);
     }
 }

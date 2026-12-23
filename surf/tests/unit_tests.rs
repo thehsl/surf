@@ -3,9 +3,11 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 use surf::eval::evaluate_splicing;
-use surf::gff3::{Transcript, merge, parse_attributes, parse_gff3_from};
-use surf::haar::{HaarIndex, ORTHO_HAAR_OPS, PAIR_FEAT_DIM, PAIR_SITE_DIM, SITE_FEAT_DIM};
-use surf::io::{TextReader, TextWriter, write_bed, write_bed_to};
+use surf::gff3::{Transcript, merge, parse_attributes, parse_gff3_dataset_from, parse_gff3_from};
+use surf::haar::{HaarIndex, ORTHO_HAAR_OPS, SITE_FEAT_DIM};
+use surf::io::{
+    TextReader, TextWriter, compute_cds_phases, write_bed, write_bed_to, write_gff3_to,
+};
 use surf::mlp::{RowSource, fit_mlp};
 use surf::seq::{
     Genome, Motif2, Strand, StrandSeqs, base_code, orient_interval, read_fasta, read_fasta_from,
@@ -13,7 +15,7 @@ use surf::seq::{
 };
 use surf::splice::{
     IndexedGenome, MotifPairFilter, assign_locus_folds, predict_self, predict_transcripts,
-    run_study, select_canonical_transcripts,
+    refine_dataset, run_study, select_canonical_transcripts,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -138,16 +140,6 @@ fn test_haar_ortho_features_and_masking() {
     HaarIndex::new(&seq_ag).eval_site_features(20, &mut fa);
     assert!(fg.iter().zip(&fa).all(|(a, b)| (a - b).abs() < 1e-10));
 
-    assert_eq!(PAIR_SITE_DIM, 24);
-    assert_eq!(PAIR_FEAT_DIM, 48);
-    let mut pfeat = [1.0f64; PAIR_SITE_DIM];
-    HaarIndex::new(&[4u8; 100]).eval_pair_features(50, &mut pfeat);
-    assert!(pfeat.iter().all(|&v| v == 0.0));
-    let (mut pg, mut pa) = ([0.0; PAIR_SITE_DIM], [0.0; PAIR_SITE_DIM]);
-    HaarIndex::new(&seq_gt).eval_pair_features(20, &mut pg);
-    HaarIndex::new(&seq_ag).eval_pair_features(20, &mut pa);
-    assert!(pg.iter().zip(&pa).all(|(a, b)| (a - b).abs() < 1e-10));
-
     let sample_seq: Vec<u8> = b"ATGGCCGAATTCCGTACGTAACGTNNTTGGCCAAGTACGTACGTACGTTTAGGCTAACCGGTT"
         .iter()
         .map(|&b| base_code(b))
@@ -191,8 +183,7 @@ fn test_splice_study_and_motif_filter() {
     let mut txs = Vec::new();
     let exon_body = b"GCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCC";
     let intron_body = b"ATATATATATATATATATATATATATATATATATATATATATATATATATATATATATAT";
-    let flank_a = vec![b'A'; 1000];
-    let flank_c = vec![b'C'; 1000];
+    let flank_a = vec![b'A'; 100];
 
     for g in 0..20 {
         let start = seq.len() as i64 + 1;
@@ -206,16 +197,6 @@ fn test_splice_study_and_motif_filter() {
         let i1_end = seq.len() as i64;
         seq.extend_from_slice(exon_body);
         seq.extend_from_slice(&flank_a);
-        seq.extend_from_slice(&flank_c);
-        seq.extend_from_slice(exon_body);
-        seq.extend_from_slice(b"CAG");
-        let i2_start = seq.len() as i64 + 1;
-        seq.extend_from_slice(b"GTAAGT");
-        seq.extend_from_slice(intron_body);
-        seq.extend_from_slice(b"TTTTTTTCAG");
-        let i2_end = seq.len() as i64;
-        seq.extend_from_slice(exon_body);
-        seq.extend_from_slice(&flank_c);
         let end = seq.len() as i64;
         seq.extend_from_slice(b"GGGGGGGGGGGGGGGGGGGG");
 
@@ -225,7 +206,7 @@ fn test_splice_study_and_motif_filter() {
             gid: format!("g{g}"),
             tid: format!("t{g}"),
             span: (start, end),
-            introns: vec![(i1_start, i1_end), (i2_start, i2_end)],
+            introns: vec![(i1_start, i1_end)],
         });
     }
 
@@ -336,4 +317,46 @@ fn test_mlp_nonlinear() {
         .filter(|(r, lab)| (mdl.score(*r) > 0.0) == **lab)
         .count();
     assert!(correct >= 390, "mlp xor correct = {correct}/400");
+}
+
+#[test]
+fn test_gff3_dataset_phase_utr_and_passthrough() {
+    let raw = "##gff-version 3\n\
+        c1\tsrc\tgene\t1\t200\t.\t+\t.\tID=g1\n\
+        c1\tsrc\tmRNA\t1\t200\t.\t+\t.\tID=t1;Parent=g1\n\
+        c1\tsrc\texon\t1\t20\t.\t+\t.\tParent=t1\n\
+        c1\tsrc\tfive_prime_UTR\t1\t20\t.\t+\t.\tParent=t1\n\
+        c1\tsrc\texon\t40\t100\t.\t+\t.\tParent=t1\n\
+        c1\tsrc\tfive_prime_UTR\t40\t50\t.\t+\t.\tParent=t1\n\
+        c1\tsrc\tCDS\t51\t100\t.\t+\t0\tParent=t1\n\
+        c1\tsrc\texon\t150\t200\t.\t+\t.\tParent=t1\n\
+        c1\tsrc\tCDS\t150\t180\t.\t+\t1\tParent=t1\n\
+        c1\tsrc\tthree_prime_UTR\t181\t200\t.\t+\t.\tParent=t1\n";
+    let mut ds = parse_gff3_dataset_from(&mut Cursor::new(raw.as_bytes()), "mem").unwrap();
+    assert_eq!(ds.txs.len(), 1);
+    ds.txs[0].apply_cds(vec![(51, 97), (150, 180)]);
+    assert_eq!(ds.txs[0].exons, vec![(1, 20), (40, 97), (150, 200)]);
+    assert_eq!(
+        compute_cds_phases(&[(51, 97), (150, 180)], Strand::Plus),
+        vec![0, 1]
+    );
+    assert_eq!(
+        compute_cds_phases(&[(51, 97), (150, 180)], Strand::Minus),
+        vec![2, 0]
+    );
+    let mut buf = Vec::new();
+    write_gff3_to(&mut buf, &ds, "mem").unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(text.contains("five_prime_UTR\t1\t20"));
+    assert!(text.contains("CDS\t150\t180\t.\t+\t1"));
+
+    let mut genome = Genome::new();
+    genome.insert("c1".into(), vec![0u8; 300]);
+    let strand_seqs = StrandSeqs::new(&genome);
+    ds.txs[0].modified = false;
+    let stats = refine_dataset(&mut ds, &strand_seqs);
+    assert!(stats.passed_through);
+    assert_eq!(stats.repaired_tx, 0);
+    assert!(!ds.txs[0].modified);
+    assert_eq!(ds.txs[0].cds, vec![(51, 97), (150, 180)]);
 }

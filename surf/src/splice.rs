@@ -3,16 +3,27 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use rayon::prelude::*;
 
 use crate::eval::{EvalReport, evaluate_splicing};
-use crate::gff3::{OrientedTx, Span, Transcript, merge};
-use crate::haar::{HaarIndex, PAIR_FEAT_DIM, PAIR_SITE_DIM, SITE_FEAT_DIM};
-use crate::mlp::{MLP_HIDDEN, MlpModel, RowSource, fit_mlp, splitmix64};
+use crate::gff3::{Gff3Dataset, OrientedTx, Span, Transcript, merge};
+use crate::haar::{HaarIndex, SITE_FEAT_DIM};
+use crate::mlp::{MlpModel, RowSource, fit_mlp};
 use crate::seq::{Motif2, NUM_MOTIF2, Strand, StrandSeqs, orient_interval};
 
 const STUDY_FOLDS: usize = 5;
 const MIN_MOTIF_PAIR_DIV: usize = 100;
-const PAIR_NEG_PER_POS: usize = 3;
+const PRIMARY_MOTIF_DIV: usize = 20;
+const MINOR_MOTIF_DIV: usize = 200;
+const MINOR_CHECK_LIMIT: usize = 200;
+const MINOR_BEATEN_MAX: f64 = 0.22;
+const MIN_CLEAN_TX: usize = 40;
+const MIN_CLEAN_INTRONS: usize = 40;
+const REPAIR_WINDOW: i64 = 90;
+const MAX_REPAIR_CANDS: usize = 16;
+const N_ORF_STATES: usize = 6;
 
 type StrandKey<'a> = (&'a str, Strand);
+type StrandSpans<'a> = HashMap<StrandKey<'a>, Vec<Span>>;
+type StrandSites<'a> = HashMap<StrandKey<'a>, HashSet<i64>>;
+type ValidatedMotifs = (MotifPairFilter, i64, Vec<(usize, usize)>);
 type LocusEntry = (i64, i64, usize);
 
 #[derive(Clone, Copy)]
@@ -67,8 +78,35 @@ pub struct MotifPairFilter {
 
 impl MotifPairFilter {
     pub fn fit(transcripts: &[OrientedTx<'_>], genome: &IndexedGenome<'_>) -> Option<Self> {
+        let (counts, total) = Self::count_pairs(transcripts, genome);
+        (total >= 4).then(|| Self::from_counts(&counts, 1.max(total / MIN_MOTIF_PAIR_DIV)))?
+    }
+
+    #[inline]
+    pub fn contains(&self, donor_motif: Motif2, acceptor_motif: Motif2) -> bool {
+        (self.allowed_pairs[donor_motif.index()] & (1u16 << acceptor_motif.index())) != 0
+    }
+
+    #[inline]
+    fn intron_ok(&self, seq: &[u8], start: i64, end: i64) -> bool {
+        Motif2::at(seq, start)
+            .zip(Motif2::at(seq, end - 1))
+            .is_some_and(|(dm, am)| self.contains(dm, am))
+    }
+
+    #[inline]
+    fn add_pair(&mut self, donor_idx: usize, acceptor_idx: usize) {
+        self.donor_mask[donor_idx] = true;
+        self.acceptor_mask[acceptor_idx] = true;
+        self.allowed_pairs[donor_idx] |= 1u16 << acceptor_idx;
+    }
+
+    fn count_pairs<'a>(
+        transcripts: impl IntoIterator<Item = &'a OrientedTx<'a>>,
+        genome: &IndexedGenome<'_>,
+    ) -> ([[usize; NUM_MOTIF2]; NUM_MOTIF2], usize) {
         let unique_introns: HashSet<_> = transcripts
-            .iter()
+            .into_iter()
             .flat_map(|tr| {
                 tr.introns.iter().map(move |&(intron_start, intron_end)| {
                     (tr.seqid, tr.strand, intron_start, intron_end)
@@ -78,31 +116,31 @@ impl MotifPairFilter {
         let (mut pair_counts, mut total_introns) = ([[0usize; NUM_MOTIF2]; NUM_MOTIF2], 0usize);
         for (seqid, strand, intron_start, intron_end) in unique_introns {
             if let Some(view) = genome.view(seqid, strand)
-                && let (Some(donor_motif), Some(acceptor_motif)) = (
+                && let (Some(dm), Some(am)) = (
                     Motif2::at(view.seq, intron_start),
                     Motif2::at(view.seq, intron_end - 1),
                 )
             {
-                pair_counts[donor_motif.index()][acceptor_motif.index()] += 1;
+                pair_counts[dm.index()][am.index()] += 1;
                 total_introns += 1;
             }
         }
-        if total_introns < 4 {
-            return None;
-        }
-        let min_pair_count = 1.max(total_introns / MIN_MOTIF_PAIR_DIV);
+        (pair_counts, total_introns)
+    }
+
+    fn from_counts(counts: &[[usize; NUM_MOTIF2]; NUM_MOTIF2], min_count: usize) -> Option<Self> {
         let (mut donor_mask, mut acceptor_mask, mut allowed_pairs, mut valid_count) = (
             [false; NUM_MOTIF2],
             [false; NUM_MOTIF2],
             [0u16; NUM_MOTIF2],
             0usize,
         );
-        for (donor_idx, row) in pair_counts.iter().enumerate() {
-            for (acceptor_idx, &count) in row.iter().enumerate() {
-                if count >= min_pair_count {
-                    donor_mask[donor_idx] = true;
-                    acceptor_mask[acceptor_idx] = true;
-                    allowed_pairs[donor_idx] |= 1u16 << acceptor_idx;
+        for (di, row) in counts.iter().enumerate() {
+            for (ai, &count) in row.iter().enumerate() {
+                if count >= min_count {
+                    donor_mask[di] = true;
+                    acceptor_mask[ai] = true;
+                    allowed_pairs[di] |= 1u16 << ai;
                     valid_count += count;
                 }
             }
@@ -114,27 +152,22 @@ impl MotifPairFilter {
         })
     }
 
-    #[inline]
-    pub fn contains(&self, donor_motif: Motif2, acceptor_motif: Motif2) -> bool {
-        (self.allowed_pairs[donor_motif.index()] & (1u16 << acceptor_motif.index())) != 0
+    fn list_pairs(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (di, &mask) in self.allowed_pairs.iter().enumerate() {
+            for ai in 0..NUM_MOTIF2 {
+                if (mask & (1u16 << ai)) != 0 {
+                    out.push((di, ai));
+                }
+            }
+        }
+        out
     }
 }
 
 #[inline]
 fn laplace_logit(n_pos: usize, n_neg: usize) -> f64 {
     ((n_pos as f64 + 1.0) / (n_neg as f64 + 1.0)).ln()
-}
-
-fn intern_key<T: Eq + std::hash::Hash + Copy>(
-    keys: &mut Vec<T>,
-    index_map: &mut HashMap<T, u32>,
-    key: T,
-) -> u32 {
-    *index_map.entry(key).or_insert_with(|| {
-        let id = keys.len() as u32;
-        keys.push(key);
-        id
-    })
 }
 
 struct SiteFeatures<'a> {
@@ -276,241 +309,47 @@ impl SiteClassifier {
     fn llr(&self, features: &[f64; SITE_FEAT_DIM], motif: Motif2) -> f64 {
         self.model.score(features) + self.motif_offset[motif.index()] - self.prior_logit
     }
-}
 
-struct PairRows<'a> {
-    donor_features: &'a [[f64; PAIR_SITE_DIM]],
-    acceptor_features: &'a [[f64; PAIR_SITE_DIM]],
-    pair_indices: &'a [(u32, u32)],
-}
-
-impl RowSource for PairRows<'_> {
-    fn nrows(&self) -> usize {
-        self.pair_indices.len()
+    #[inline]
+    fn wavelet_llr(&self, features: &[f64; SITE_FEAT_DIM]) -> f64 {
+        self.model.score(features) - self.prior_logit
     }
 
-    fn ncols(&self) -> usize {
-        PAIR_FEAT_DIM
-    }
-
-    fn for_each_row<F: FnMut(usize, &[f64])>(&self, start: usize, end: usize, mut callback: F) {
-        let mut pair_feature = [0.0f64; PAIR_FEAT_DIM];
-        for row_idx in start..end {
-            let (donor_idx, acceptor_idx) = self.pair_indices[row_idx];
-            pair_feature[..PAIR_SITE_DIM].copy_from_slice(&self.donor_features[donor_idx as usize]);
-            pair_feature[PAIR_SITE_DIM..]
-                .copy_from_slice(&self.acceptor_features[acceptor_idx as usize]);
-            callback(row_idx, &pair_feature);
-        }
-    }
-}
-
-struct PairClassifier {
-    model: MlpModel,
-    train_prior_logit: f64,
-    cond_prior_logit: f64,
-}
-
-impl PairClassifier {
-    fn fit(
-        transcripts: &[OrientedTx<'_>],
-        genome: &IndexedGenome<'_>,
+    fn fit_pair<'a>(
+        genome: &'a IndexedGenome<'a>,
+        transcripts: impl IntoIterator<Item = &'a OrientedTx<'a>>,
         motif_pairs: &MotifPairFilter,
-    ) -> Option<Self> {
-        type PairKey<'a> = (&'a str, Strand, i64, i64);
-        type SiteKey<'a> = (&'a str, Strand, i64);
-
-        let true_pairs: HashSet<PairKey<'_>> = transcripts
-            .iter()
-            .flat_map(|tr| {
-                tr.introns.iter().map(move |&(intron_start, intron_end)| {
-                    (tr.seqid, tr.strand, intron_start, intron_end - 1)
-                })
-            })
+    ) -> Option<(Self, Self)> {
+        let (mut spans_by_strand, mut donor_sites, mut acceptor_sites): (
+            StrandSpans<'a>,
+            StrandSites<'a>,
+            StrandSites<'a>,
+        ) = (HashMap::new(), HashMap::new(), HashMap::new());
+        for tr in transcripts {
+            let Some(view) = genome.view(tr.seqid, tr.strand) else {
+                continue;
+            };
+            let key = (tr.seqid, tr.strand);
+            spans_by_strand.entry(key).or_default().push(tr.span);
+            for &(start, end) in &tr.introns {
+                if motif_pairs.intron_ok(view.seq, start, end) {
+                    donor_sites.entry(key).or_default().insert(start);
+                    acceptor_sites.entry(key).or_default().insert(end - 1);
+                }
+            }
+        }
+        let merged_spans: HashMap<_, _> = spans_by_strand
+            .into_iter()
+            .map(|(k, v)| (k, merge(&v)))
             .collect();
-
-        let tx_pair_samples: Vec<Vec<(PairKey<'_>, bool)>> = transcripts
-            .par_iter()
-            .filter_map(|tr| {
-                if tr.introns.len() < 2 {
-                    return None;
-                }
-                let view = genome.view(tr.seqid, tr.strand)?;
-                let valid_introns: Vec<_> = tr
-                    .introns
-                    .iter()
-                    .filter_map(|&(intron_start, intron_end)| {
-                        let (donor_pos, acceptor_pos) = (intron_start, intron_end - 1);
-                        let (donor_motif, acceptor_motif) = (
-                            Motif2::at(view.seq, donor_pos)?,
-                            Motif2::at(view.seq, acceptor_pos)?,
-                        );
-                        motif_pairs
-                            .contains(donor_motif, acceptor_motif)
-                            .then_some((donor_pos, donor_motif, acceptor_pos, acceptor_motif))
-                    })
-                    .collect();
-                let n_valid = valid_introns.len();
-                if n_valid < 2 {
-                    return None;
-                }
-                let mut rng = (tr.span.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                    ^ (tr.span.1 as u64).rotate_left(17)
-                    ^ (tr.strand as u64);
-                let mut samples = Vec::with_capacity(n_valid * 2);
-                for &(donor_pos, donor_motif, acceptor_pos, _) in &valid_introns {
-                    samples.push(((tr.seqid, tr.strand, donor_pos, acceptor_pos), true));
-                    let forward_negs: Vec<_> = valid_introns
-                        .iter()
-                        .filter(|&&(_, _, neg_acceptor_pos, neg_acceptor_motif)| {
-                            neg_acceptor_pos >= donor_pos + 2
-                                && motif_pairs.contains(donor_motif, neg_acceptor_motif)
-                                && !true_pairs.contains(&(
-                                    tr.seqid,
-                                    tr.strand,
-                                    donor_pos,
-                                    neg_acceptor_pos,
-                                ))
-                        })
-                        .map(|&(_, _, neg_acceptor_pos, _)| neg_acceptor_pos)
-                        .collect();
-                    if !forward_negs.is_empty() {
-                        let take_count = PAIR_NEG_PER_POS.min(forward_negs.len());
-                        let start_offset = (splitmix64(&mut rng) as usize) % forward_negs.len();
-                        for step in 0..take_count {
-                            let neg_acceptor_pos =
-                                forward_negs[(start_offset + step) % forward_negs.len()];
-                            samples
-                                .push(((tr.seqid, tr.strand, donor_pos, neg_acceptor_pos), false));
-                        }
-                    }
-                }
-                (!samples.is_empty()).then_some(samples)
-            })
-            .collect();
-
-        let mut merged_labels: HashMap<PairKey<'_>, bool> = HashMap::new();
-        for (pair_key, is_positive) in tx_pair_samples.into_iter().flatten() {
-            *merged_labels.entry(pair_key).or_insert(false) |= is_positive;
-        }
-        let mut labeled_pairs: Vec<_> = merged_labels.into_iter().collect();
-        labeled_pairs.sort_unstable_by_key(|entry| entry.0);
-
-        let n_pos = labeled_pairs.iter().filter(|entry| entry.1).count();
-        let n_neg = labeled_pairs.len() - n_pos;
-        if n_pos < 4 || n_neg < 4 {
-            return None;
-        }
-
-        let (mut donor_keys, mut acceptor_keys) = (Vec::new(), Vec::new());
-        let (mut donor_index_map, mut acceptor_index_map) = (HashMap::new(), HashMap::new());
-        let (mut pair_indices, mut labels) = (
-            Vec::with_capacity(labeled_pairs.len()),
-            Vec::with_capacity(labeled_pairs.len()),
-        );
-        for &((seqid, strand, donor_pos, acceptor_pos), is_positive) in &labeled_pairs {
-            let donor_idx = intern_key(
-                &mut donor_keys,
-                &mut donor_index_map,
-                (seqid, strand, donor_pos),
-            );
-            let acceptor_idx = intern_key(
-                &mut acceptor_keys,
-                &mut acceptor_index_map,
-                (seqid, strand, acceptor_pos),
-            );
-            pair_indices.push((donor_idx, acceptor_idx));
-            labels.push(is_positive);
-        }
-
-        let eval_pair_features = |site_keys: &[SiteKey<'_>]| -> Vec<[f64; PAIR_SITE_DIM]> {
-            site_keys
-                .par_iter()
-                .map(|&(seqid, strand, pos)| {
-                    let view = genome.view(seqid, strand).unwrap();
-                    let mut features = [0.0f64; PAIR_SITE_DIM];
-                    view.haar.eval_pair_features(pos, &mut features);
-                    features
-                })
-                .collect()
-        };
-        let donor_features = eval_pair_features(&donor_keys);
-        let acceptor_features = eval_pair_features(&acceptor_keys);
-        let model = fit_mlp(
-            &PairRows {
-                donor_features: &donor_features,
-                acceptor_features: &acceptor_features,
-                pair_indices: &pair_indices,
-            },
-            &labels,
-            1e-3,
-            30,
-            1337,
+        let donor = Self::fit(genome, &merged_spans, &donor_sites, motif_pairs.donor_mask)?;
+        let acceptor = Self::fit(
+            genome,
+            &merged_spans,
+            &acceptor_sites,
+            motif_pairs.acceptor_mask,
         )?;
-        let (n_true_introns, n_fwd_true_pairs) = transcripts
-            .par_iter()
-            .filter_map(|tr| {
-                let view = genome.view(tr.seqid, tr.strand)?;
-                let valid: Vec<_> = tr
-                    .introns
-                    .iter()
-                    .filter_map(|&(intron_start, intron_end)| {
-                        let (donor_pos, acceptor_pos) = (intron_start, intron_end - 1);
-                        let (donor_motif, acceptor_motif) = (
-                            Motif2::at(view.seq, donor_pos)?,
-                            Motif2::at(view.seq, acceptor_pos)?,
-                        );
-                        motif_pairs
-                            .contains(donor_motif, acceptor_motif)
-                            .then_some((donor_pos, donor_motif, acceptor_pos, acceptor_motif))
-                    })
-                    .collect();
-                let true_count = valid
-                    .iter()
-                    .map(|&(dp, _, ap, _)| (dp, ap))
-                    .collect::<HashSet<_>>()
-                    .len();
-                let mut donors: Vec<_> = valid.iter().map(|&(dp, dm, _, _)| (dp, dm)).collect();
-                donors.sort_unstable_by_key(|x| x.0);
-                donors.dedup_by_key(|x| x.0);
-                let mut acceptors: Vec<_> = valid.iter().map(|&(_, _, ap, am)| (ap, am)).collect();
-                acceptors.sort_unstable_by_key(|x| x.0);
-                acceptors.dedup_by_key(|x| x.0);
-                let mut fwd_pairs = 0usize;
-                for &(dp, dm) in &donors {
-                    for &(ap, am) in &acceptors {
-                        if dp + 2 <= ap && motif_pairs.contains(dm, am) {
-                            fwd_pairs += 1;
-                        }
-                    }
-                }
-                Some((true_count, fwd_pairs))
-            })
-            .reduce(|| (0usize, 0usize), |(t1, f1), (t2, f2)| (t1 + t2, f1 + f2));
-        let cond_prior_logit = laplace_logit(
-            n_true_introns,
-            n_fwd_true_pairs.saturating_sub(n_true_introns),
-        );
-
-        Some(Self {
-            model,
-            train_prior_logit: laplace_logit(n_pos, n_neg),
-            cond_prior_logit,
-        })
-    }
-
-    #[inline]
-    fn project(&self, site_features: &[f64; PAIR_SITE_DIM], is_donor: bool) -> [f64; MLP_HIDDEN] {
-        self.model.project_slice(
-            site_features,
-            if is_donor { 0 } else { PAIR_SITE_DIM },
-            is_donor,
-        )
-    }
-
-    #[inline]
-    fn llr(&self, donor_hidden: &[f64; MLP_HIDDEN], acceptor_hidden: &[f64; MLP_HIDDEN]) -> f64 {
-        self.model.score_from_preact(donor_hidden, acceptor_hidden) - self.train_prior_logit
+        Some((donor, acceptor))
     }
 }
 
@@ -518,7 +357,6 @@ struct CandidateSite {
     pos: i64,
     motif: Motif2,
     llr: f64,
-    pair_hidden: [f64; MLP_HIDDEN],
 }
 
 fn cmp_canonical_pref(lhs: &Transcript, rhs: &Transcript) -> std::cmp::Ordering {
@@ -575,7 +413,6 @@ pub struct SpliceModel {
     donor_classifier: SiteClassifier,
     acceptor_classifier: SiteClassifier,
     motif_pairs: MotifPairFilter,
-    pair_classifier: Option<PairClassifier>,
 }
 
 impl SpliceModel {
@@ -588,50 +425,12 @@ impl SpliceModel {
             return None;
         }
         let motif_pairs = MotifPairFilter::fit(&oriented_txs, genome)?;
-        let mut spans_by_strand: HashMap<StrandKey<'_>, Vec<Span>> = HashMap::new();
-        let mut donor_sites: HashMap<StrandKey<'_>, HashSet<i64>> = HashMap::new();
-        let mut acceptor_sites: HashMap<StrandKey<'_>, HashSet<i64>> = HashMap::new();
-        for tr in &oriented_txs {
-            let Some(view) = genome.view(tr.seqid, tr.strand) else {
-                continue;
-            };
-            let strand_key = (tr.seqid, tr.strand);
-            spans_by_strand.entry(strand_key).or_default().push(tr.span);
-            for &(intron_start, intron_end) in &tr.introns {
-                if let (Some(donor_motif), Some(acceptor_motif)) = (
-                    Motif2::at(view.seq, intron_start),
-                    Motif2::at(view.seq, intron_end - 1),
-                ) && motif_pairs.contains(donor_motif, acceptor_motif)
-                {
-                    donor_sites
-                        .entry(strand_key)
-                        .or_default()
-                        .insert(intron_start);
-                    acceptor_sites
-                        .entry(strand_key)
-                        .or_default()
-                        .insert(intron_end - 1);
-                }
-            }
-        }
-        let merged_spans: HashMap<_, _> = spans_by_strand
-            .into_iter()
-            .map(|(strand_key, spans)| (strand_key, merge(&spans)))
-            .collect();
-        let donor_classifier =
-            SiteClassifier::fit(genome, &merged_spans, &donor_sites, motif_pairs.donor_mask)?;
-        let acceptor_classifier = SiteClassifier::fit(
-            genome,
-            &merged_spans,
-            &acceptor_sites,
-            motif_pairs.acceptor_mask,
-        )?;
-        let pair_classifier = PairClassifier::fit(&oriented_txs, genome, &motif_pairs);
+        let (donor_classifier, acceptor_classifier) =
+            SiteClassifier::fit_pair(genome, &oriented_txs, &motif_pairs)?;
         Some(Self {
             donor_classifier,
             acceptor_classifier,
             motif_pairs,
-            pair_classifier,
         })
     }
 
@@ -640,7 +439,7 @@ impl SpliceModel {
             return Vec::new();
         }
         let (mut donor_candidates, mut acceptor_candidates) = (Vec::new(), Vec::new());
-        let (mut site_features, mut pair_features) = ([0.0; SITE_FEAT_DIM], [0.0; PAIR_SITE_DIM]);
+        let mut site_features = [0.0; SITE_FEAT_DIM];
         for pos in (tx_start + 1)..=(tx_end - 2) {
             let Some(motif) = Motif2::at(view.seq, pos) else {
                 continue;
@@ -664,28 +463,19 @@ impl SpliceModel {
             };
             let is_donor = donor_llr > 0.0;
             let is_acceptor = acceptor_llr > 0.0;
-            if !is_donor && !is_acceptor {
-                continue;
-            }
-            if self.pair_classifier.is_some() {
-                view.haar.eval_pair_features(pos, &mut pair_features);
-            }
-            let make_candidate = |llr: f64, is_donor_role: bool| CandidateSite {
-                pos,
-                motif,
-                llr,
-                pair_hidden: self
-                    .pair_classifier
-                    .as_ref()
-                    .map_or([0.0; MLP_HIDDEN], |clf| {
-                        clf.project(&pair_features, is_donor_role)
-                    }),
-            };
             if is_donor {
-                donor_candidates.push(make_candidate(donor_llr, true));
+                donor_candidates.push(CandidateSite {
+                    pos,
+                    motif,
+                    llr: donor_llr,
+                });
             }
             if is_acceptor {
-                acceptor_candidates.push(make_candidate(acceptor_llr, false));
+                acceptor_candidates.push(CandidateSite {
+                    pos,
+                    motif,
+                    llr: acceptor_llr,
+                });
             }
         }
         if donor_candidates.is_empty() || acceptor_candidates.is_empty() {
@@ -705,15 +495,7 @@ impl SpliceModel {
                     continue;
                 }
                 let donor_logit = donor.llr + self.donor_classifier.prior_logit;
-                let passes = match self.pair_classifier.as_ref() {
-                    Some(clf) => {
-                        let pair_llr = clf.llr(&donor.pair_hidden, &acceptor.pair_hidden);
-                        pair_llr > 0.0
-                            && donor_logit + acceptor_logit + pair_llr + clf.cond_prior_logit > 0.0
-                    }
-                    None => donor_logit + acceptor_logit > 0.0,
-                };
-                if passes {
+                if donor_logit + acceptor_logit > 0.0 {
                     introns.push((donor.pos, acceptor.pos + 1));
                 }
             }
@@ -829,4 +611,632 @@ pub fn run_study(transcripts: &[Transcript], strand_seqs: &StrandSeqs<'_>) -> Ev
         }
     }
     evaluate_splicing(&canonical, &predictions)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RefineStats {
+    pub total_tx: usize,
+    pub clean_tx: usize,
+    pub clean_introns: usize,
+    pub passed_through: bool,
+    pub repaired_tx: usize,
+    pub boundaries_shifted: usize,
+    pub accepted_motifs: Vec<(usize, usize)>,
+    pub rejected_motifs: Vec<(usize, usize)>,
+}
+
+#[inline]
+fn step_orf_base(state: u8, base: u8, allow_stop: bool) -> Option<u8> {
+    match state {
+        0 => Some(if base == 3 { 2 } else { 1 }),
+        1 => Some(3),
+        2 => Some(if base == 0 {
+            4
+        } else if base == 2 {
+            5
+        } else {
+            3
+        }),
+        3 => Some(0),
+        4 if (base == 0 || base == 2) && !allow_stop => None,
+        5 if base == 0 && !allow_stop => None,
+        4 | 5 => Some(0),
+        _ => None,
+    }
+}
+
+#[inline]
+fn advance_orf(trans: &mut [Option<u8>; N_ORF_STATES], base: u8, allow_stop: bool) -> bool {
+    let mut alive = false;
+    for slot in trans.iter_mut() {
+        if let Some(st) = *slot {
+            *slot = step_orf_base(st, base, allow_stop);
+            alive |= slot.is_some();
+        }
+    }
+    alive
+}
+
+fn orient_cds(cds: &[Span], strand: Strand, seq_len: i64) -> Vec<Span> {
+    let mut out: Vec<Span> = cds
+        .iter()
+        .map(|&(a, b)| orient_interval(a, b, strand, seq_len))
+        .filter(|&(a, b)| a >= 1 && b >= a && b <= seq_len)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn cds_valid_orf(cds: &[Span], seq: &[u8]) -> (bool, bool, bool, i64) {
+    let total_len: i64 = cds.iter().map(|&(a, b)| b - a + 1).sum();
+    if total_len < 6 || total_len % 3 != 0 {
+        return (false, false, false, total_len);
+    }
+    let (mut head, mut tail, mut hi, mut seen, mut st, mut ok) =
+        ([4u8; 3], [4u8; 3], 0usize, 0i64, 0u8, true);
+    for &(a, b) in cds {
+        for &base in &seq[(a - 1) as usize..b as usize] {
+            if hi < 3 {
+                head[hi] = base;
+                hi += 1;
+            }
+            if seen >= total_len - 3 {
+                tail[(seen - (total_len - 3)) as usize] = base;
+            }
+            if ok {
+                if let Some(next) = step_orf_base(st, base, seen == total_len - 1) {
+                    st = next;
+                } else {
+                    ok = false;
+                }
+            }
+            seen += 1;
+        }
+    }
+    let has_atg = head == [0, 3, 2];
+    let has_stop = matches!(tail, [3, 0, 0] | [3, 0, 2] | [3, 2, 0]);
+    (has_atg, has_stop, ok && st == 0, total_len)
+}
+
+fn quantile_in_place(vals: &mut [f64], q: f64) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_unstable_by(f64::total_cmp);
+    vals[((vals.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize]
+}
+
+fn fit_validated_motifs(
+    oriented: &[&OrientedTx<'_>],
+    genome: &IndexedGenome<'_>,
+) -> Option<ValidatedMotifs> {
+    let (counts, total) = MotifPairFilter::count_pairs(oriented.iter().copied(), genome);
+    if total < 4 {
+        return None;
+    }
+    let mut motifs = MotifPairFilter::from_counts(&counts, 1.max(total / PRIMARY_MOTIF_DIV))?;
+    let mut lens: Vec<f64> = oriented
+        .iter()
+        .flat_map(|tr| tr.introns.iter().map(|&(s, e)| (e - s + 1) as f64))
+        .collect();
+    let min_intron = (quantile_in_place(&mut lens, 0.01).round() as i64).clamp(20, 45);
+    let minor_min = 4.max(total / MINOR_MOTIF_DIV);
+    let mut minor_cands = Vec::new();
+    for (di, row) in counts.iter().enumerate() {
+        for (ai, &cnt) in row.iter().enumerate() {
+            if cnt >= minor_min && (motifs.allowed_pairs[di] & (1u16 << ai)) == 0 {
+                minor_cands.push((di, ai));
+            }
+        }
+    }
+    let mut rejected = Vec::new();
+    if minor_cands.is_empty() {
+        return Some((motifs, min_intron, rejected));
+    }
+    let primary_oriented: Vec<_> = oriented
+        .iter()
+        .copied()
+        .filter(|tr| {
+            genome.view(tr.seqid, tr.strand).is_some_and(|view| {
+                !tr.introns.is_empty()
+                    && tr
+                        .introns
+                        .iter()
+                        .all(|&(s, e)| e - s + 1 >= min_intron && motifs.intron_ok(view.seq, s, e))
+            })
+        })
+        .collect();
+    if primary_oriented.len() < MIN_CLEAN_TX {
+        rejected.extend(minor_cands);
+        return Some((motifs, min_intron, rejected));
+    }
+    let Some((d_clf, a_clf)) = SiteClassifier::fit_pair(genome, primary_oriented, &motifs) else {
+        rejected.extend(minor_cands);
+        return Some((motifs, min_intron, rejected));
+    };
+    let mut by_pair: HashMap<(usize, usize), Vec<(&OrientedTx<'_>, usize)>> = HashMap::new();
+    let mut seen_iv = HashSet::new();
+    for &tr in oriented {
+        let Some(view) = genome.view(tr.seqid, tr.strand) else {
+            continue;
+        };
+        for (k, &(s, e)) in tr.introns.iter().enumerate() {
+            if !seen_iv.insert((tr.seqid, tr.strand, s, e)) {
+                continue;
+            }
+            if let (Some(dm), Some(am)) = (Motif2::at(view.seq, s), Motif2::at(view.seq, e - 1)) {
+                let key = (dm.index(), am.index());
+                if minor_cands.contains(&key) {
+                    let slot = by_pair.entry(key).or_default();
+                    if slot.len() < MINOR_CHECK_LIMIT {
+                        slot.push((tr, k));
+                    }
+                }
+            }
+        }
+    }
+    let eval_w = |view: StrandView<'_>, pos: i64, is_donor: bool| {
+        let mut feat = [0.0f64; SITE_FEAT_DIM];
+        view.haar.eval_site_features(pos, &mut feat);
+        if is_donor {
+            d_clf.wavelet_llr(&feat)
+        } else {
+            a_clf.wavelet_llr(&feat)
+        }
+    };
+    let gather_alt = |view: StrandView<'_>,
+                      seed: i64,
+                      m0: Motif2,
+                      sc0: f64,
+                      lo: i64,
+                      hi: i64,
+                      is_donor: bool| {
+        let mask = if is_donor {
+            &motifs.donor_mask
+        } else {
+            &motifs.acceptor_mask
+        };
+        let mut alt = vec![(sc0, seed, m0)];
+        for p in lo..=hi {
+            if p != seed
+                && let Some(m) = Motif2::at(view.seq, p)
+                && mask[m.index()]
+            {
+                alt.push((eval_w(view, p, is_donor), p, m));
+            }
+        }
+        alt.sort_unstable_by(|x, y| y.0.total_cmp(&x.0));
+        alt.truncate(8);
+        alt
+    };
+    let mut accepted = Vec::new();
+    for (di, ai) in minor_cands {
+        let Some(samples) = by_pair.get(&(di, ai)) else {
+            rejected.push((di, ai));
+            continue;
+        };
+        let mut scores = Vec::with_capacity(samples.len());
+        let mut beaten = 0usize;
+        for &(tr, k) in samples {
+            let Some(view) = genome.view(tr.seqid, tr.strand) else {
+                continue;
+            };
+            let (s, e) = tr.introns[k];
+            let a_pos = e - 1;
+            let (Some(dm0), Some(am0)) = (Motif2::at(view.seq, s), Motif2::at(view.seq, a_pos))
+            else {
+                continue;
+            };
+            let d0_sc = eval_w(view, s, true);
+            let a0_sc = eval_w(view, a_pos, false);
+            let base = d0_sc + a0_sc;
+            scores.push(base);
+            let d_alt = gather_alt(
+                view,
+                s,
+                dm0,
+                d0_sc,
+                (s - 30).max(tr.span.0 + 1),
+                (s + 30).min(a_pos - min_intron),
+                true,
+            );
+            let a_alt = gather_alt(
+                view,
+                a_pos,
+                am0,
+                a0_sc,
+                (a_pos - 30).max(s + min_intron),
+                (a_pos + 30).min(tr.span.1 - 1),
+                false,
+            );
+            let mut best = f64::NEG_INFINITY;
+            for &(ds, dp, dm) in &d_alt {
+                for &(as_, ap, am) in &a_alt {
+                    if (dp != s || ap != a_pos)
+                        && ap + 1 - dp + 1 >= min_intron
+                        && motifs.contains(dm, am)
+                        && ((dp - s) - (ap - a_pos)) % 3 == 0
+                    {
+                        best = best.max(ds + as_);
+                    }
+                }
+            }
+            if best > base + 2.0 {
+                beaten += 1;
+            }
+        }
+        scores.sort_unstable_by(f64::total_cmp);
+        let med = if scores.is_empty() {
+            0.0
+        } else {
+            scores[(scores.len() - 1) / 2]
+        };
+        let frac = beaten as f64 / scores.len().max(1) as f64;
+        if frac < MINOR_BEATEN_MAX && med > 0.0 {
+            accepted.push((di, ai));
+        } else {
+            rejected.push((di, ai));
+        }
+    }
+    for (di, ai) in accepted {
+        motifs.add_pair(di, ai);
+    }
+    Some((motifs, min_intron, rejected))
+}
+
+impl SpliceModel {
+    fn fit_with_motifs(
+        oriented_txs: &[OrientedTx<'_>],
+        genome: &IndexedGenome<'_>,
+        motif_pairs: MotifPairFilter,
+    ) -> Option<Self> {
+        if oriented_txs.is_empty() {
+            return None;
+        }
+        let (donor_classifier, acceptor_classifier) =
+            SiteClassifier::fit_pair(genome, oriented_txs, &motif_pairs)?;
+        Some(Self {
+            donor_classifier,
+            acceptor_classifier,
+            motif_pairs,
+        })
+    }
+
+    #[inline]
+    fn wavelet_site_llr(&self, view: StrandView<'_>, pos: i64, is_donor: bool) -> f64 {
+        let mut feat = [0.0f64; SITE_FEAT_DIM];
+        view.haar.eval_site_features(pos, &mut feat);
+        if is_donor {
+            self.donor_classifier.wavelet_llr(&feat)
+        } else {
+            self.acceptor_classifier.wavelet_llr(&feat)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RepairCand {
+    pos: i64,
+    motif: Motif2,
+    is_seed: bool,
+    valid: bool,
+    llr: f64,
+}
+
+fn gather_repair_cands(
+    model: &SpliceModel,
+    view: StrandView<'_>,
+    seed_pos: i64,
+    lo: i64,
+    hi: i64,
+    is_donor: bool,
+) -> Vec<RepairCand> {
+    let seq_len = view.seq.len() as i64;
+    let mask = if is_donor {
+        &model.donor_classifier.motif_mask
+    } else {
+        &model.acceptor_classifier.motif_mask
+    };
+    let mut cands = Vec::new();
+    let mut seed_cand = None;
+    for pos in lo.max(1)..=hi.min(seq_len - 1) {
+        let Some(motif) = Motif2::at(view.seq, pos) else {
+            continue;
+        };
+        let is_seed = pos == seed_pos;
+        let valid = mask[motif.index()];
+        if !valid && !is_seed {
+            continue;
+        }
+        let cand = RepairCand {
+            pos,
+            motif,
+            is_seed,
+            valid,
+            llr: model.wavelet_site_llr(view, pos, is_donor),
+        };
+        if is_seed {
+            seed_cand = Some(cand);
+        } else {
+            cands.push(cand);
+        }
+    }
+    if cands.len() > MAX_REPAIR_CANDS {
+        cands.sort_unstable_by(|a, b| b.llr.total_cmp(&a.llr));
+        cands.truncate(MAX_REPAIR_CANDS);
+    }
+    if let Some(sc) = seed_cand {
+        cands.push(sc);
+    }
+    cands.sort_unstable_by_key(|c| c.pos);
+    cands
+}
+
+fn repair_invalid_tx(
+    model: &SpliceModel,
+    view: StrandView<'_>,
+    cds: &[Span],
+    min_intron: i64,
+) -> Option<(Vec<Span>, usize)> {
+    let m = cds.len();
+    if m < 2 {
+        return None;
+    }
+    let has_invalid = cds.windows(2).any(|w| {
+        !model
+            .motif_pairs
+            .intron_ok(view.seq, w[0].1 + 1, w[1].0 - 1)
+    });
+    if !has_invalid {
+        return None;
+    }
+    let mut intron_d = Vec::with_capacity(m - 1);
+    let mut intron_a = Vec::with_capacity(m - 1);
+    for k in 0..(m - 1) {
+        let (d, a) = (cds[k].1 + 1, cds[k + 1].0 - 2);
+        intron_d.push(gather_repair_cands(
+            model,
+            view,
+            d,
+            (d - REPAIR_WINDOW).max(cds[k].0 + 3),
+            (d + REPAIR_WINDOW).min(a - 3),
+            true,
+        ));
+        intron_a.push(gather_repair_cands(
+            model,
+            view,
+            a,
+            (a - REPAIR_WINDOW).max(d + 3),
+            (a + REPAIR_WINDOW).min(cds[k + 1].1 - 3),
+            false,
+        ));
+    }
+    let ex_start = |k: usize, ai: usize| {
+        if k == 0 {
+            cds[0].0
+        } else {
+            intron_a[k - 1][ai].pos + 2
+        }
+    };
+    let cand_bias = |c: &RepairCand| {
+        if !c.valid {
+            -14.0
+        } else if c.is_seed {
+            12.0
+        } else {
+            0.0
+        }
+    };
+    let mut cur_dp: Vec<[Option<f64>; N_ORF_STATES]> = vec![[None; N_ORF_STATES]; 1];
+    cur_dp[0][0] = Some(0.0);
+    let mut back_don = Vec::with_capacity(m - 1);
+    let mut back_acc = Vec::with_capacity(m - 1);
+    for k in 0..(m - 1) {
+        let (d_cands, a_cands) = (&intron_d[k], &intron_a[k]);
+        let mut don_dp: Vec<[Option<f64>; N_ORF_STATES]> =
+            vec![[None; N_ORF_STATES]; d_cands.len()];
+        let mut don_prev = vec![[(usize::MAX, usize::MAX); N_ORF_STATES]; d_cands.len()];
+        for (ai, acc_states) in cur_dp.iter().enumerate() {
+            if acc_states.iter().all(Option::is_none) {
+                continue;
+            }
+            let start = ex_start(k, ai);
+            let mut trans: [Option<u8>; N_ORF_STATES] = std::array::from_fn(|s| Some(s as u8));
+            let mut pos = start;
+            for (di, dc) in d_cands.iter().enumerate() {
+                let end = dc.pos - 1;
+                if end < start {
+                    continue;
+                }
+                while pos <= end {
+                    if !advance_orf(&mut trans, view.seq[(pos - 1) as usize], false) {
+                        break;
+                    }
+                    pos += 1;
+                }
+                if pos <= end {
+                    break;
+                }
+                let bias = cand_bias(dc);
+                for (st_in, &opt_sc) in acc_states.iter().enumerate() {
+                    let (Some(prev_sc), Some(st_out)) = (opt_sc, trans[st_in]) else {
+                        continue;
+                    };
+                    let sc = prev_sc + dc.llr + bias;
+                    let out_i = st_out as usize;
+                    if don_dp[di][out_i].is_none_or(|cur| sc > cur) {
+                        don_dp[di][out_i] = Some(sc);
+                        don_prev[di][out_i] = (ai, st_in);
+                    }
+                }
+            }
+        }
+        back_don.push(don_prev);
+        let mut next_dp: Vec<[Option<f64>; N_ORF_STATES]> =
+            vec![[None; N_ORF_STATES]; a_cands.len()];
+        let mut acc_prev = vec![[usize::MAX; N_ORF_STATES]; a_cands.len()];
+        for (ai, ac) in a_cands.iter().enumerate() {
+            let bias = cand_bias(ac);
+            for (di, dc) in d_cands.iter().enumerate() {
+                if ac.pos + 1 - dc.pos + 1 < min_intron {
+                    continue;
+                }
+                let pair_ok =
+                    dc.valid && ac.valid && model.motif_pairs.contains(dc.motif, ac.motif);
+                if !pair_ok && !(dc.is_seed && ac.is_seed) {
+                    continue;
+                }
+                if !(dc.is_seed && ac.is_seed) && pair_ok && dc.llr + ac.llr <= 0.0 {
+                    continue;
+                }
+                let pair_sc = if pair_ok { 0.0 } else { -16.0 };
+                for st in 0..N_ORF_STATES {
+                    let Some(d_sc) = don_dp[di][st] else {
+                        continue;
+                    };
+                    let sc = d_sc + ac.llr + pair_sc + bias;
+                    if next_dp[ai][st].is_none_or(|cur| sc > cur) {
+                        next_dp[ai][st] = Some(sc);
+                        acc_prev[ai][st] = di;
+                    }
+                }
+            }
+        }
+        back_acc.push(acc_prev);
+        cur_dp = next_dp;
+    }
+    let last_end = cds[m - 1].1;
+    let mut best_final: Option<(f64, usize, usize)> = None;
+    for (ai, acc_states) in cur_dp.iter().enumerate() {
+        let start = ex_start(m - 1, ai);
+        if start > last_end || acc_states.iter().all(Option::is_none) {
+            continue;
+        }
+        let mut trans: [Option<u8>; N_ORF_STATES] = std::array::from_fn(|s| Some(s as u8));
+        let mut alive = true;
+        for pos in start..last_end {
+            if !advance_orf(&mut trans, view.seq[(pos - 1) as usize], false) {
+                alive = false;
+                break;
+            }
+        }
+        if !alive || !advance_orf(&mut trans, view.seq[(last_end - 1) as usize], true) {
+            continue;
+        }
+        for (st_in, &opt_sc) in acc_states.iter().enumerate() {
+            if let Some(sc) = opt_sc
+                && trans[st_in] == Some(0)
+                && best_final.is_none_or(|(cur, _, _)| sc > cur)
+            {
+                best_final = Some((sc, ai, st_in));
+            }
+        }
+    }
+    let (_, mut cur_ai, mut cur_st) = best_final?;
+    let mut new_cds = vec![(0i64, 0i64); m];
+    let mut shifted = 0usize;
+    let mut end_pos = last_end;
+    for k in (0..(m - 1)).rev() {
+        new_cds[k + 1] = (ex_start(k + 1, cur_ai), end_pos);
+        shifted += usize::from(!intron_a[k][cur_ai].is_seed);
+        let di = back_acc[k][cur_ai][cur_st];
+        shifted += usize::from(!intron_d[k][di].is_seed);
+        let (prev_ai, prev_st) = back_don[k][di][cur_st];
+        end_pos = intron_d[k][di].pos - 1;
+        cur_ai = prev_ai;
+        cur_st = prev_st;
+    }
+    new_cds[0] = (cds[0].0, end_pos);
+    (shifted > 0 && new_cds != cds).then_some((new_cds, shifted))
+}
+
+pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -> RefineStats {
+    let mut stats = RefineStats {
+        total_tx: dataset.txs.len(),
+        ..Default::default()
+    };
+    let raw_txs: Vec<Transcript> = dataset.txs.iter().map(|t| t.to_transcript()).collect();
+    let canonical = select_canonical_transcripts(&raw_txs);
+    let genome = IndexedGenome::build(&raw_txs, strand_seqs);
+    let tx_by_tid: HashMap<&str, _> = dataset.txs.iter().map(|t| (t.tid.as_str(), t)).collect();
+    let valid_raw: Vec<(Transcript, bool, bool)> = canonical
+        .into_iter()
+        .filter_map(|tr| {
+            let strand = tr.strand_enum()?;
+            let view = genome.view(&tr.seqid, strand)?;
+            let cds = orient_cds(
+                &tx_by_tid[tr.tid.as_str()].cds,
+                strand,
+                view.seq.len() as i64,
+            );
+            let (atg, stop, ok, len) = cds_valid_orf(&cds, view.seq);
+            (ok && len >= 90).then_some((tr, atg, stop))
+        })
+        .collect();
+    let valid_oriented: Vec<(OrientedTx<'_>, bool, bool)> = valid_raw
+        .iter()
+        .filter_map(|(tr, atg, stop)| Some((orient_transcript(tr, &genome)?, *atg, *stop)))
+        .collect();
+    let with_introns: Vec<_> = valid_oriented
+        .iter()
+        .filter(|(tr, _, _)| !tr.introns.is_empty())
+        .map(|(tr, _, _)| tr)
+        .collect();
+    let Some((motifs, min_intron, rejected)) = fit_validated_motifs(&with_introns, &genome) else {
+        stats.passed_through = true;
+        return stats;
+    };
+    stats.accepted_motifs = motifs.list_pairs();
+    stats.rejected_motifs = rejected;
+    let (n_atg, n_stop) = valid_oriented
+        .iter()
+        .fold((0usize, 0usize), |(a, s), &(_, atg, stop)| {
+            (a + usize::from(atg), s + usize::from(stop))
+        });
+    let need_atg = n_atg * 4 >= valid_oriented.len() * 3;
+    let need_stop = n_stop * 4 >= valid_oriented.len() * 3;
+    let clean: Vec<OrientedTx<'_>> = valid_oriented
+        .into_iter()
+        .filter_map(|(otx, atg, stop)| {
+            if (need_atg && !atg) || (need_stop && !stop) {
+                return None;
+            }
+            let view = genome.view(otx.seqid, otx.strand)?;
+            otx.introns
+                .iter()
+                .all(|&(s, e)| e - s + 1 >= min_intron && motifs.intron_ok(view.seq, s, e))
+                .then_some(otx)
+        })
+        .collect();
+    stats.clean_tx = clean.len();
+    stats.clean_introns = clean.iter().map(|t| t.introns.len()).sum();
+    if stats.clean_tx < MIN_CLEAN_TX || stats.clean_introns < MIN_CLEAN_INTRONS {
+        stats.passed_through = true;
+        return stats;
+    }
+    let Some(model) = SpliceModel::fit_with_motifs(&clean, &genome, motifs) else {
+        stats.passed_through = true;
+        return stats;
+    };
+
+    let edits: Vec<_> = dataset
+        .txs
+        .par_iter()
+        .map(|tr| {
+            let view = genome.view(&tr.seqid, tr.strand)?;
+            let seq_len = view.seq.len() as i64;
+            let orig_cds = orient_cds(&tr.cds, tr.strand, seq_len);
+            let (repaired, shifted) = repair_invalid_tx(&model, view, &orig_cds, min_intron)?;
+            Some((orient_cds(&repaired, tr.strand, seq_len), shifted))
+        })
+        .collect();
+
+    for (tr, edit) in dataset.txs.iter_mut().zip(edits) {
+        if let Some((cds, sh)) = edit {
+            tr.apply_cds(cds);
+            stats.repaired_tx += 1;
+            stats.boundaries_shifted += sh;
+        }
+    }
+    stats
 }

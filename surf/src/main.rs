@@ -1,26 +1,27 @@
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use surf::gff3::parse_gff3;
-use surf::io::write_bed;
+use surf::gff3::parse_gff3_dataset;
+use surf::io::{default_output, write_gff3};
 use surf::seq::{StrandSeqs, read_fasta};
-use surf::splice::{predict_self, run_study};
+use surf::splice::refine_dataset;
 
-fn default_output(gff3_path: &Path) -> PathBuf {
-    let name = gff3_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
-    let stem = [".gff3.gz", ".gff3", ".gff.gz", ".gff"]
-        .iter()
-        .find_map(|suffix| name.strip_suffix(suffix))
-        .unwrap_or(name);
-    gff3_path.with_file_name(format!("{stem}.surf.bed"))
+fn fmt_motif(idx: usize) -> String {
+    const B: [u8; 4] = *b"ACGT";
+    format!("{}{}", B[(idx >> 2) & 3] as char, B[idx & 3] as char)
 }
 
-fn parse_args() -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
-    let (mut positional, mut output, mut study, mut args) =
+fn fmt_pairs(pairs: &[(usize, usize)]) -> String {
+    pairs
+        .iter()
+        .map(|&(d, a)| format!("{}-{}", fmt_motif(d), fmt_motif(a)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn parse_args() -> Result<(PathBuf, PathBuf, PathBuf, bool), String> {
+    let (mut positional, mut output, mut verbose, mut args) =
         (Vec::new(), None, false, env::args().skip(1));
     while let Some(arg) = args.next() {
         let (flag, value) = match arg.split_once('=') {
@@ -34,25 +35,24 @@ fn parse_args() -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
                         || format!("argument {flag}: expected one argument"),
                     )?));
             }
-            "-s" | "--study" if value.is_none() => study = true,
-            "-s" | "--study" => return Err(format!("argument {flag}: does not take a value")),
+            "-v" | "--verbose" if value.is_none() => verbose = true,
+            "-v" | "--verbose" => {
+                return Err(format!("argument {flag}: does not take a value"));
+            }
             _ if arg.starts_with('-') => return Err(format!("unrecognized arguments: {arg}")),
             _ => positional.push(PathBuf::from(arg)),
         }
     }
     if positional.len() != 2 {
-        return Err("usage: surf <input.gff3> <input.fasta> [-o <output.surf.bed> | -s]".into());
-    }
-    if study && output.is_some() {
-        return Err("cannot combine -o/--output with -s/--study".into());
+        return Err("usage: surf <input.gff3> <input.fasta> [-o <out>] [-v]".into());
     }
     let (gff3_path, fasta_path) = (positional.remove(0), positional.remove(0));
-    let output_path = (!study).then(|| output.unwrap_or_else(|| default_output(&gff3_path)));
-    Ok((gff3_path, fasta_path, output_path))
+    let out_path = output.unwrap_or_else(|| default_output(&gff3_path, ".surf.gff3"));
+    Ok((gff3_path, fasta_path, out_path, verbose))
 }
 
 fn main() -> ExitCode {
-    let (gff3_path, fasta_path, output_path) = match parse_args() {
+    let (gff3_path, fasta_path, out_path, verbose) = match parse_args() {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("error: {err}");
@@ -61,21 +61,30 @@ fn main() -> ExitCode {
     };
     let result = (|| -> Result<(), String> {
         let genome = read_fasta(&fasta_path)?;
-        let transcripts = parse_gff3(&gff3_path)?;
-        if let Some(tr) = transcripts
+        let strand_seqs = StrandSeqs::new(&genome);
+        let mut dataset = parse_gff3_dataset(&gff3_path)?;
+        if let Some(tr) = dataset
+            .txs
             .iter()
             .find(|tr| !genome.contains_key(&tr.seqid))
         {
             return Err(format!("seqid '{}' is absent from FASTA", tr.seqid));
         }
-        let strand_seqs = StrandSeqs::new(&genome);
-        match output_path.as_deref() {
-            Some(path) => write_bed(path, &predict_self(&transcripts, &strand_seqs)),
-            None => {
-                println!("{}", run_study(&transcripts, &strand_seqs));
-                Ok(())
-            }
+        let stats = refine_dataset(&mut dataset, &strand_seqs);
+        if verbose {
+            eprintln!(
+                "tx={} clean={} introns={} pass={} repaired={} boundaries={} motifs_ok=[{}] motifs_rej=[{}]",
+                stats.total_tx,
+                stats.clean_tx,
+                stats.clean_introns,
+                stats.passed_through,
+                stats.repaired_tx,
+                stats.boundaries_shifted,
+                fmt_pairs(&stats.accepted_motifs),
+                fmt_pairs(&stats.rejected_motifs),
+            );
         }
+        write_gff3(&out_path, &dataset)
     })();
     if let Err(err) = result {
         eprintln!("error: {err}");

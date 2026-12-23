@@ -316,3 +316,318 @@ pub fn parse_gff3(path: &Path) -> Result<Vec<Transcript>, String> {
     reader.finish().map_err(|e| format!("{label}: {e}"))?;
     Ok(transcripts)
 }
+
+#[derive(Clone, Debug)]
+pub struct RefinedTx {
+    pub seqid: String,
+    pub strand: Strand,
+    pub source: String,
+    pub gid: String,
+    pub tid: String,
+    pub tx_feature: String,
+    pub score: String,
+    pub cds: Vec<Span>,
+    pub exons: Vec<Span>,
+    pub utr5: Vec<Span>,
+    pub utr3: Vec<Span>,
+    pub raw_lines: Vec<String>,
+    pub modified: bool,
+}
+
+impl RefinedTx {
+    pub fn span(&self) -> Span {
+        let lo = self
+            .exons
+            .first()
+            .map_or(self.cds[0].0, |s| s.0.min(self.cds[0].0));
+        let hi = self.exons.last().map_or(self.cds.last().unwrap().1, |s| {
+            s.1.max(self.cds.last().unwrap().1)
+        });
+        (lo, hi)
+    }
+
+    pub fn to_transcript(&self) -> Transcript {
+        let introns = self
+            .cds
+            .windows(2)
+            .filter_map(|w| (w[1].0 > w[0].1 + 1).then_some((w[0].1 + 1, w[1].0 - 1)))
+            .collect();
+        Transcript {
+            seqid: self.seqid.clone(),
+            strand: if self.strand == Strand::Plus {
+                "+".into()
+            } else {
+                "-".into()
+            },
+            gid: self.gid.clone(),
+            tid: self.tid.clone(),
+            span: (self.cds[0].0, self.cds.last().unwrap().1),
+            introns,
+        }
+    }
+
+    pub fn apply_cds(&mut self, mut new_cds: Vec<Span>) {
+        new_cds.sort_unstable();
+        if new_cds.is_empty() || new_cds == self.cds {
+            return;
+        }
+        let old_lo = self.cds[0].0;
+        let old_hi = self.cds.last().unwrap().1;
+        let keep_lo = new_cds[0].0 == old_lo;
+        let keep_hi = new_cds.last().unwrap().1 == old_hi;
+        let mut new_exons = Vec::new();
+        if keep_lo {
+            new_exons.extend(self.exons.iter().copied().filter(|ex| ex.1 < old_lo));
+        }
+        new_exons.extend_from_slice(&new_cds);
+        if keep_lo && let Some(ov) = self.exons.iter().find(|ex| ex.0 < old_lo && ex.1 >= old_lo) {
+            let idx = new_exons.iter().position(|&ex| ex == new_cds[0]).unwrap();
+            new_exons[idx].0 = ov.0;
+        }
+        if keep_hi {
+            if let Some(ov) = self.exons.iter().find(|ex| ex.0 <= old_hi && ex.1 > old_hi) {
+                let last = new_exons.len() - 1;
+                new_exons[last].1 = ov.1;
+            }
+            new_exons.extend(self.exons.iter().copied().filter(|ex| ex.0 > old_hi));
+        }
+        if !keep_lo {
+            if self.strand == Strand::Plus {
+                self.utr5.clear();
+            } else {
+                self.utr3.clear();
+            }
+        }
+        if !keep_hi {
+            if self.strand == Strand::Plus {
+                self.utr3.clear();
+            } else {
+                self.utr5.clear();
+            }
+        }
+        self.exons = merge(&new_exons);
+        self.cds = new_cds;
+        self.modified = true;
+    }
+}
+
+pub type GeneRecordMeta = (String, String, Strand, String);
+type TxRecordMeta = (String, String, Strand, String, String, String);
+
+pub struct Gff3Dataset {
+    pub headers: Vec<String>,
+    pub gene_meta: HashMap<String, GeneRecordMeta>,
+    pub txs: Vec<RefinedTx>,
+    pub passthrough: Vec<String>,
+}
+
+pub fn parse_gff3_dataset_from<R: BufRead + ?Sized>(
+    reader: &mut R,
+    source: &str,
+) -> Result<Gff3Dataset, String> {
+    let mut headers = Vec::new();
+    let mut gene_meta: HashMap<String, GeneRecordMeta> = HashMap::new();
+    let mut tx_meta: HashMap<String, TxRecordMeta> = HashMap::new();
+    let mut tx_order = Vec::new();
+    let mut tx_seen = std::collections::HashSet::new();
+    let mut tx_cds: HashMap<String, Vec<Span>> = HashMap::new();
+    let mut tx_exons: HashMap<String, Vec<Span>> = HashMap::new();
+    let mut tx_utr5: HashMap<String, Vec<Span>> = HashMap::new();
+    let mut tx_utr3: HashMap<String, Vec<Span>> = HashMap::new();
+    let mut tx_raw: HashMap<String, Vec<String>> = HashMap::new();
+    let mut passthrough = Vec::new();
+    let mut line = String::new();
+
+    while reader
+        .read_line(&mut line)
+        .map_err(|e| format!("{source}: {e}"))?
+        > 0
+    {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            line.clear();
+            continue;
+        }
+        if trimmed == "##FASTA" {
+            break;
+        }
+        if trimmed.starts_with('#') {
+            if !trimmed.starts_with("###") {
+                headers.push(trimmed.to_owned());
+            }
+            line.clear();
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() != 9 {
+            passthrough.push(trimmed.to_owned());
+            line.clear();
+            continue;
+        }
+        let (Ok(start), Ok(end), Some(strand)) = (
+            cols[3].parse::<i64>(),
+            cols[4].parse::<i64>(),
+            Strand::parse(cols[6]),
+        ) else {
+            passthrough.push(trimmed.to_owned());
+            line.clear();
+            continue;
+        };
+        if start > end {
+            line.clear();
+            continue;
+        }
+        let attrs = parse_attributes(cols[8]);
+        match cols[2] {
+            "gene" => {
+                if let Some(gid) = attrs.get("ID").filter(|s| !s.is_empty()) {
+                    gene_meta.insert(
+                        gid.clone(),
+                        (cols[0].into(), cols[1].into(), strand, cols[5].into()),
+                    );
+                } else {
+                    passthrough.push(trimmed.to_owned());
+                }
+            }
+            "mRNA" | "transcript" => {
+                if let Some(tid) = attrs.get("ID").filter(|s| !s.is_empty()) {
+                    let gid = attrs
+                        .get("Parent")
+                        .and_then(|s| s.split(',').next())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(tid);
+                    tx_meta.insert(
+                        tid.clone(),
+                        (
+                            cols[0].into(),
+                            cols[1].into(),
+                            strand,
+                            gid.into(),
+                            cols[2].into(),
+                            cols[5].into(),
+                        ),
+                    );
+                    if tx_seen.insert(tid.clone()) {
+                        tx_order.push(tid.clone());
+                    }
+                    tx_raw.entry(tid.clone()).or_default().push(trimmed.into());
+                } else {
+                    passthrough.push(trimmed.to_owned());
+                }
+            }
+            "CDS"
+            | "exon"
+            | "five_prime_UTR"
+            | "three_prime_UTR"
+            | "intron"
+            | "start_codon"
+            | "stop_codon"
+            | "transcription_start_site"
+            | "transcription_end_site" => {
+                if let Some(parent) = attrs.get("Parent").filter(|s| !s.is_empty()) {
+                    for pid in parent.split(',').filter(|s| !s.is_empty()) {
+                        if !tx_seen.contains(pid) {
+                            let meta = match gene_meta.get(pid) {
+                                Some(gm) => (
+                                    gm.0.clone(),
+                                    gm.1.clone(),
+                                    gm.2,
+                                    pid.to_owned(),
+                                    "mRNA".into(),
+                                    gm.3.clone(),
+                                ),
+                                None => (
+                                    cols[0].into(),
+                                    cols[1].into(),
+                                    strand,
+                                    pid.to_owned(),
+                                    "mRNA".into(),
+                                    ".".into(),
+                                ),
+                            };
+                            tx_meta.entry(pid.to_owned()).or_insert(meta);
+                            tx_seen.insert(pid.to_owned());
+                            tx_order.push(pid.to_owned());
+                        }
+                        tx_raw
+                            .entry(pid.to_owned())
+                            .or_default()
+                            .push(trimmed.into());
+                        match cols[2] {
+                            "CDS" => tx_cds.entry(pid.to_owned()).or_default().push((start, end)),
+                            "exon" => tx_exons
+                                .entry(pid.to_owned())
+                                .or_default()
+                                .push((start, end)),
+                            "five_prime_UTR" => tx_utr5
+                                .entry(pid.to_owned())
+                                .or_default()
+                                .push((start, end)),
+                            "three_prime_UTR" => tx_utr3
+                                .entry(pid.to_owned())
+                                .or_default()
+                                .push((start, end)),
+                            _ => {}
+                        }
+                    }
+                } else {
+                    passthrough.push(trimmed.to_owned());
+                }
+            }
+            _ => passthrough.push(trimmed.to_owned()),
+        }
+        line.clear();
+    }
+
+    let mut txs = Vec::new();
+    for tid in tx_order {
+        let Some(raw_cds) = tx_cds.remove(&tid) else {
+            if let Some(lines) = tx_raw.remove(&tid) {
+                passthrough.extend(lines);
+            }
+            continue;
+        };
+        let cds = merge(&raw_cds);
+        if cds.is_empty() {
+            continue;
+        }
+        let exons = tx_exons
+            .remove(&tid)
+            .filter(|e| !e.is_empty())
+            .map_or_else(|| cds.clone(), |e| merge(&e));
+        let utr5 = tx_utr5.remove(&tid).map_or_else(Vec::new, |u| merge(&u));
+        let utr3 = tx_utr3.remove(&tid).map_or_else(Vec::new, |u| merge(&u));
+        let raw_lines = tx_raw.remove(&tid).unwrap_or_default();
+        let (seqid, src, strand, gid, tx_feature, score) = tx_meta.remove(&tid).unwrap();
+        txs.push(RefinedTx {
+            seqid,
+            strand,
+            source: src,
+            gid,
+            tid,
+            tx_feature,
+            score,
+            cds,
+            exons,
+            utr5,
+            utr3,
+            raw_lines,
+            modified: false,
+        });
+    }
+
+    Ok(Gff3Dataset {
+        headers,
+        gene_meta,
+        txs,
+        passthrough,
+    })
+}
+
+pub fn parse_gff3_dataset(path: &Path) -> Result<Gff3Dataset, String> {
+    let label = path.display().to_string();
+    let mut reader = TextReader::open(path).map_err(|e| format!("{label}: {e}"))?;
+    let ds = parse_gff3_dataset_from(reader.reader(), &label)?;
+    reader.finish().map_err(|e| format!("{label}: {e}"))?;
+    Ok(ds)
+}
