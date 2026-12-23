@@ -3,290 +3,51 @@ from __future__ import annotations
 
 import argparse
 import csv
-from collections import defaultdict
 from collections.abc import Sequence
-from itertools import pairwise
 from pathlib import Path
-from urllib.parse import unquote
-
-import matplotlib
-
-matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
-from haar import (
-    COMPLEMENT,
-    HAAR_HALF_WIDTHS,
-    LUT,
-    ORTHO_HAAR_WAVELET_SPECS,
-    _motif_mask,
-    extract_ortho_haar_features,
-    open_text,
-    read_fasta,
-)
-from matplotlib.colors import to_rgba
+from _plot import SPECIES_4, save_fig
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.preprocessing import StandardScaler
 
-plt.rcParams["svg.fonttype"] = "none"
+import surf
 
-SEED = 0
-FIT_SAMPLES = 5000
-
-DATASETS: tuple[tuple[str, str, str, str, str], ...] = (
-    (
-        "arabidopsis",
-        "At",
-        "data/whole_genome/arabidopsis.fasta",
-        "data/whole_genome/arabidopsis.gff3",
-        "#de600f",
-    ),
-    (
-        "rice",
-        "Os",
-        "data/whole_genome/rice.fasta",
-        "data/whole_genome/rice.gff3",
-        "#169243",
-    ),
-    (
-        "fly",
-        "Dm",
-        "data/whole_genome/fly.fasta",
-        "data/whole_genome/fly.gff3",
-        "#339cd1",
-    ),
-    (
-        "human",
-        "Hs",
-        "data/whole_genome/human.fasta",
-        "data/whole_genome/human.gff3",
-        "#d5206d",
-    ),
-)
-
-SITE_SPECS: tuple[tuple[str, str, int, int, int], ...] = (
-    ("GT", "GT", 0, 2, 0),
-    ("AG", "AG", 1, 3, 1),
-)
-
-KERNEL_NAMES: tuple[str, str] = ("detail", "approx")
-
-
-def read_cds_transcripts(
-    path: str | Path,
-) -> dict[str, list[tuple[str, list[tuple[int, int]]]]]:
-    transcripts: dict[str, dict[str, object]] = defaultdict(
-        lambda: {"seqid": "", "strand": "", "cds": []}
-    )
-    with open_text(path) as handle:
-        for line in handle:
-            if line.startswith("##FASTA"):
-                break
-            if not line.strip() or line.startswith("#"):
-                continue
-            fields = line.rstrip("\r\n").split("\t")
-            if len(fields) != 9 or fields[2] != "CDS":
-                continue
-            seqid, _, _, a, b, _, strand, _, attributes = fields
-            a_i, b_i = int(a), int(b)
-            if a_i > b_i:
-                continue
-            for piece in attributes.split(";"):
-                if piece.startswith("Parent="):
-                    for parent in piece[7:].split(","):
-                        if parent:
-                            entry = transcripts[unquote(parent)]
-                            entry["seqid"] = seqid
-                            entry["strand"] = strand
-                            cds_list = entry["cds"]
-                            assert isinstance(cds_list, list)
-                            cds_list.append((a_i - 1, b_i))
-    by_contig: dict[str, list[tuple[str, list[tuple[int, int]]]]] = defaultdict(list)
-    for entry in transcripts.values():
-        cds_list = entry["cds"]
-        assert isinstance(cds_list, list)
-        if cds_list:
-            by_contig[str(entry["seqid"])].append(
-                (str(entry["strand"]), sorted(cds_list))
-            )
-    return by_contig
-
-
-def build_tx_masks(
-    transcripts: list[tuple[str, list[tuple[int, int]]]],
-    length: int,
-) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], tuple[np.ndarray, np.ndarray]]:
-    pos_masks = {
-        name: (np.zeros(length, dtype=bool), np.zeros(length, dtype=bool))
-        for name, _, _, _, _ in SITE_SPECS
-    }
-    gene_masks = (np.zeros(length, dtype=bool), np.zeros(length, dtype=bool))
-    for strand, spans in transcripts:
-        if strand not in ("+", "-"):
-            continue
-        if strand == "+":
-            s_idx = 0
-            tx_spans = spans
-        else:
-            s_idx = 1
-            tx_spans = sorted((length - b, length - a) for a, b in spans)
-        g_lo = max(0, tx_spans[0][0])
-        g_hi = min(length, tx_spans[-1][1])
-        if g_hi > g_lo:
-            gene_masks[s_idx][g_lo:g_hi] = True
-        for (_, left), (right, _) in pairwise(tx_spans):
-            if left >= right:
-                continue
-            if 0 <= left < length:
-                pos_masks["GT"][s_idx][left] = True
-            if 0 <= right - 1 < length:
-                pos_masks["AG"][s_idx][right - 1] = True
-    return pos_masks, gene_masks
-
-
-def select_fit_indices(
-    n: int,
-    rng: np.random.Generator,
-    fit_samples: int,
-) -> np.ndarray:
-    if n == 0:
-        return np.empty(0, dtype=np.int64)
-    perm = rng.permutation(n)
-    return perm[: min(n, fit_samples)]
-
-
-def load_fit_matrix(
-    fasta: Path,
-    gff: Path,
-    fit_samples: int = FIT_SAMPLES,
-    seed: int = SEED,
-) -> tuple[np.ndarray, np.ndarray]:
-    codes = read_fasta(fasta)
-    tx_by_contig = read_cds_transcripts(gff)
-    motif_tables = {
-        name: (
-            LUT[np.frombuffer(motif.encode("ascii"), dtype=np.uint8)][None, :],
-            np.array([len(motif)], dtype=np.int64),
-            center_offset,
-        )
-        for name, motif, center_offset, _pos_id, _neg_id in SITE_SPECS
-    }
-
-    pos_items: dict[str, list[tuple[str, int, np.ndarray]]] = {
-        n: [] for n, *_ in SITE_SPECS
-    }
-    neg_items: dict[str, list[tuple[str, int, np.ndarray]]] = {
-        n: [] for n, *_ in SITE_SPECS
-    }
-
-    for contig, seq_fwd in codes.items():
-        txs = tx_by_contig.get(contig)
-        if not txs:
-            continue
-        seq_rev = COMPLEMENT[seq_fwd[::-1]]
-        tx_seqs = (seq_fwd, seq_rev)
-        pos_masks, gene_masks = build_tx_masks(txs, len(seq_fwd))
-        for name, (table, lengths, center_offset) in motif_tables.items():
-            for s_idx, tx in enumerate(tx_seqs):
-                centers = (
-                    np.flatnonzero(_motif_mask(tx, table, lengths)) + center_offset
-                )
-                is_pos = pos_masks[name][s_idx][centers]
-                is_neg = gene_masks[s_idx][centers] & ~is_pos
-                if is_pos.any():
-                    pos_items[name].append((contig, s_idx, centers[is_pos]))
-                if is_neg.any():
-                    neg_items[name].append((contig, s_idx, centers[is_neg]))
-
-    rng = np.random.default_rng(seed)
-    x_parts: list[np.ndarray] = []
-    y_parts: list[np.ndarray] = []
-
-    def append_class(
-        items: list[tuple[str, int, np.ndarray]],
-        cls_id: int,
-        dinuc_shift: int,
-    ) -> None:
-        total = sum(len(c) for _, _, c in items)
-        if total == 0:
-            return
-        fit_idx = select_fit_indices(total, rng, fit_samples)
-        c_names = np.concatenate(
-            [np.full(len(c), ct, dtype=object) for ct, _, c in items]
-        )
-        s_ids = np.concatenate([np.full(len(c), s, dtype=np.int8) for _, s, c in items])
-        coords = np.concatenate([c for _, _, c in items])
-
-        sel_ct = c_names[fit_idx]
-        sel_s = s_ids[fit_idx]
-        sel_c = coords[fit_idx]
-        parts: list[np.ndarray] = []
-        for contig in dict.fromkeys(sel_ct):
-            seq_fwd = codes[contig]
-            m_ct = sel_ct == contig
-            for s_idx in (0, 1):
-                m = m_ct & (sel_s == s_idx)
-                if m.any():
-                    tx = seq_fwd if s_idx == 0 else COMPLEMENT[seq_fwd[::-1]]
-                    parts.append(
-                        extract_ortho_haar_features(tx, sel_c[m] + dinuc_shift)
-                    )
-        if parts:
-            xf = np.concatenate(parts, axis=0)
-            x_parts.append(xf)
-            y_parts.append(np.full(len(xf), cls_id, dtype=np.int8))
-
-    for name, _motif, off, pos_id, neg_id in SITE_SPECS:
-        append_class(pos_items[name], pos_id, -off)
-        append_class(neg_items[name], neg_id, -off)
-
-    return np.concatenate(x_parts, axis=0), np.concatenate(y_parts)
-
-
-def feature_metadata() -> tuple[np.ndarray, np.ndarray]:
-    scales: list[int] = []
-    kernels: list[str] = []
-    for h, kname in ORTHO_HAAR_WAVELET_SPECS:
-        for _c in range(3):
-            scales.append(h)
-            kernels.append(kname)
-    return np.array(scales, dtype=np.int64), np.array(kernels, dtype=object)
+KERNEL_NAMES: tuple[str, ...] = ("approx", "detail")
+KERNEL_LABELS: dict[str, str] = {"approx": "Approx", "detail": "Detail"}
 
 
 def compute_loading_rows(
     datasets: Sequence[tuple[str, str, str, str, str]],
-    fit_samples: int = FIT_SAMPLES,
+    fit_samples: int = 2000,
+    seed: int = 0,
 ) -> list[dict[str, str | float]]:
-    scales, kernels = feature_metadata()
+    scales_l, kernels_l, half_widths = surf.ortho_haar_specs()
+    scales = np.asarray(scales_l, dtype=np.int64)
+    kernels = np.asarray(kernels_l, dtype=object)
     rows: list[dict[str, str | float]] = []
 
     for key, code, fasta, gff, _color in datasets:
-        x_fit, y_fit = load_fit_matrix(
-            Path(fasta),
-            Path(gff),
-            fit_samples=fit_samples,
-            seed=SEED,
+        x_fit, y_fit, _, _ = surf.load_ss_4class(
+            fasta, gff, fit_samples=fit_samples, eval_samples=0, seed=seed
         )
-        scaler = StandardScaler()
-        x_fit_s = scaler.fit_transform(x_fit)
+        x_fit_s = StandardScaler().fit_transform(x_fit)
         lda = LinearDiscriminantAnalysis(n_components=2)
         z_fit = np.asarray(lda.fit_transform(x_fit_s, y_fit))
         evr = lda.explained_variance_ratio_
         print(
-            f"{key:<12} n={len(x_fit):,}  "
-            f"EVR=({evr[0] * 100:.1f}%, {evr[1] * 100:.1f}%)"
+            f"{key:<12} n={len(x_fit):,}  EVR=({evr[0] * 100:.1f}%, {evr[1] * 100:.1f}%)"
         )
 
         for ld_idx in range(2):
             z_col = z_fit[:, ld_idx]
-            z_std = float(np.std(z_col))
-            z_norm = (z_col - float(np.mean(z_col))) / max(z_std, 1e-12)
+            z_norm = (z_col - float(np.mean(z_col))) / max(float(np.std(z_col)), 1e-12)
             corr = (x_fit_s.T @ z_norm) / float(len(z_col))
             w2 = corr**2
             w2 /= float(np.sum(w2))
             ld_label = f"LD{ld_idx + 1}"
-            for h in HAAR_HALF_WIDTHS:
+            for h in half_widths:
                 rows.append(
                     {
                         "species": key,
@@ -313,169 +74,102 @@ def compute_loading_rows(
     return rows
 
 
-def save_csv(rows: Sequence[dict[str, str | float]], path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = ["species", "code", "pc", "group", "category", "weight", "evr"]
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def load_csv(path: Path) -> list[dict[str, str | float]]:
-    rows: list[dict[str, str | float]] = []
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        for row in csv.DictReader(handle):
-            rows.append(
-                {
-                    "species": row["species"],
-                    "code": row["code"],
-                    "pc": row["pc"],
-                    "group": row["group"],
-                    "category": row["category"],
-                    "weight": float(row["weight"]),
-                    "evr": float(row["evr"]),
-                }
-            )
-    return rows
-
-
 def plot_loadings(
     rows: Sequence[dict[str, str | float]],
     datasets: Sequence[tuple[str, str, str, str, str]],
-    output: Path,
+    out_path: Path,
 ) -> None:
-    lookup: dict[tuple[str, str, str, str], float] = {
-        (
-            str(r["species"]),
-            str(r["pc"]),
-            str(r["group"]),
-            str(r["category"]),
-        ): float(r["weight"])
+    _, _, half_widths = surf.ortho_haar_specs()
+    lookup = {
+        (str(r["species"]), str(r["pc"]), str(r["group"]), str(r["category"])): float(
+            r["weight"]
+        )
         for r in rows
     }
-
-    n_sp = len(datasets)
-    bar_w = 0.175
-    offsets = (np.arange(n_sp) - (n_sp - 1) / 2.0) * bar_w
-
-    scale_cats = [str(h) for h in HAAR_HALF_WIDTHS]
-    x_scale = np.arange(len(scale_cats), dtype=np.float64)
-
-    ld_labels = ("LD1", "LD2")
-    scale_max = max(
-        lookup[(key, ld, "scale", cat)]
-        for key, *_ in datasets
-        for ld in ld_labels
-        for cat in scale_cats
-    )
-    y_hi = max(0.4, np.ceil(scale_max * 20.0) / 20.0 + 0.02)
-
+    scale_cats = [str(h) for h in half_widths]
     fig, axes = plt.subplots(
-        len(ld_labels),
-        1,
-        figsize=(5.6, 5.2),
-        sharex=True,
-        sharey=True,
-        facecolor="white",
-        dpi=220,
+        2, 2, figsize=(7.6, 5.2), gridspec_kw={"width_ratios": [2.2, 1.0]}
     )
+    bar_w = 0.8 / max(1, len(datasets))
 
-    for row_idx, (ax, ld_label) in enumerate(zip(axes, ld_labels, strict=True)):
-        ax.set_facecolor("white")
-        for sp_idx, (key, code, _fa, _gff, color) in enumerate(datasets):
-            vals = [lookup[(key, ld_label, "scale", cat)] for cat in scale_cats]
-            ax.bar(
-                x_scale + offsets[sp_idx],
-                vals,
-                width=bar_w,
-                facecolor=to_rgba(color, 0.24),
-                edgecolor=to_rgba(color, 0.92),
-                linewidth=1.15,
-                label=rf"$\it{{{code}}}$",
-                zorder=3,
+    for row_idx, pc in enumerate(("LD1", "LD2")):
+        for col_idx, (grp, cats, xlabels) in enumerate(
+            (
+                ("scale", scale_cats, [str(h) for h in half_widths]),
+                (
+                    "kernel",
+                    list(KERNEL_NAMES),
+                    [KERNEL_LABELS[k] for k in KERNEL_NAMES],
+                ),
             )
-        ax.set_ylim(0.0, y_hi)
-        ax.set_xlim(-0.55, len(scale_cats) - 0.45)
-        ax.tick_params(axis="y", labelsize=9.5, colors="#000000")
-        ax.set_ylabel(
-            f"{ld_label}\nSquared loadings",
-            fontsize=10.5,
-            color="#000000",
-        )
-        ax.set_xticks(x_scale)
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-        ax.spines["left"].set_color("#000000")
-        ax.spines["bottom"].set_color("#000000")
-        ax.grid(axis="y", color="#888888", alpha=0.2, lw=0.6, zorder=1)
-        ax.set_axisbelow(True)
-
-        if row_idx == len(ld_labels) - 1:
-            ax.set_xticklabels(
-                [str(2 * h) for h in HAAR_HALF_WIDTHS],
-                fontsize=10.0,
-                color="#000000",
+        ):
+            ax = axes[row_idx, col_idx]
+            xs = np.arange(len(cats), dtype=float)
+            for sp_idx, (key, code, _f, _g, color) in enumerate(datasets):
+                offset = (sp_idx - (len(datasets) - 1) / 2.0) * bar_w
+                vals = [lookup.get((key, pc, grp, c), 0.0) * 100.0 for c in cats]
+                ax.bar(
+                    xs + offset,
+                    vals,
+                    width=bar_w * 0.92,
+                    color=color,
+                    alpha=0.88,
+                    label=code if row_idx == 0 and col_idx == 0 else None,
+                )
+            ax.set_xticks(xs)
+            ax.set_xticklabels(xlabels, fontsize=8.5)
+            ax.set_ylabel(f"{pc} weight (%)" if col_idx == 0 else "", fontsize=8.5)
+            ax.set_xlabel(
+                "Haar half-width (bp)" if row_idx == 1 and col_idx == 0 else "",
+                fontsize=8.5,
             )
-            ax.tick_params(axis="x", length=0, pad=6)
-            ax.set_xlabel("Haar width (bp)", fontsize=10.5, color="#000000")
-        else:
-            ax.tick_params(axis="x", length=0, labelbottom=False)
+            ax.tick_params(labelsize=8)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
 
-    handles, labels = axes[0].get_legend_handles_labels()
+    handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(
         handles,
         labels,
         loc="upper center",
-        ncol=n_sp,
+        bbox_to_anchor=(0.5, 1.02),
+        ncol=len(datasets),
         frameon=False,
-        fontsize=10.5,
-        bbox_to_anchor=(0.54, 1.01),
+        fontsize=8.5,
     )
-
-    fig.tight_layout(pad=0.9, rect=(0.0, 0.0, 1.0, 0.94))
-    out_svg = output.with_suffix(".svg")
-    out_png = output.with_suffix(".png")
-    fig.savefig(out_svg, format="svg", facecolor="white", bbox_inches="tight")
-    fig.savefig(out_png, dpi=220, facecolor="white", bbox_inches="tight")
-    plt.close(fig)
-    print(f"wrote {out_svg}")
-    print(f"wrote {out_png}")
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
+    save_fig(fig, out_path)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("lda_ss_4class_loadings"),
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument(
+        "-o", "--out", type=Path, default=Path("plots/figure3/lda_ss_loadings.svg")
     )
-    parser.add_argument(
-        "--csv",
-        type=Path,
-        default=Path("lda_ss_4class_loadings.csv"),
-    )
-    parser.add_argument(
-        "--from-csv",
-        action="store_true",
-    )
-    parser.add_argument(
-        "--fit-samples",
-        type=int,
-        default=FIT_SAMPLES,
-    )
-    args = parser.parse_args()
-
-    if args.from_csv and args.csv.exists():
-        rows = load_csv(args.csv)
-    else:
-        rows = compute_loading_rows(DATASETS, fit_samples=args.fit_samples)
-        save_csv(rows, args.csv)
-        print(f"wrote {args.csv}")
-
-    plot_loadings(rows, DATASETS, args.output)
-    return 0
+    p.add_argument("--csv", type=Path, default=None)
+    p.add_argument("--fit-samples", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=0)
+    args = p.parse_args()
+    rows = compute_loading_rows(SPECIES_4, fit_samples=args.fit_samples, seed=args.seed)
+    if args.csv is not None:
+        args.csv.parent.mkdir(parents=True, exist_ok=True)
+        with args.csv.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(
+                handle,
+                fieldnames=[
+                    "species",
+                    "code",
+                    "pc",
+                    "group",
+                    "category",
+                    "weight",
+                    "evr",
+                ],
+            )
+            writer.writeheader()
+            writer.writerows(rows)
+    plot_loadings(rows, SPECIES_4, args.out)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

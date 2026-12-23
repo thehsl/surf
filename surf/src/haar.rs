@@ -85,7 +85,7 @@ pub const MAPPINGS: [[Complex64; 6]; 5] = [
 ];
 
 #[inline]
-fn map_complex_ortho3(w: [f64; 4], norm: f64, out: &mut [f64]) {
+pub(crate) fn map_complex_ortho3(w: [f64; 4], norm: f64, out: &mut [f64]) {
     let mut z = [Complex64::ZERO; 3];
     for (mi, &col) in INDEP_MAPS.iter().enumerate() {
         let mut acc = Complex64::ZERO;
@@ -157,6 +157,22 @@ impl HaarIndex {
     #[inline]
     pub fn eval_site_features(&self, pos_1b: i64, out: &mut [f64; SITE_FEAT_DIM]) {
         self.eval_ops(pos_1b, &ORTHO_HAAR_OPS, out);
+    }
+
+    #[inline]
+    pub fn eval_site_features_extra(&self, pos_1b: i64, extra_half_width: i64, out: &mut [f64]) {
+        self.eval_ops(pos_1b, &ORTHO_HAAR_OPS, &mut out[..SITE_FEAT_DIM]);
+        if extra_half_width > 0 {
+            let extra_ops = [
+                (-extra_half_width, 0, 0, extra_half_width, 1.0),
+                (-extra_half_width, 0, 0, extra_half_width, -1.0),
+            ];
+            self.eval_ops(
+                pos_1b,
+                &extra_ops,
+                &mut out[SITE_FEAT_DIM..SITE_FEAT_DIM + 6],
+            );
+        }
     }
 
     #[inline]

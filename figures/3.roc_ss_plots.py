@@ -2,397 +2,86 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
-from collections.abc import Sequence
-from itertools import pairwise
 from pathlib import Path
-from urllib.parse import unquote
-
-import matplotlib
-
-matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
-import numpy as np
-from haar import (
-    COMPLEMENT,
-    HAAR_HALF_WIDTHS,
-    LUT,
-    MAPPINGS,
-    _motif_mask,
-    build_haar_dwt_approx,
-    build_haar_dwt_detail,
-    open_text,
-    read_fasta,
-)
+from _plot import SPECIES_4, save_fig
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score, roc_curve
 from sklearn.preprocessing import StandardScaler
 
-plt.rcParams["svg.fonttype"] = "none"
+import surf
 
-SEED = 0
-FIT_SAMPLES = 5000
-EVAL_SAMPLES = 5000
-INDEP_MAPS = (0, 2, 4)
-BATCH_SIZE = 50_000
-SINGLE_FEAT_DIM = 2 * len(HAAR_HALF_WIDTHS) * 6
-FEAT_DIM = 2 * SINGLE_FEAT_DIM
-
-DATASETS: tuple[tuple[str, str, str, str, str], ...] = (
-    (
-        "arabidopsis",
-        "A. thaliana",
-        "data/whole_genome/arabidopsis.fasta",
-        "data/whole_genome/arabidopsis.gff3",
-        "#de600f",
-    ),
-    (
-        "rice",
-        "O. sativa",
-        "data/whole_genome/rice.fasta",
-        "data/whole_genome/rice.gff3",
-        "#169243",
-    ),
-    (
-        "fly",
-        "D. melanogaster",
-        "data/whole_genome/fly.fasta",
-        "data/whole_genome/fly.gff3",
-        "#339cd1",
-    ),
-    (
-        "human",
-        "H. sapiens",
-        "data/whole_genome/human.fasta",
-        "data/whole_genome/human.gff3",
-        "#d5206d",
-    ),
+SITE_PANELS: tuple[tuple[str, str], ...] = (
+    ("GT", "5'SS (GT)"),
+    ("AG", "3'SS (AG)"),
 )
-
-SITE_SPECS: tuple[tuple[str, str, str, int], ...] = (
-    ("GT", "Donor (GT)", "GT", 0),
-    ("AG", "Acceptor (AG)", "AG", 1),
-)
-
-
-def read_cds_transcripts(
-    path: str | Path,
-) -> dict[str, list[tuple[str, list[tuple[int, int]]]]]:
-    transcripts: dict[str, dict[str, object]] = defaultdict(
-        lambda: {"seqid": "", "strand": "", "cds": []}
-    )
-    with open_text(path) as handle:
-        for line in handle:
-            if line.startswith("##FASTA"):
-                break
-            if not line.strip() or line.startswith("#"):
-                continue
-            fields = line.rstrip("\r\n").split("\t")
-            if len(fields) != 9 or fields[2] != "CDS":
-                continue
-            seqid, _, _, a, b, _, strand, _, attributes = fields
-            a_i, b_i = int(a), int(b)
-            if a_i > b_i:
-                continue
-            for piece in attributes.split(";"):
-                if piece.startswith("Parent="):
-                    for parent in piece[7:].split(","):
-                        if parent:
-                            entry = transcripts[unquote(parent)]
-                            entry["seqid"] = seqid
-                            entry["strand"] = strand
-                            cds_list = entry["cds"]
-                            assert isinstance(cds_list, list)
-                            cds_list.append((a_i - 1, b_i))
-    by_contig: dict[str, list[tuple[str, list[tuple[int, int]]]]] = defaultdict(list)
-    for entry in transcripts.values():
-        cds_list = entry["cds"]
-        assert isinstance(cds_list, list)
-        if cds_list:
-            by_contig[str(entry["seqid"])].append(
-                (str(entry["strand"]), sorted(cds_list))
-            )
-    return by_contig
-
-
-def build_tx_masks(
-    transcripts: list[tuple[str, list[tuple[int, int]]]],
-    length: int,
-) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], tuple[np.ndarray, np.ndarray]]:
-    pos_masks = {
-        name: (np.zeros(length, dtype=bool), np.zeros(length, dtype=bool))
-        for name, _, _, _ in SITE_SPECS
-    }
-    gene_masks = (np.zeros(length, dtype=bool), np.zeros(length, dtype=bool))
-    for strand, spans in transcripts:
-        if strand not in ("+", "-"):
-            continue
-        if strand == "+":
-            s_idx = 0
-            tx_spans = spans
-        else:
-            s_idx = 1
-            tx_spans = sorted((length - b, length - a) for a, b in spans)
-        g_lo = max(0, tx_spans[0][0])
-        g_hi = min(length, tx_spans[-1][1])
-        gene_masks[s_idx][g_lo:g_hi] = True
-        for (_, prev_end), (next_start, _) in pairwise(tx_spans):
-            if 0 <= prev_end < length:
-                pos_masks["GT"][s_idx][prev_end] = True
-            if 0 < next_start <= length:
-                pos_masks["AG"][s_idx][next_start - 1] = True
-    return pos_masks, gene_masks
-
-
-def extract_features(
-    seq: np.ndarray,
-    positions: np.ndarray,
-    pair_offsets: tuple[int, int] = (0, 1),
-) -> np.ndarray:
-    d = FEAT_DIM
-    if len(positions) == 0:
-        return np.empty((0, d), dtype=np.float32)
-
-    kernels = [
-        k
-        for h in HAAR_HALF_WIDTHS
-        for k in (build_haar_dwt_detail(h), build_haar_dwt_approx(h))
-    ]
-    radii = [len(k) // 2 for k in kernels]
-    maps3 = MAPPINGS[:, INDEP_MAPS]
-
-    pad = max(radii) + max(abs(pair_offsets[0]), abs(pair_offsets[1])) + 1
-    padded = np.pad(seq, pad, mode="constant", constant_values=4)
-    n = len(positions)
-    out = np.empty((n, d), dtype=np.float32)
-
-    for p_idx, p_off in enumerate(pair_offsets):
-        col_off = p_idx * SINGLE_FEAT_DIM
-        mask_rel = (pair_offsets[0] - p_off, pair_offsets[1] - p_off)
-        for ki, (k, r) in enumerate(zip(kernels, radii, strict=True)):
-            off = np.arange(-r, r + 1, dtype=np.int64)
-            is_dinuc = (off == mask_rel[0]) | (off == mask_rel[1])
-            base = col_off + ki * 6
-            for start in range(0, n, BATCH_SIZE):
-                end = min(n, start + BATCH_SIZE)
-                c = positions[start:end] + p_off + pad
-                win = padded[c[:, None] + off[None, :]].copy()
-                win[:, is_dinuc] = 4
-                resp = np.tensordot(maps3[win], k, axes=([1], [0]))
-                out[start:end, base : base + 3] = resp.real.astype(np.float32)
-                out[start:end, base + 3 : base + 6] = resp.imag.astype(np.float32)
-
-    return out
-
-
-def split_fit_eval(
-    n: int,
-    rng: np.random.Generator,
-    fit_samples: int,
-    eval_samples: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    if n == 0:
-        empty = np.empty(0, dtype=np.int64)
-        return empty, empty
-    perm = rng.permutation(n)
-    if n >= fit_samples + eval_samples:
-        return perm[:fit_samples], perm[fit_samples : fit_samples + eval_samples]
-    n_fit = min(fit_samples, max(1, n * 7 // 10))
-    n_eval = min(eval_samples, n - n_fit)
-    return perm[:n_fit], perm[n_fit : n_fit + n_eval]
-
-
-def load_binary_site_datasets(
-    fasta: Path,
-    gff: Path,
-    fit_samples: int = FIT_SAMPLES,
-    eval_samples: int = EVAL_SAMPLES,
-    seed: int = SEED,
-) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
-    codes = read_fasta(fasta)
-    tx_by_contig = read_cds_transcripts(gff)
-    motif_tables = {
-        name: (
-            LUT[np.frombuffer(motif.encode("ascii"), dtype=np.uint8)][None, :],
-            np.array([len(motif)], dtype=np.int64),
-            center_offset,
-        )
-        for name, _title, motif, center_offset in SITE_SPECS
-    }
-
-    pos_items: dict[str, list[tuple[str, int, np.ndarray]]] = {
-        n: [] for n, *_ in SITE_SPECS
-    }
-    neg_items: dict[str, list[tuple[str, int, np.ndarray]]] = {
-        n: [] for n, *_ in SITE_SPECS
-    }
-
-    for contig, seq_fwd in codes.items():
-        txs = tx_by_contig.get(contig)
-        if not txs:
-            continue
-        seq_rev = COMPLEMENT[seq_fwd[::-1]]
-        tx_seqs = (seq_fwd, seq_rev)
-        pos_masks, gene_masks = build_tx_masks(txs, len(seq_fwd))
-        for name, (table, lengths, center_offset) in motif_tables.items():
-            for s_idx, tx in enumerate(tx_seqs):
-                centers = (
-                    np.flatnonzero(_motif_mask(tx, table, lengths)) + center_offset
-                )
-                is_pos = pos_masks[name][s_idx][centers]
-                is_neg = gene_masks[s_idx][centers] & ~is_pos
-                if is_pos.any():
-                    pos_items[name].append((contig, s_idx, centers[is_pos]))
-                if is_neg.any():
-                    neg_items[name].append((contig, s_idx, centers[is_neg]))
-
-    rng = np.random.default_rng(seed)
-    result: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-
-    for name, _title, _motif, _off in SITE_SPECS:
-        pair_offsets = (0, 1) if name == "GT" else (-1, 0)
-
-        def build_split(
-            items: list[tuple[str, int, np.ndarray]],
-            pair_offsets: tuple[int, int] = pair_offsets,
-        ) -> tuple[np.ndarray, np.ndarray]:
-            total = sum(len(c) for _, _, c in items)
-            fit_idx, eval_idx = split_fit_eval(total, rng, fit_samples, eval_samples)
-            c_names = np.concatenate(
-                [np.full(len(c), ct, dtype=object) for ct, _, c in items]
-            )
-            s_ids = np.concatenate(
-                [np.full(len(c), s, dtype=np.int8) for _, s, c in items]
-            )
-            coords = np.concatenate([c for _, _, c in items])
-
-            def gather(idxs: np.ndarray) -> np.ndarray:
-                sel_ct = c_names[idxs]
-                sel_s = s_ids[idxs]
-                sel_c = coords[idxs]
-                parts = []
-                for contig in dict.fromkeys(sel_ct):
-                    seq_fwd = codes[contig]
-                    m_ct = sel_ct == contig
-                    for s_idx in (0, 1):
-                        m = m_ct & (sel_s == s_idx)
-                        if m.any():
-                            tx = seq_fwd if s_idx == 0 else COMPLEMENT[seq_fwd[::-1]]
-                            parts.append(extract_features(tx, sel_c[m], pair_offsets))
-                return (
-                    np.concatenate(parts, axis=0)
-                    if parts
-                    else np.empty((0, FEAT_DIM), dtype=np.float32)
-                )
-
-            return gather(fit_idx), gather(eval_idx)
-
-        X_pos_fit, X_pos_eval = build_split(pos_items[name])
-        X_neg_fit, X_neg_eval = build_split(neg_items[name])
-
-        X_fit = np.concatenate([X_pos_fit, X_neg_fit], axis=0)
-        y_fit = np.concatenate(
-            [
-                np.ones(len(X_pos_fit), dtype=np.int8),
-                np.zeros(len(X_neg_fit), dtype=np.int8),
-            ]
-        )
-        X_eval = np.concatenate([X_pos_eval, X_neg_eval], axis=0)
-        y_eval = np.concatenate(
-            [
-                np.ones(len(X_pos_eval), dtype=np.int8),
-                np.zeros(len(X_neg_eval), dtype=np.int8),
-            ]
-        )
-        result[name] = (X_fit, y_fit, X_eval, y_eval)
-
-    return result
 
 
 def plot_roc(
-    datasets: Sequence[tuple[str, str, str, str, str]],
-    output: Path,
-    fit_samples: int = FIT_SAMPLES,
-    eval_samples: int = EVAL_SAMPLES,
+    out_path: Path,
+    fit_samples: int = 5000,
+    eval_samples: int = 5000,
+    seed: int = 0,
+    paired_offsets: tuple[int, ...] = (0, 1),
 ) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(9.2, 4.3), facecolor="white", dpi=220)
+    fig, axes = plt.subplots(1, 2, figsize=(6.8, 3.3), sharey=True)
+    for ax in axes:
+        ax.plot([0.0, 1.0], [0.0, 1.0], color="#888888", lw=0.9, ls="--", zorder=1)
 
-    for key, disp, fasta, gff, color in datasets:
-        splits = load_binary_site_datasets(
-            Path(fasta),
-            Path(gff),
+    for key, code, fasta, gff, color in SPECIES_4:
+        data = surf.load_ss_binary_dwt(
+            fasta,
+            gff,
             fit_samples=fit_samples,
             eval_samples=eval_samples,
-            seed=SEED,
+            seed=seed,
+            paired_offsets=list(paired_offsets),
         )
-        for ax, (site_key, _title, _motif, _off) in zip(axes, SITE_SPECS, strict=True):
-            X_fit, y_fit, X_eval, y_eval = splits[site_key]
+        for ax, (site_key, _site_label) in zip(axes, SITE_PANELS, strict=True):
+            x_fit, y_fit, x_eval, y_eval = data[site_key]
             scaler = StandardScaler()
-            X_fit_s = scaler.fit_transform(X_fit)
-            X_eval_s = scaler.transform(X_eval)
+            x_fit_s = scaler.fit_transform(x_fit)
+            x_eval_s = scaler.transform(x_eval) if len(x_eval) else x_fit_s
+            y_target = y_eval if len(y_eval) else y_fit
+            clf = LogisticRegression(max_iter=1000, C=1.0, random_state=seed)
+            clf.fit(x_fit_s, y_fit)
+            probs = clf.predict_proba(x_eval_s)[:, 1]
+            auc = float(roc_auc_score(y_target, probs))
+            fpr, tpr, _ = roc_curve(y_target, probs)
+            print(f"{key:<12} {site_key}  AUC={auc:.4f}  n_eval={len(y_target):,}")
+            ax.plot(fpr, tpr, color=color, lw=1.6, label=f"{code} ({auc:.3f})")
 
-            clf = LogisticRegression(max_iter=1000, C=1.0)
-            clf.fit(X_fit_s, y_fit)
-            probs = clf.predict_proba(X_eval_s)[:, 1]
-            fpr, tpr, _ = roc_curve(y_eval, probs)
-            auc = float(roc_auc_score(y_eval, probs))
-            print(
-                f"{key:<12} {site_key}: fit={len(y_fit):,} eval={len(y_eval):,} "
-                f"(pos={int(y_eval.sum()):,}) AUROC={auc:.4f}"
-            )
-            disp_tex = disp.replace(" ", r"\ ")
-            ax.plot(
-                fpr,
-                tpr,
-                color=color,
-                lw=2.0,
-                label=rf"$\it{{{disp_tex}}}$ ({auc:.3f})",
-                zorder=3,
-            )
-
-    for ax, (_site_key, _title, _motif, _off) in zip(axes, SITE_SPECS, strict=True):
-        ax.plot([0, 1], [0, 1], linestyle="--", color="#888888", lw=1.0, zorder=1)
-        ax.set_facecolor("white")
-        ax.set_xlim(-0.02, 1.02)
-        ax.set_ylim(-0.02, 1.02)
+    for idx, ax in enumerate(axes):
+        ax.set_xlim(0.0, 1.0)
+        ax.set_ylim(0.0, 1.0)
         ax.set_aspect("equal", adjustable="box")
-        ax.set_xticks([0.0, 0.5, 1.0])
-        ax.set_yticks([0.0, 0.5, 1.0])
-        ax.tick_params(labelsize=10, colors="#000000")
-        ax.set_xlabel("False positive rate", fontsize=11, color="#000000")
-        ax.set_ylabel("True positive rate", fontsize=11, color="#000000")
+        ax.set_xlabel("False positive rate", fontsize=9)
+        if idx == 0:
+            ax.set_ylabel("True positive rate", fontsize=9)
+        ax.legend(loc="lower right", frameon=False, fontsize=8)
+        ax.tick_params(labelsize=8)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
-        ax.spines["left"].set_color("#000000")
-        ax.spines["bottom"].set_color("#000000")
-        ax.grid(color="#888888", alpha=0.2, lw=0.6, zorder=0)
-        ax.legend(loc="lower right", frameon=False, fontsize=9.5)
 
-    fig.tight_layout(pad=1.0)
-    out_svg = output.with_suffix(".svg")
-    out_png = output.with_suffix(".png")
-    fig.savefig(out_svg, format="svg", facecolor="white", bbox_inches="tight")
-    fig.savefig(out_png, dpi=220, facecolor="white", bbox_inches="tight")
-    plt.close(fig)
-    print(f"wrote {out_svg}")
-    print(f"wrote {out_png}")
+    fig.tight_layout()
+    save_fig(fig, out_path)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--output", type=Path, default=Path("roc_ss_4species"))
-    parser.add_argument("--fit-samples", type=int, default=FIT_SAMPLES)
-    parser.add_argument("--eval-samples", type=int, default=EVAL_SAMPLES)
-    args = parser.parse_args()
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("-o", "--out", type=Path, default=Path("plots/figure3/roc_ss.svg"))
+    p.add_argument("--fit-samples", type=int, default=5000)
+    p.add_argument("--eval-samples", type=int, default=5000)
+    p.add_argument("--seed", type=int, default=0)
+    args = p.parse_args()
     plot_roc(
-        DATASETS,
-        args.output,
+        args.out,
         fit_samples=args.fit_samples,
         eval_samples=args.eval_samples,
+        seed=args.seed,
     )
-    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
