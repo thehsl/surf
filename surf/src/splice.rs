@@ -98,18 +98,6 @@ impl MotifPairFilter {
             .zip(Motif2::at(seq, end - 1))
             .is_some_and(|(dm, am)| self.contains(dm, am))
     }
-
-    fn list_pairs(&self) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        for (di, &mask) in self.allowed_pairs.iter().enumerate() {
-            for ai in 0..NUM_MOTIF2 {
-                if (mask & (1u16 << ai)) != 0 {
-                    out.push((di, ai));
-                }
-            }
-        }
-        out
-    }
 }
 
 #[inline]
@@ -257,8 +245,8 @@ impl SiteClassifier {
     }
 
     #[inline]
-    fn wavelet_llr(&self, features: &[f64; SITE_FEAT_DIM]) -> f64 {
-        self.model.score(features) - self.prior_logit
+    fn score(&self, features: &[f64; SITE_FEAT_DIM]) -> f64 {
+        self.model.score(features)
     }
 
     fn fit_pair<'a>(
@@ -302,7 +290,7 @@ impl SiteClassifier {
 struct CandidateSite {
     pos: i64,
     motif: Motif2,
-    llr: f64,
+    logit: f64,
 }
 
 fn cmp_canonical_pref(lhs: &Transcript, rhs: &Transcript) -> std::cmp::Ordering {
@@ -367,12 +355,16 @@ impl SpliceModel {
             .par_iter()
             .filter_map(|tr| orient_transcript(tr, genome))
             .collect();
+        Self::fit_oriented(&oriented_txs, genome)
+    }
+
+    fn fit_oriented(oriented_txs: &[OrientedTx<'_>], genome: &IndexedGenome<'_>) -> Option<Self> {
         if oriented_txs.is_empty() {
             return None;
         }
         let motif_pairs = MotifPairFilter::gt_ag();
         let (donor_classifier, acceptor_classifier) =
-            SiteClassifier::fit_pair(genome, &oriented_txs, &motif_pairs)?;
+            SiteClassifier::fit_pair(genome, oriented_txs, &motif_pairs)?;
         Some(Self {
             donor_classifier,
             acceptor_classifier,
@@ -398,18 +390,16 @@ impl SpliceModel {
             }
             view.haar.eval_site_features(pos, &mut site_features);
             if can_be_donor {
-                donor_candidates.push(CandidateSite {
-                    pos,
-                    motif,
-                    llr: self.donor_classifier.wavelet_llr(&site_features),
-                });
+                let logit = self.donor_classifier.score(&site_features);
+                if logit > 0.0 {
+                    donor_candidates.push(CandidateSite { pos, motif, logit });
+                }
             }
             if can_be_acceptor {
-                acceptor_candidates.push(CandidateSite {
-                    pos,
-                    motif,
-                    llr: self.acceptor_classifier.wavelet_llr(&site_features),
-                });
+                let logit = self.acceptor_classifier.score(&site_features);
+                if logit > 0.0 {
+                    acceptor_candidates.push(CandidateSite { pos, motif, logit });
+                }
             }
         }
         if donor_candidates.is_empty() || acceptor_candidates.is_empty() {
@@ -423,13 +413,10 @@ impl SpliceModel {
             {
                 donor_end += 1;
             }
-            let acceptor_logit = acceptor.llr + self.acceptor_classifier.prior_logit;
             for donor in &donor_candidates[..donor_end] {
-                if !self.motif_pairs.contains(donor.motif, acceptor.motif) {
-                    continue;
-                }
-                let donor_logit = donor.llr + self.donor_classifier.prior_logit;
-                if prob_prod_logit(donor_logit, acceptor_logit) > 0.0 {
+                if self.motif_pairs.contains(donor.motif, acceptor.motif)
+                    && prob_prod_logit(donor.logit, acceptor.logit) > 0.0
+                {
                     introns.push((donor.pos, acceptor.pos + 1));
                 }
             }
@@ -555,9 +542,6 @@ pub struct RefineStats {
     pub passed_through: bool,
     pub repaired_tx: usize,
     pub boundaries_shifted: usize,
-    pub pruned_tx: usize,
-    pub accepted_motifs: Vec<(usize, usize)>,
-    pub rejected_motifs: Vec<(usize, usize)>,
 }
 
 #[inline]
@@ -622,23 +606,6 @@ fn cds_valid_orf(cds: &[Span], seq: &[u8]) -> (bool, bool, bool, i64) {
 }
 
 impl SpliceModel {
-    fn fit_with_motifs(
-        oriented_txs: &[OrientedTx<'_>],
-        genome: &IndexedGenome<'_>,
-        motif_pairs: MotifPairFilter,
-    ) -> Option<Self> {
-        if oriented_txs.is_empty() {
-            return None;
-        }
-        let (donor_classifier, acceptor_classifier) =
-            SiteClassifier::fit_pair(genome, oriented_txs, &motif_pairs)?;
-        Some(Self {
-            donor_classifier,
-            acceptor_classifier,
-            motif_pairs,
-        })
-    }
-
     #[inline]
     fn site_score(&self, view: StrandView<'_>, pos: i64, is_donor: bool) -> (f64, f64) {
         let mut feat = [0.0f64; SITE_FEAT_DIM];
@@ -648,7 +615,7 @@ impl SpliceModel {
         } else {
             &self.acceptor_classifier
         };
-        let logit = clf.model.score(&feat);
+        let logit = clf.score(&feat);
         (logit, logit - clf.prior_logit)
     }
 }
@@ -738,15 +705,18 @@ fn refine_tx_cds(
     while k + 1 < out.len() {
         let (d, a) = (out[k].1 + 1, out[k + 1].0 - 2);
         let d_frame = (frame + (out[k].1 - out[k].0 + 1) as usize) % 3;
-        let (wd, wa) = if a >= d + 2 {
+        let ((ld, wd), (la, wa)) = if a >= d + 2 {
             (
-                model.site_score(view, d, true).1,
-                model.site_score(view, a, false).1,
+                model.site_score(view, d, true),
+                model.site_score(view, a, false),
             )
         } else {
-            (f64::NEG_INFINITY, f64::NEG_INFINITY)
+            (
+                (f64::NEG_INFINITY, f64::NEG_INFINITY),
+                (f64::NEG_INFINITY, f64::NEG_INFINITY),
+            )
         };
-        if a >= d + 2 && prob_prod_logit(wd, wa) >= 0.0 {
+        if a >= d + 2 && prob_prod_logit(ld, la) >= 0.0 {
             frame = d_frame;
             k += 1;
             continue;
@@ -886,7 +856,6 @@ pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -
         .filter_map(|tr| orient_transcript(tr, &genome))
         .collect();
     let motifs = MotifPairFilter::gt_ag();
-    stats.accepted_motifs = motifs.list_pairs();
     let clean: Vec<OrientedTx<'_>> = valid_oriented
         .into_iter()
         .filter(|otx| {
@@ -903,7 +872,7 @@ pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -
         stats.passed_through = true;
         return stats;
     }
-    let Some(model) = SpliceModel::fit_with_motifs(&clean, &genome, motifs) else {
+    let Some(model) = SpliceModel::fit_oriented(&clean, &genome) else {
         stats.passed_through = true;
         return stats;
     };

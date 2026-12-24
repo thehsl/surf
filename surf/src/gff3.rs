@@ -332,7 +332,6 @@ pub struct RefinedTx {
     pub utr3: Vec<Span>,
     pub raw_lines: Vec<String>,
     pub modified: bool,
-    pub pruned: bool,
 }
 
 impl RefinedTx {
@@ -614,7 +613,6 @@ pub fn parse_gff3_dataset_from<R: BufRead + ?Sized>(
             utr3,
             raw_lines,
             modified: false,
-            pruned: false,
         });
     }
 

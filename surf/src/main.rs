@@ -7,19 +7,6 @@ use surf::io::{default_output, write_gff3};
 use surf::seq::{StrandSeqs, read_fasta};
 use surf::splice::refine_dataset;
 
-fn fmt_motif(idx: usize) -> String {
-    const B: [u8; 4] = *b"ACGT";
-    format!("{}{}", B[(idx >> 2) & 3] as char, B[idx & 3] as char)
-}
-
-fn fmt_pairs(pairs: &[(usize, usize)]) -> String {
-    pairs
-        .iter()
-        .map(|&(d, a)| format!("{}-{}", fmt_motif(d), fmt_motif(a)))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 fn parse_args() -> Result<(PathBuf, PathBuf, PathBuf, bool), String> {
     let (mut positional, mut output, mut verbose, mut args) =
         (Vec::new(), None, false, env::args().skip(1));
@@ -73,16 +60,13 @@ fn main() -> ExitCode {
         let stats = refine_dataset(&mut dataset, &strand_seqs);
         if verbose {
             eprintln!(
-                "tx={} clean={} introns={} pass={} repaired={} boundaries={} pruned={} motifs_ok=[{}] motifs_rej=[{}]",
+                "tx={} clean={} introns={} pass={} repaired={} boundaries={}",
                 stats.total_tx,
                 stats.clean_tx,
                 stats.clean_introns,
                 stats.passed_through,
                 stats.repaired_tx,
                 stats.boundaries_shifted,
-                stats.pruned_tx,
-                fmt_pairs(&stats.accepted_motifs),
-                fmt_pairs(&stats.rejected_motifs),
             );
         }
         write_gff3(&out_path, &dataset)

@@ -328,9 +328,7 @@ fn test_gff3_dataset_phase_utr_and_passthrough() {
     let stats = refine_dataset(&mut ds, &strand_seqs);
     assert!(stats.passed_through);
     assert_eq!(stats.repaired_tx, 0);
-    assert_eq!(stats.pruned_tx, 0);
     assert!(!ds.txs[0].modified);
-    assert!(!ds.txs[0].pruned);
     assert_eq!(ds.txs[0].cds, vec![(51, 97), (150, 180)]);
 }
 
@@ -466,35 +464,16 @@ fn test_refine_gt_ag_only_no_repair_and_non_atg_stop_passthrough() {
     genome.insert("c1".into(), seq.iter().map(|&b| base_code(b)).collect());
     let strand_seqs = StrandSeqs::new(&genome);
     let mut ds = parse_gff3_dataset_from(&mut Cursor::new(gff.as_bytes()), "mem").unwrap();
-    let total_tx = ds.txs.len();
     let stats = refine_dataset(&mut ds, &strand_seqs);
 
     assert!(!stats.passed_through);
-    assert_eq!(stats.pruned_tx, 0);
-    assert_eq!(ds.txs.iter().filter(|t| !t.pruned).count(), total_tx);
-    assert_eq!(
-        stats.accepted_motifs,
-        vec![(
-            Motif2::from_codes(base_code(b'G'), base_code(b'T'))
-                .unwrap()
-                .index(),
-            Motif2::from_codes(base_code(b'A'), base_code(b'G'))
-                .unwrap()
-                .index(),
-        )]
-    );
-    assert!(stats.rejected_motifs.is_empty());
 
     let by_tid = |tid: &str| ds.txs.iter().find(|t| t.tid == tid).unwrap();
-    assert!(!by_tid("t0").pruned);
     assert!(!by_tid("t0").modified);
     assert_eq!(by_tid("t_gcag").cds, vec![gc_c1, gc_c2]);
     assert!(!by_tid("t_gcag").modified);
-    assert!(!by_tid("t_gcag").pruned);
     assert!(!by_tid("t_noatg").modified);
-    assert!(!by_tid("t_noatg").pruned);
     assert!(!by_tid("t_nostop").modified);
-    assert!(!by_tid("t_nostop").pruned);
     assert_eq!(
         by_tid("t_shift").cds,
         vec![(sh_c1_start, sh_true_d - 1), (sh_c2_start, sh_c2_end)]
