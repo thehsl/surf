@@ -221,14 +221,7 @@ fn build_slot(
 
     let orig_len = orig_iv.map(|(s, e)| e - s + 1);
     let allow_empty = match orig_len {
-        None => no_stop_span(
-            seq,
-            [0, 1, 3][frame_at_lo % 3],
-            win_lo,
-            win_hi,
-            is_last_exon,
-        )
-        .is_some(),
+        None => true,
         Some(len) => {
             len.rem_euclid(3) == 0
                 && no_stop_span(
@@ -242,7 +235,6 @@ fn build_slot(
         }
     };
 
-    let orig_exon_stop = orig_iv.is_none() && !allow_empty;
     let init_st = [0, 1, 3][frame_at_lo % 3];
     let mut pairs = Vec::new();
     let mut d_cache: Vec<Option<u8>> = Vec::with_capacity(gt_pos.len());
@@ -264,12 +256,6 @@ fn build_slot(
                 }
                 d_cache.push(scan_st);
             }
-        } else if orig_exon_stop {
-            while scan_pos < d {
-                scan_st = scan_st.and_then(|st| step_orf(st, seq[(scan_pos - 1) as usize], false));
-                scan_pos += 1;
-            }
-            d_cache.push(scan_st);
         } else {
             d_cache.push(Some(prefix_state_in_exon(seq, win_lo, d, frame_at_lo)));
         }
@@ -296,7 +282,6 @@ fn build_slot(
             }
             let check_hi = match orig_iv {
                 Some((_, oa)) if a < oa => (oa + 2).min(win_hi),
-                None if orig_exon_stop => win_hi,
                 _ => (a + tail_need).min(win_hi),
             };
             if no_stop_span(
