@@ -1,6 +1,6 @@
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
-pub const DEFAULT_WAVELET_SIZES: &[usize] = &[2, 3, 4, 10, 100, 1000];
+pub const DEFAULT_WAVELET_SIZES: &[usize] = &[2, 3, 4];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComplexMapping {

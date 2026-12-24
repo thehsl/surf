@@ -1,23 +1,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 use rayon::prelude::*;
 
-use crate::eval::{EvalReport, evaluate_splicing};
-use crate::gff3::{Gff3, Span, SpliceSites, Tx, merge};
+use crate::gff3::{ModTx, Span, TxCore, gaps, rewrite_gff3, scan_cds_gff3};
 use crate::haar::{WaveletBank, WaveletConfig};
-use crate::mlp::{MlpModel, RowSource, fit_mlp};
-use crate::seq::{Strand, StrandSeqs, orient_interval};
+use crate::seq::{Genome, Strand, orient_interval, read_fasta};
 
-const STUDY_FOLDS: usize = 5;
 const MIN_INTRON_LEN: i64 = 4;
 const GT: [u8; 2] = [2, 3];
 const AG: [u8; 2] = [0, 2];
-
-type StrandKey<'a> = (&'a str, Strand);
-type StrandSpans<'a> = HashMap<StrandKey<'a>, Vec<Span>>;
-type StrandSites<'a> = HashMap<StrandKey<'a>, HashSet<i64>>;
-type ScoredSite = (i64, f64);
-type FeatureSegment<'a> = (&'a [u8], &'a [i64], usize);
+const CRF_ITERS: i32 = 60;
+const CRF_REG: f64 = 1e-2;
+const LR_MAX: f64 = 0.08;
+const LR_MIN: f64 = 0.005;
 
 #[inline]
 fn dinuc_at(seq: &[u8], pos: i64) -> Option<&[u8]> {
@@ -31,228 +27,610 @@ fn is_gt_ag(seq: &[u8], start: i64, end: i64) -> bool {
     dinuc_at(seq, start) == Some(&GT[..]) && dinuc_at(seq, end - 1) == Some(&AG[..])
 }
 
-struct SiteFeatures<'a> {
-    segments: &'a [FeatureSegment<'a>],
-    bank: &'a WaveletBank,
-    n_rows: usize,
+#[inline]
+fn wavelet_pad(wavelet: &WaveletConfig) -> i64 {
+    wavelet.sizes.iter().copied().max().unwrap_or(2) as i64 + 2
 }
 
-impl RowSource for SiteFeatures<'_> {
-    fn nrows(&self) -> usize {
-        self.n_rows
+#[inline]
+fn logaddexp(a: f64, b: f64, cut: f64) -> f64 {
+    if a == f64::NEG_INFINITY {
+        return b;
     }
-
-    fn ncols(&self) -> usize {
-        self.bank.dim()
+    if b == f64::NEG_INFINITY {
+        return a;
     }
-
-    fn for_each_row<F: FnMut(usize, &[f64])>(&self, start: usize, end: usize, mut f: F) {
-        let mut feat = vec![0.0f64; self.bank.dim()];
-        let mut row = start;
-        let mut seg = self
-            .segments
-            .partition_point(|&(_, pos, off)| off + pos.len() <= row);
-        while row < end {
-            let (seq, pos, off) = self.segments[seg];
-            let take = end.min(off + pos.len());
-            for r in row..take {
-                self.bank.eval_site(seq, pos[r - off], &mut feat);
-                f(r, &feat);
-            }
-            row = take;
-            seg += 1;
-        }
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    let diff = lo - hi;
+    if diff < -cut {
+        hi
+    } else {
+        hi + diff.exp().ln_1p()
     }
 }
 
-fn fit_site_mlp<'a>(
-    seqs: &'a StrandSeqs<'a>,
-    bank: &WaveletBank,
-    spans: &StrandSpans<'a>,
-    positives: &StrandSites<'a>,
-    motif: [u8; 2],
-) -> Option<MlpModel> {
-    let mut keys: Vec<_> = spans.keys().copied().collect();
-    keys.sort_unstable();
-    let mut scanned = Vec::with_capacity(keys.len());
-    for &(seqid, strand) in &keys {
-        let seq = seqs.get_strand(seqid, strand);
-        let seq_len = seq.len() as i64;
-        let pos: Vec<i64> = spans[&(seqid, strand)]
-            .par_iter()
-            .flat_map(|&(s, e)| {
-                let (lo, hi) = (
-                    (s - 1).max(0) as usize,
-                    (e - 1).min(seq_len - 1).max(0) as usize,
-                );
-                (lo..hi)
-                    .filter(|&i| seq[i..i + 2] == motif)
-                    .map(|i| (i + 1) as i64)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        if !pos.is_empty() {
-            scanned.push((seqid, strand, seq, pos));
-        }
-    }
-    let n: usize = scanned.iter().map(|s| s.3.len()).sum();
-    if n < 4 {
-        return None;
-    }
-    let (mut segs, mut labels, mut off, mut n_pos) = (
-        Vec::with_capacity(scanned.len()),
-        Vec::with_capacity(n),
-        0,
-        0,
-    );
-    for (seqid, strand, seq, pos) in &scanned {
-        segs.push((*seq, pos.as_slice(), off));
-        off += pos.len();
-        let ps = positives.get(&(*seqid, *strand));
-        for &p in pos {
-            let y = ps.is_some_and(|s| s.contains(&p));
-            n_pos += usize::from(y);
-            labels.push(y);
-        }
-    }
-    (n_pos >= 2 && n - n_pos >= 2)
-        .then(|| {
-            fit_mlp(
-                &SiteFeatures {
-                    segments: &segs,
-                    bank,
-                    n_rows: n,
-                },
-                &labels,
-                1e-5,
-                15,
-                42,
-            )
-        })
-        .flatten()
+#[inline]
+fn ex_score(len: i64, w_ex: [f64; 2]) -> f64 {
+    let l = (len.max(1) as f64).ln();
+    w_ex[0] * l + w_ex[1] * l * l
 }
 
-struct SpliceModel {
-    donor: MlpModel,
-    acceptor: MlpModel,
-    bank: WaveletBank,
+#[inline]
+fn iv_score(len: i64, w_iv: [f64; 3]) -> f64 {
+    let l = (len.max(1) as f64).ln();
+    w_iv[0] + w_iv[1] * l + w_iv[2] * l * l
 }
 
-impl SpliceModel {
-    fn fit<'a>(
-        seqs: &'a StrandSeqs<'a>,
-        items: &[(&'a str, Strand, Span, Vec<Span>)],
-        bank: WaveletBank,
-    ) -> Option<Self> {
-        if items.is_empty() {
-            return None;
+struct RunningScaler {
+    n: usize,
+    sum_sq: Vec<f64>,
+}
+
+impl RunningScaler {
+    fn new(dim: usize) -> Self {
+        Self {
+            n: 0,
+            sum_sq: vec![0.0; dim],
         }
-        let (mut spans, mut donors, mut acceptors): (StrandSpans, StrandSites, StrandSites) =
-            Default::default();
-        for (seqid, strand, span, introns) in items {
-            let seq = seqs.get_strand(seqid, *strand);
-            let key = (*seqid, *strand);
-            spans.entry(key).or_default().push(*span);
-            for &(s, e) in introns {
-                if is_gt_ag(seq, s, e) {
-                    donors.entry(key).or_default().insert(s);
-                    acceptors.entry(key).or_default().insert(e - 1);
-                }
-            }
-        }
-        let merged: StrandSpans = spans.into_iter().map(|(k, v)| (k, merge(&v))).collect();
-        let donor = fit_site_mlp(seqs, &bank, &merged, &donors, GT)?;
-        let acceptor = fit_site_mlp(seqs, &bank, &merged, &acceptors, AG)?;
-        Some(Self {
-            donor,
-            acceptor,
-            bank,
-        })
     }
 
-    fn predict_scored(
-        &self,
-        seq: &[u8],
-        (tx_start, tx_end): Span,
-    ) -> (Vec<ScoredSite>, Vec<ScoredSite>) {
-        let (mut donors, mut acceptors) = (Vec::new(), Vec::new());
-        let mut feat = vec![0.0; self.bank.dim()];
-        for pos in (tx_start + 1)..=(tx_end - 2) {
-            let pair = dinuc_at(seq, pos);
-            let is_gt = pair == Some(&GT[..]);
-            if !is_gt && pair != Some(&AG[..]) {
-                continue;
-            }
-            self.bank.eval_site(seq, pos, &mut feat);
-            if is_gt {
-                let l = self.donor.score(&feat);
-                if l > 0.0 {
-                    donors.push((pos, l));
-                }
-            } else {
-                let l = self.acceptor.score(&feat);
-                if l > 0.0 {
-                    acceptors.push((pos + 1, l));
-                }
-            }
+    fn push(&mut self, row: &[f64]) {
+        self.n += 1;
+        for (s, &x) in self.sum_sq.iter_mut().zip(row) {
+            *s += x * x;
         }
-        (donors, acceptors)
     }
 
-    fn predict_txs<'a>(&self, txs: &[&'a Tx], seqs: &StrandSeqs<'_>) -> Vec<SpliceSites<'a>> {
-        txs.par_iter()
-            .map(|&tx| {
-                let seq = seqs.get_strand(&tx.seqid, tx.strand);
-                let len = seq.len() as i64;
-                let sp = tx.span();
-                let (d, a) = self.predict_scored(seq, orient_interval(sp.0, sp.1, tx.strand, len));
-                let map = |xs: Vec<ScoredSite>| {
-                    let mut v: Vec<i64> = xs
-                        .into_iter()
-                        .map(|(p, _)| orient_interval(p, p, tx.strand, len).0)
-                        .collect();
-                    v.sort_unstable();
-                    v
-                };
-                SpliceSites {
-                    tx,
-                    donors: map(d),
-                    acceptors: map(a),
-                }
+    fn merge(mut self, other: Self) -> Self {
+        self.n += other.n;
+        for (s, o) in self.sum_sq.iter_mut().zip(other.sum_sq) {
+            *s += o;
+        }
+        self
+    }
+
+    fn finish(self) -> Vec<f64> {
+        let inv_n = 1.0 / self.n.max(1) as f64;
+        self.sum_sq
+            .into_iter()
+            .map(|v| {
+                let rms = (v * inv_n).sqrt();
+                if rms == 0.0 { 1.0 } else { 1.0 / rms }
             })
             .collect()
     }
 }
 
-fn select_canonical(txs: &[Tx], use_cds: bool) -> Vec<&Tx> {
-    let mut by_gene: BTreeMap<(&str, Strand, &str), Vec<&Tx>> = BTreeMap::new();
-    for tr in txs {
-        if use_cds && tr.cds.is_empty() {
+struct CleanGene<'a> {
+    tr: &'a TxCore,
+    orig_lo: i64,
+    orig_hi: i64,
+    introns: Vec<Span>,
+}
+
+fn build_first_a(gt_pos: &[i64], ag_end: &[i64]) -> Vec<usize> {
+    let mut first_a = Vec::with_capacity(gt_pos.len());
+    let mut aj = 0usize;
+    for &p in gt_pos {
+        while aj < ag_end.len() && ag_end[aj] < p + 3 {
+            aj += 1;
+        }
+        first_a.push(aj);
+    }
+    first_a
+}
+
+fn extract_gene_cands(
+    seq: &[u8],
+    (sp0, sp1): Span,
+    bank: &WaveletBank,
+    feat: &mut [f64],
+) -> (Vec<i64>, Vec<i64>, Vec<f32>, Vec<f32>) {
+    let g_len = sp1 - sp0 + 1;
+    if g_len < 6 {
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+    let (mut gt_pos, mut ag_end) = (Vec::new(), Vec::new());
+    let (mut d_feat, mut a_feat) = (Vec::new(), Vec::new());
+    for pos in (sp0 + 1)..=(sp1 - 4) {
+        if dinuc_at(seq, pos) == Some(&GT[..]) {
+            bank.eval_site(seq, pos, feat);
+            gt_pos.push(pos - sp0);
+            d_feat.extend(feat.iter().map(|&v| v as f32));
+        }
+    }
+    for pos in (sp0 + 2)..=(sp1 - 2) {
+        if dinuc_at(seq, pos) == Some(&AG[..]) {
+            bank.eval_site(seq, pos, feat);
+            ag_end.push(pos + 1 - sp0);
+            a_feat.extend(feat.iter().map(|&v| v as f32));
+        }
+    }
+    (gt_pos, ag_end, d_feat, a_feat)
+}
+
+fn scale_in_place(rows: &mut [f32], dim: usize, inv_scale: &[f64]) {
+    for row in rows.chunks_exact_mut(dim) {
+        for c in 0..dim {
+            row[c] = (row[c] as f64 * inv_scale[c]) as f32;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gene_crf_nll_and_grad(
+    g_len: i64,
+    gt_pos: &[i64],
+    ag_end: &[i64],
+    d_feat: &[f32],
+    a_feat: &[f32],
+    dim: usize,
+    truth: &[Span],
+    w: &[f64],
+    gv: &mut [f64],
+) -> f64 {
+    let cut = -f64::EPSILON.ln();
+    let (wd_off, wa_off) = (0usize, dim);
+    let (ex_off, iv_off) = (2 * dim, 2 * dim + 2);
+    let w_ex = [w[ex_off], w[ex_off + 1]];
+    let w_iv = [w[iv_off], w[iv_off + 1], w[iv_off + 2]];
+    let (n_gt, n_ag) = (gt_pos.len(), ag_end.len());
+
+    let mut truth_score = 0.0;
+    let mut prev_end = -1i64;
+    let add_ex = |gv: &mut [f64], len: i64, coeff: f64| {
+        let l = (len.max(1) as f64).ln();
+        gv[ex_off] += coeff * l;
+        gv[ex_off + 1] += coeff * l * l;
+    };
+    let add_iv = |gv: &mut [f64], len: i64, coeff: f64| {
+        let l = (len.max(1) as f64).ln();
+        gv[iv_off] += coeff;
+        gv[iv_off + 1] += coeff * l;
+        gv[iv_off + 2] += coeff * l * l;
+    };
+
+    let ds: Vec<f64> = d_feat
+        .chunks_exact(dim)
+        .map(|r| (0..dim).map(|c| w[wd_off + c] * r[c] as f64).sum())
+        .collect();
+    let as_: Vec<f64> = a_feat
+        .chunks_exact(dim)
+        .map(|r| (0..dim).map(|c| w[wa_off + c] * r[c] as f64).sum())
+        .collect();
+
+    let first_a = build_first_a(gt_pos, ag_end);
+    let mut prev_f = vec![f64::NEG_INFINITY; n_gt];
+    let mut dp_f = vec![f64::NEG_INFINITY; n_ag];
+    let mut k_hi_of = vec![0usize; n_gt];
+    let mut k_hi = 0usize;
+
+    for i in 0..n_gt {
+        let aj0 = first_a[i];
+        if aj0 >= n_ag {
+            break;
+        }
+        let gp = gt_pos[i];
+        while k_hi < n_ag && ag_end[k_hi] + 1 < gp {
+            k_hi += 1;
+        }
+        k_hi_of[i] = k_hi;
+        let mut pf = ex_score(gp, w_ex);
+        for (k, &dfk) in dp_f[..k_hi].iter().enumerate() {
+            if dfk.is_finite() {
+                pf = logaddexp(pf, dfk + ex_score(gp - 1 - ag_end[k], w_ex), cut);
+            }
+        }
+        prev_f[i] = pf;
+        let base_i = pf + ds[i];
+        for j in aj0..n_ag {
+            let edge = base_i + as_[j] + iv_score(ag_end[j] - gp + 1, w_iv);
+            dp_f[j] = logaddexp(dp_f[j], edge, cut);
+        }
+    }
+
+    let ex_all = ex_score(g_len, w_ex);
+    let mut log_z = ex_all;
+    for (k, &dfk) in dp_f.iter().enumerate() {
+        if dfk.is_finite() {
+            log_z = logaddexp(log_z, dfk + ex_score(g_len - 1 - ag_end[k], w_ex), cut);
+        }
+    }
+
+    let mut gd = vec![0.0f64; n_gt];
+    let mut ga = vec![0.0f64; n_ag];
+
+    let lp0 = ex_all - log_z;
+    if lp0 >= -cut {
+        add_ex(gv, g_len, lp0.exp());
+    }
+    let mut dp_b = vec![f64::NEG_INFINITY; n_ag];
+    for (k, dbk) in dp_b.iter_mut().enumerate() {
+        let l_end = g_len - 1 - ag_end[k];
+        let ext = ex_score(l_end, w_ex);
+        *dbk = ext;
+        if dp_f[k].is_finite() {
+            let lp = dp_f[k] + ext - log_z;
+            if lp >= -cut {
+                add_ex(gv, l_end, lp.exp());
+            }
+        }
+    }
+
+    for i in (0..n_gt).rev() {
+        let aj0 = first_a[i];
+        if aj0 >= n_ag {
             continue;
         }
-        let sp = if use_cds {
-            (tr.cds[0].0, tr.cds.last().unwrap().1)
-        } else {
-            tr.span()
+        let gp = gt_pos[i];
+        let pfi = prev_f[i];
+        let mut suf_b = f64::NEG_INFINITY;
+        for j in aj0..n_ag {
+            let iv_l = ag_end[j] - gp + 1;
+            let tail = ds[i] + as_[j] + iv_score(iv_l, w_iv) + dp_b[j];
+            suf_b = logaddexp(suf_b, tail, cut);
+            if pfi.is_finite() {
+                let lp = pfi + tail - log_z;
+                if lp >= -cut {
+                    let p = lp.exp();
+                    gd[i] += p;
+                    ga[j] += p;
+                    add_iv(gv, iv_l, p);
+                }
+            }
+        }
+        if suf_b.is_finite() {
+            let ex0 = ex_score(gp, w_ex);
+            let lp_start = ex0 + suf_b - log_z;
+            if lp_start >= -cut {
+                add_ex(gv, gp, lp_start.exp());
+            }
+            for k in 0..k_hi_of[i] {
+                let ex_l = gp - 1 - ag_end[k];
+                let ext = ex_score(ex_l, w_ex);
+                if dp_f[k].is_finite() {
+                    let lp = dp_f[k] + ext + suf_b - log_z;
+                    if lp >= -cut {
+                        add_ex(gv, ex_l, lp.exp());
+                    }
+                }
+                dp_b[k] = logaddexp(dp_b[k], ext + suf_b, cut);
+            }
+        }
+    }
+
+    for &(s, e) in truth {
+        let (Ok(di), Ok(ai)) = (gt_pos.binary_search(&s), ag_end.binary_search(&e)) else {
+            continue;
         };
-        if sp.1 >= sp.0 {
+        let ex_l = s - 1 - prev_end;
+        let iv_l = e - s + 1;
+        truth_score += ex_score(ex_l, w_ex) + ds[di] + as_[ai] + iv_score(iv_l, w_iv);
+        add_ex(gv, ex_l, -1.0);
+        add_iv(gv, iv_l, -1.0);
+        gd[di] -= 1.0;
+        ga[ai] -= 1.0;
+        prev_end = e;
+    }
+    let l_last = g_len - 1 - prev_end;
+    truth_score += ex_score(l_last, w_ex);
+    add_ex(gv, l_last, -1.0);
+
+    for (i, &gi) in gd.iter().enumerate() {
+        if gi != 0.0 {
+            let di = &d_feat[i * dim..(i + 1) * dim];
+            for c in 0..dim {
+                gv[wd_off + c] += gi * di[c] as f64;
+            }
+        }
+    }
+    for (j, &gj) in ga.iter().enumerate() {
+        if gj != 0.0 {
+            let aj = &a_feat[j * dim..(j + 1) * dim];
+            for c in 0..dim {
+                gv[wa_off + c] += gj * aj[c] as f64;
+            }
+        }
+    }
+
+    log_z - truth_score
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn viterbi_decode(
+    g_len: i64,
+    gt_pos: &[i64],
+    ag_end: &[i64],
+    ds: &[f64],
+    as_: &[f64],
+    w_ex: [f64; 2],
+    w_iv: [f64; 3],
+    seed_introns: &[Span],
+    seed_bonus: f64,
+) -> Vec<Span> {
+    let (n_gt, n_ag) = (gt_pos.len(), ag_end.len());
+    if n_gt == 0 || n_ag == 0 {
+        return Vec::new();
+    }
+    let first_a = build_first_a(gt_pos, ag_end);
+    let mut dp = vec![f64::NEG_INFINITY; n_ag];
+    let mut back: Vec<Option<(usize, Option<usize>)>> = vec![None; n_ag];
+    let mut k_hi = 0usize;
+
+    for i in 0..n_gt {
+        let aj0 = first_a[i];
+        if aj0 >= n_ag {
+            break;
+        }
+        let gp = gt_pos[i];
+        while k_hi < n_ag && ag_end[k_hi] + 1 < gp {
+            k_hi += 1;
+        }
+        let mut best_prev_s = ex_score(gp, w_ex);
+        let mut best_prev_k: Option<usize> = None;
+        for (k, &dpk) in dp[..k_hi].iter().enumerate() {
+            if dpk.is_finite() {
+                let cand = dpk + ex_score(gp - 1 - ag_end[k], w_ex);
+                if cand > best_prev_s {
+                    best_prev_s = cand;
+                    best_prev_k = Some(k);
+                }
+            }
+        }
+        let seed_end = if seed_bonus != 0.0 {
+            seed_introns
+                .binary_search_by_key(&gp, |&(s, _)| s)
+                .ok()
+                .map(|idx| seed_introns[idx].1)
+        } else {
+            None
+        };
+        let base_i = best_prev_s + ds[i];
+        for j in aj0..n_ag {
+            let bonus = if seed_bonus == 0.0 {
+                0.0
+            } else if seed_end == Some(ag_end[j]) {
+                seed_bonus
+            } else {
+                -seed_bonus
+            };
+            let cand = base_i + as_[j] + iv_score(ag_end[j] - gp + 1, w_iv) + bonus;
+            if cand > dp[j] {
+                dp[j] = cand;
+                back[j] = Some((i, best_prev_k));
+            }
+        }
+    }
+
+    let mut best_total = ex_score(g_len, w_ex);
+    let mut best_k: Option<usize> = None;
+    for (k, &dpk) in dp.iter().enumerate() {
+        if dpk.is_finite() {
+            let cand = dpk + ex_score(g_len - 1 - ag_end[k], w_ex);
+            if cand > best_total {
+                best_total = cand;
+                best_k = Some(k);
+            }
+        }
+    }
+
+    let mut pred = Vec::new();
+    let mut cur_k = best_k;
+    while let Some(k) = cur_k {
+        let (di, pk) = back[k].unwrap();
+        pred.push((gt_pos[di], ag_end[k]));
+        cur_k = pk;
+    }
+    pred.reverse();
+    pred
+}
+
+struct CrfModel {
+    w_d: Vec<f64>,
+    w_a: Vec<f64>,
+    w_ex: [f64; 2],
+    w_iv: [f64; 3],
+    bank: WaveletBank,
+    pad: i64,
+}
+
+impl CrfModel {
+    fn fit(genome: &Genome, clean: &[CleanGene<'_>], bank: WaveletBank, pad: i64) -> Option<Self> {
+        if clean.is_empty() {
+            return None;
+        }
+        let dim = bank.dim();
+        let (sc_d, sc_a) = clean
+            .par_iter()
+            .fold(
+                || {
+                    (
+                        RunningScaler::new(dim),
+                        RunningScaler::new(dim),
+                        Vec::new(),
+                        vec![0.0f64; dim],
+                    )
+                },
+                |(mut sd, mut sa, mut buf, mut feat), cg| {
+                    let seq = &genome[&cg.tr.seqid];
+                    let sp =
+                        seq.extract_window(cg.orig_lo, cg.orig_hi, cg.tr.strand, pad, &mut buf);
+                    if sp.1 - sp.0 + 1 >= 6 {
+                        for pos in (sp.0 + 1)..=(sp.1 - 4) {
+                            if dinuc_at(&buf, pos) == Some(&GT[..]) {
+                                bank.eval_site(&buf, pos, &mut feat);
+                                sd.push(&feat);
+                            }
+                        }
+                        for pos in (sp.0 + 2)..=(sp.1 - 2) {
+                            if dinuc_at(&buf, pos) == Some(&AG[..]) {
+                                bank.eval_site(&buf, pos, &mut feat);
+                                sa.push(&feat);
+                            }
+                        }
+                    }
+                    (sd, sa, buf, feat)
+                },
+            )
+            .map(|(sd, sa, _, _)| (sd, sa))
+            .reduce(
+                || (RunningScaler::new(dim), RunningScaler::new(dim)),
+                |(d1, a1), (d2, a2)| (d1.merge(d2), a1.merge(a2)),
+            );
+
+        if sc_d.n == 0 || sc_a.n == 0 {
+            return None;
+        }
+        let inv_sd = sc_d.finish();
+        let inv_sa = sc_a.finish();
+
+        let (wd_off, wa_off) = (0usize, dim);
+        let (ex_off, iv_off) = (2 * dim, 2 * dim + 2);
+        let np = iv_off + 3;
+        let inv_n = 1.0 / clean.len() as f64;
+        let mut w = vec![0.0f64; np];
+        let (mut m1, mut m2) = (vec![0.0f64; np], vec![0.0f64; np]);
+
+        for it in 1..=CRF_ITERS {
+            let lr = LR_MIN
+                + 0.5
+                    * (LR_MAX - LR_MIN)
+                    * (1.0 + (std::f64::consts::PI * (it - 1) as f64 / CRF_ITERS as f64).cos());
+
+            let grad = clean
+                .par_iter()
+                .fold(
+                    || (vec![0.0f64; np], Vec::new(), vec![0.0f64; dim]),
+                    |(mut gv, mut buf, mut feat), cg| {
+                        let seq = &genome[&cg.tr.seqid];
+                        let sp =
+                            seq.extract_window(cg.orig_lo, cg.orig_hi, cg.tr.strand, pad, &mut buf);
+                        let g_len = sp.1 - sp.0 + 1;
+                        if g_len < 6 {
+                            return (gv, buf, feat);
+                        }
+                        let (gt_pos, ag_end, mut d_feat, mut a_feat) =
+                            extract_gene_cands(&buf, sp, &bank, &mut feat);
+                        if gt_pos.is_empty() || ag_end.is_empty() {
+                            return (gv, buf, feat);
+                        }
+                        scale_in_place(&mut d_feat, dim, &inv_sd);
+                        scale_in_place(&mut a_feat, dim, &inv_sa);
+                        gene_crf_nll_and_grad(
+                            g_len,
+                            &gt_pos,
+                            &ag_end,
+                            &d_feat,
+                            &a_feat,
+                            dim,
+                            &cg.introns,
+                            &w,
+                            &mut gv,
+                        );
+                        (gv, buf, feat)
+                    },
+                )
+                .map(|(gv, _, _)| gv)
+                .reduce(
+                    || vec![0.0f64; np],
+                    |mut a, b| {
+                        for (x, y) in a.iter_mut().zip(b) {
+                            *x += y;
+                        }
+                        a
+                    },
+                );
+
+            let slr = lr * (1.0 - 0.999f64.powi(it)).sqrt() / (1.0 - 0.9f64.powi(it));
+            for k in 0..np {
+                let gk = grad[k] * inv_n + CRF_REG * inv_n * w[k];
+                m1[k] = 0.9 * m1[k] + 0.1 * gk;
+                m2[k] = 0.999 * m2[k] + 0.001 * gk * gk;
+                w[k] -= slr * m1[k] / (m2[k].sqrt() + 1e-8);
+            }
+        }
+
+        let w_d: Vec<f64> = (0..dim).map(|c| w[wd_off + c] * inv_sd[c]).collect();
+        let w_a: Vec<f64> = (0..dim).map(|c| w[wa_off + c] * inv_sa[c]).collect();
+        Some(Self {
+            w_d,
+            w_a,
+            w_ex: [w[ex_off], w[ex_off + 1]],
+            w_iv: [w[iv_off], w[iv_off + 1], w[iv_off + 2]],
+            bank,
+            pad,
+        })
+    }
+
+    fn predict_introns(
+        &self,
+        seq: &[u8],
+        (sp0, sp1): Span,
+        seed_introns: &[Span],
+        seed_bonus: f64,
+    ) -> Vec<Span> {
+        let g_len = sp1 - sp0 + 1;
+        if g_len < 6 {
+            return Vec::new();
+        }
+        let dim = self.bank.dim();
+        let mut feat = vec![0.0f64; dim];
+        let (mut gt_pos, mut ds) = (Vec::new(), Vec::new());
+        let (mut ag_end, mut as_) = (Vec::new(), Vec::new());
+        for pos in (sp0 + 1)..=(sp1 - 4) {
+            if dinuc_at(seq, pos) == Some(&GT[..]) {
+                self.bank.eval_site(seq, pos, &mut feat);
+                let s = self
+                    .w_d
+                    .iter()
+                    .zip(&feat)
+                    .map(|(&w, &x)| w * x)
+                    .sum::<f64>();
+                gt_pos.push(pos - sp0);
+                ds.push(s);
+            }
+        }
+        for pos in (sp0 + 2)..=(sp1 - 2) {
+            if dinuc_at(seq, pos) == Some(&AG[..]) {
+                self.bank.eval_site(seq, pos, &mut feat);
+                let s = self
+                    .w_a
+                    .iter()
+                    .zip(&feat)
+                    .map(|(&w, &x)| w * x)
+                    .sum::<f64>();
+                ag_end.push(pos + 1 - sp0);
+                as_.push(s);
+            }
+        }
+        viterbi_decode(
+            g_len,
+            &gt_pos,
+            &ag_end,
+            &ds,
+            &as_,
+            self.w_ex,
+            self.w_iv,
+            seed_introns,
+            seed_bonus,
+        )
+        .into_iter()
+        .map(|(s, e)| (sp0 + s, sp0 + e))
+        .collect()
+    }
+}
+
+fn select_canonical(txs: &[TxCore]) -> Vec<&TxCore> {
+    let mut by_gene: BTreeMap<(&str, Strand, &str), Vec<&TxCore>> = BTreeMap::new();
+    for tr in txs {
+        if !tr.cds.is_empty() && tr.cds.last().unwrap().1 >= tr.cds[0].0 {
             by_gene
                 .entry((&tr.seqid, tr.strand, &tr.gid))
                 .or_default()
                 .push(tr);
         }
     }
-    let exon_len = |tr: &Tx| {
-        let (sp, ivs) = if use_cds {
-            (
-                (tr.cds[0].0, tr.cds.last().unwrap().1),
-                crate::gff3::gaps(&tr.cds),
-            )
-        } else {
-            (tr.span(), tr.introns())
-        };
-        sp.1 - sp.0 + 1 - ivs.iter().map(|&(s, e)| e - s + 1).sum::<i64>()
-    };
+    let exon_len = |tr: &TxCore| -> i64 { tr.cds.iter().map(|&(a, b)| b - a + 1).sum() };
     by_gene
         .into_values()
         .map(|g| {
@@ -265,89 +643,6 @@ fn select_canonical(txs: &[Tx], use_cds: bool) -> Vec<&Tx> {
                 .unwrap()
         })
         .collect()
-}
-
-fn locus_folds(txs: &[&Tx]) -> Vec<usize> {
-    let mut by_strand: BTreeMap<StrandKey<'_>, Vec<(i64, i64, usize)>> = BTreeMap::new();
-    for (idx, tr) in txs.iter().enumerate() {
-        let sp = tr.span();
-        if sp.1 >= sp.0 {
-            by_strand
-                .entry((&tr.seqid, tr.strand))
-                .or_default()
-                .push((sp.0, sp.1, idx));
-        }
-    }
-    let (mut folds, mut locus) = (vec![0; txs.len()], 0);
-    for mut entries in by_strand.into_values() {
-        entries.sort_unstable();
-        let mut cur_end = i64::MIN;
-        for (start, end, idx) in entries {
-            if start > cur_end {
-                locus += usize::from(cur_end != i64::MIN);
-                cur_end = end;
-            } else {
-                cur_end = cur_end.max(end);
-            }
-            folds[idx] = locus % STUDY_FOLDS;
-        }
-        locus += 1;
-    }
-    folds
-}
-
-fn orient_items<'a>(
-    txs: &[&'a Tx],
-    seqs: &StrandSeqs<'_>,
-) -> Vec<(&'a str, Strand, Span, Vec<Span>)> {
-    txs.par_iter()
-        .filter_map(|&tr| {
-            let seq = seqs.get_strand(&tr.seqid, tr.strand);
-            let (sp, ivs) = tr.oriented(seq.len() as i64, false)?;
-            Some((tr.seqid.as_str(), tr.strand, sp, ivs))
-        })
-        .collect()
-}
-
-pub fn predict_self<'a>(
-    txs: &'a [Tx],
-    seqs: &StrandSeqs<'_>,
-    wavelet: &WaveletConfig,
-) -> Vec<SpliceSites<'a>> {
-    let refs: Vec<&Tx> = txs.iter().collect();
-    match SpliceModel::fit(seqs, &orient_items(&refs, seqs), WaveletBank::new(wavelet)) {
-        Some(model) => model.predict_txs(&refs, seqs),
-        None => refs
-            .into_iter()
-            .map(|tx| SpliceSites {
-                tx,
-                donors: Vec::new(),
-                acceptors: Vec::new(),
-            })
-            .collect(),
-    }
-}
-
-pub fn run_study(txs: &[Tx], seqs: &StrandSeqs<'_>, wavelet: &WaveletConfig) -> EvalReport {
-    let canonical = select_canonical(txs, false);
-    let folds = locus_folds(&canonical);
-    let mut preds = Vec::with_capacity(canonical.len());
-    for fold in 0..STUDY_FOLDS {
-        let (mut train, mut test) = (Vec::new(), Vec::new());
-        for (&tr, &f) in canonical.iter().zip(&folds) {
-            if f == fold {
-                test.push(tr);
-            } else {
-                train.push(tr);
-            }
-        }
-        if let Some(model) =
-            SpliceModel::fit(seqs, &orient_items(&train, seqs), WaveletBank::new(wavelet))
-        {
-            preds.extend(model.predict_txs(&test, seqs));
-        }
-    }
-    evaluate_splicing(&canonical, &preds)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -372,21 +667,6 @@ fn step_orf(st: u8, b: u8, allow_stop: bool) -> Option<u8> {
         (4, 0 | 2) | (5, 0) if !allow_stop => None,
         _ => Some(0),
     }
-}
-
-#[inline]
-fn scan_no_stop(seq: &[u8], st: u8, lo: i64, hi: i64) -> Option<u8> {
-    (lo..hi).try_fold(st, |s, p| step_orf(s, seq[(p - 1) as usize], false))
-}
-
-fn orient_cds(cds: &[Span], strand: Strand, seq_len: i64) -> Vec<Span> {
-    let mut out: Vec<Span> = cds
-        .iter()
-        .map(|&(a, b)| orient_interval(a, b, strand, seq_len))
-        .filter(|&(a, b)| a >= 1 && b >= a && b <= seq_len)
-        .collect();
-    out.sort_unstable();
-    out
 }
 
 fn cds_valid_orf(cds: &[Span], seq: &[u8]) -> (bool, bool, bool) {
@@ -414,247 +694,167 @@ fn cds_valid_orf(cds: &[Span], seq: &[u8]) -> (bool, bool, bool) {
     )
 }
 
-fn prefix_state(seq: &[u8], cds: &[Span], mut idx: usize, mut hi: i64, frame: usize) -> u8 {
-    let need = frame % 3;
-    let (mut bases, mut got) = ([0u8; 2], 0);
-    while got < need {
-        while hi > cds[idx].0 && got < need {
-            hi -= 1;
-            bases[got] = seq[(hi - 1) as usize];
-            got += 1;
-        }
-        if got < need {
-            if idx == 0 {
-                return [0, 1, 3][need];
-            }
-            idx -= 1;
-            hi = cds[idx].1 + 1;
+fn changed_endpoints(orig: &[Span], pred: &[Span]) -> usize {
+    let mut od = HashSet::new();
+    let mut oa = HashSet::new();
+    for w in orig.windows(2) {
+        if w[1].0 > w[0].1 + 1 {
+            od.insert(w[0].1 + 1);
+            oa.insert(w[1].0 - 1);
         }
     }
-    bases[..need]
-        .iter()
-        .rev()
-        .fold(0, |st, &b| step_orf(st, b, true).unwrap_or(0))
+    let nd: HashSet<i64> = pred.iter().map(|&(s, _)| s).collect();
+    let na: HashSet<i64> = pred.iter().map(|&(_, e)| e).collect();
+    od.symmetric_difference(&nd).count() + oa.symmetric_difference(&na).count()
 }
 
-fn no_stop(
-    seq: &[u8],
-    cds: &[Span],
-    mut idx: usize,
-    mut pos: i64,
-    mut rem: i64,
-    mut st: u8,
-) -> bool {
-    while rem > 0 && idx < cds.len() {
-        if pos > cds[idx].1 {
-            idx += 1;
-            pos = cds.get(idx).map_or(0, |s| s.0);
-            continue;
-        }
-        let Some(next) = step_orf(
-            st,
-            seq[(pos - 1) as usize],
-            idx + 1 == cds.len() && pos == cds[idx].1,
-        ) else {
-            return false;
-        };
-        st = next;
-        pos += 1;
-        rem -= 1;
-    }
-    true
-}
-
-#[inline]
-fn has_site(sites: &[ScoredSite], pos: i64) -> bool {
-    sites.binary_search_by_key(&pos, |&(p, _)| p).is_ok()
-}
-
-#[inline]
-fn sites_in(sites: &[ScoredSite], lo: i64, hi: i64) -> &[ScoredSite] {
-    if hi < lo {
-        return &[];
-    }
-    &sites[sites.partition_point(|&(p, _)| p < lo)..sites.partition_point(|&(p, _)| p <= hi)]
-}
-
-fn refine_tx_cds(model: &SpliceModel, seq: &[u8], orig: &[Span]) -> (Vec<Span>, usize) {
-    let mut out = orig.to_vec();
-    let (donors, acceptors) = model.predict_scored(seq, (out[0].0, out.last().unwrap().1));
-    let (mut shifted, mut k, mut frame) = (0usize, 0usize, 0usize);
-    while k + 1 < out.len() {
-        let (d, e) = (out[k].1 + 1, out[k + 1].0 - 1);
-        let d_frame = (frame + (out[k].1 - out[k].0 + 1) as usize) % 3;
-        let (d_ok, e_ok) = (
-            e >= d + 3 && has_site(&donors, d),
-            e >= d + 3 && has_site(&acceptors, e),
-        );
-        if d_ok && e_ok {
-            frame = d_frame;
-            k += 1;
-            continue;
-        }
-        let (d_lo, e_hi) = (
-            out[k].0 + if k == 0 { 3 } else { 1 },
-            out[k + 1].1 - if k + 2 == out.len() { 3 } else { 1 },
-        );
-        let d_st = prefix_state(seq, &out, k, d, d_frame);
-        let mut best: Option<(f64, i64, i64)> = None;
-        for &(nd, dl) in sites_in(&donors, d_lo, e - 3) {
-            if scan_no_stop(seq, d_st, d, nd).is_none() {
-                continue;
-            }
-            let nf = (frame + (nd - out[k].0) as usize) % 3;
-            let j_st = prefix_state(seq, &out, k, nd, nf);
-            for &(ne, el) in sites_in(&acceptors, d + 3, e_hi) {
-                let score = dl + el;
-                if ne < nd + 3
-                    || ((nd - d) - (ne - e)).rem_euclid(3) != 0
-                    || best.is_some_and(|(cur, _, _)| score <= cur)
-                {
-                    continue;
-                }
-                let count = if ne < e {
-                    (e - ne) + ((3 - d_frame) % 3) as i64
-                } else {
-                    ((3 - nf) % 3) as i64
-                };
-                if no_stop(seq, &out, k + 1, ne + 1, count, j_st) {
-                    best = Some((score, nd, ne));
-                }
-            }
-        }
-        if let Some((_, nd, ne)) = best {
-            out[k].1 = nd - 1;
-            out[k + 1].0 = ne + 1;
-            shifted += usize::from(nd != d) + usize::from(ne != e);
-            frame = (frame + (out[k].1 - out[k].0 + 1) as usize) % 3;
-            k += 1;
-            continue;
-        }
-        let tail = ((3 - d_frame) % 3) as i64;
-        if e >= d + 3
-            && !d_ok
-            && !e_ok
-            && (e - d + 1).rem_euclid(3) == 0
-            && scan_no_stop(seq, d_st, d, e + 1)
-                .is_some_and(|st| no_stop(seq, &out, k + 1, e + 1, tail, st))
-        {
-            out[k].1 = out[k + 1].1;
-            out.remove(k + 1);
-            continue;
-        }
-        frame = d_frame;
-        k += 1;
-    }
-
-    let (mut final_cds, mut seg_frame, total) = (Vec::with_capacity(out.len()), 0usize, out.len());
-    for (idx, &(ex_lo, ex_hi)) in out.iter().enumerate() {
-        let (lo, hi) = (
-            ex_lo + if idx == 0 { 3 } else { 1 },
-            ex_hi - if idx + 1 == total { 3 } else { 1 },
-        );
-        let mut pairs = Vec::new();
-        if hi >= lo + 3 {
-            let e_cands = sites_in(&acceptors, lo + 3, hi);
-            for &(d, dl) in sites_in(&donors, lo, hi - 3) {
-                let jf = (seg_frame + (d - ex_lo) as usize) % 3;
-                let j_st = prefix_state(seq, &out, idx, d, jf);
-                let tail = ((3 - jf) % 3) as i64;
-                for &(e, el) in e_cands {
-                    if e >= d + 3
-                        && (e - d + 1).rem_euclid(3) == 0
-                        && no_stop(seq, &out, idx, e + 1, tail, j_st)
-                    {
-                        pairs.push((dl + el, d, e));
-                    }
-                }
-            }
-        }
-        pairs.sort_unstable_by(|x, y| y.0.total_cmp(&x.0));
-        let mut chosen: Vec<Span> = Vec::new();
-        for (_, d, e) in pairs {
-            if chosen.iter().all(|&(pd, pe)| e + 2 <= pd || pe + 2 <= d) {
-                chosen.push((d, e));
-            }
-        }
-        chosen.sort_unstable();
-        let mut cur_lo = ex_lo;
-        for (d, e) in chosen {
-            final_cds.push((cur_lo, d - 1));
-            cur_lo = e + 1;
-        }
-        final_cds.push((cur_lo, ex_hi));
-        seg_frame = (seg_frame + (ex_hi - ex_lo + 1) as usize) % 3;
-    }
-    (final_cds, shifted)
-}
-
-pub fn refine_dataset(
-    ds: &mut Gff3,
-    seqs: &StrandSeqs<'_>,
+pub fn refine_txs(
+    txs: &[TxCore],
+    genome: &Genome,
     wavelet: &WaveletConfig,
-) -> RefineStats {
+    seed_bonus: f64,
+) -> (HashMap<String, ModTx>, RefineStats) {
     let mut stats = RefineStats {
-        total_tx: ds.txs.iter().filter(|t| !t.cds.is_empty()).count(),
+        total_tx: txs.len(),
         ..Default::default()
     };
     let bank = WaveletBank::new(wavelet);
     let feat_dim = bank.dim();
-    let clean: Vec<_> = select_canonical(&ds.txs, true)
+    let pad = wavelet_pad(wavelet);
+
+    let clean: Vec<CleanGene<'_>> = select_canonical(txs)
         .into_iter()
         .filter_map(|tr| {
-            let seq = seqs.get_strand(&tr.seqid, tr.strand);
+            let seq = genome.get(&tr.seqid)?;
             let len = seq.len() as i64;
-            if !cds_valid_orf(&orient_cds(&tr.cds, tr.strand, len), seq).2 {
+            let orig = tr.oriented_cds(len);
+            if orig.is_empty() {
                 return None;
             }
-            let (sp, ivs) = tr.oriented(len, true)?;
-            ivs.iter()
-                .all(|&(s, e)| e - s + 1 >= MIN_INTRON_LEN && is_gt_ag(seq, s, e))
-                .then_some((tr.seqid.as_str(), tr.strand, sp, ivs))
+            let (orig_lo, orig_hi) = (orig[0].0, orig.last().unwrap().1);
+            let mut buf = Vec::new();
+            let sp = seq.extract_window(orig_lo, orig_hi, tr.strand, pad, &mut buf);
+            let shift = sp.0 - orig_lo;
+            let local_orig: Vec<Span> = orig.iter().map(|&(a, b)| (a + shift, b + shift)).collect();
+            if !cds_valid_orf(&local_orig, &buf).2 {
+                return None;
+            }
+            let local_ivs: Vec<Span> = gaps(&local_orig);
+            if !local_ivs
+                .iter()
+                .all(|&(s, e)| e - s + 1 >= MIN_INTRON_LEN && is_gt_ag(&buf, s, e))
+            {
+                return None;
+            }
+            let rel_ivs = local_ivs
+                .into_iter()
+                .map(|(s, e)| (s - sp.0, e - sp.0))
+                .collect();
+            Some(CleanGene {
+                tr,
+                orig_lo,
+                orig_hi,
+                introns: rel_ivs,
+            })
         })
         .collect();
+
     stats.clean_tx = clean.len();
-    stats.clean_introns = clean.iter().map(|t| t.3.len()).sum();
+    stats.clean_introns = clean.iter().map(|c| c.introns.len()).sum();
     let Some(model) = (stats.clean_introns >= feat_dim)
-        .then(|| SpliceModel::fit(seqs, &clean, bank))
+        .then(|| CrfModel::fit(genome, &clean, bank, pad))
         .flatten()
     else {
         stats.passed_through = true;
-        return stats;
+        return (HashMap::new(), stats);
     };
-    let edits: Vec<_> = ds
-        .txs
+
+    let edits: Vec<_> = txs
         .par_iter()
-        .map(|tr| {
-            if tr.cds.is_empty() {
-                return (None, 0);
-            }
-            let seq = seqs.get_strand(&tr.seqid, tr.strand);
+        .filter_map(|tr| {
+            let seq = &genome[&tr.seqid];
             let len = seq.len() as i64;
-            let orig = orient_cds(&tr.cds, tr.strand, len);
-            let (atg, stop, _) = cds_valid_orf(&orig, seq);
-            let ok_gt_ag = orig.windows(2).all(|w| {
+            let orig = tr.oriented_cds(len);
+            if orig.is_empty() {
+                return None;
+            }
+            let (orig_lo, orig_hi) = (orig[0].0, orig.last().unwrap().1);
+            let mut buf = Vec::new();
+            let sp = seq.extract_window(orig_lo, orig_hi, tr.strand, model.pad, &mut buf);
+            let shift = sp.0 - orig_lo;
+            let local_orig: Vec<Span> = orig.iter().map(|&(a, b)| (a + shift, b + shift)).collect();
+            let (atg, stop, _) = cds_valid_orf(&local_orig, &buf);
+            let ok_gt_ag = local_orig.windows(2).all(|w| {
                 w[1].0 <= w[0].1 + 1
-                    || (w[1].0 - w[0].1 > MIN_INTRON_LEN && is_gt_ag(seq, w[0].1 + 1, w[1].0 - 1))
+                    || (w[1].0 - w[0].1 > MIN_INTRON_LEN && is_gt_ag(&buf, w[0].1 + 1, w[1].0 - 1))
             });
             if !atg || !stop || !ok_gt_ag {
-                return (None, 0);
+                return None;
             }
-            let (new_cds, sh) = refine_tx_cds(&model, seq, &orig);
-            (
-                Some(orient_cds(&new_cds, tr.strand, len)).filter(|c| *c != tr.cds),
+            let local_seed: Vec<Span> = gaps(&local_orig)
+                .into_iter()
+                .map(|(s, e)| (s - sp.0, e - sp.0))
+                .collect();
+            let local_pred = model.predict_introns(&buf, sp, &local_seed, seed_bonus);
+            let pred_orig: Vec<Span> = local_pred
+                .into_iter()
+                .map(|(s, e)| (s - shift, e - shift))
+                .collect();
+            let mut new_orig_cds = Vec::with_capacity(pred_orig.len() + 1);
+            let mut cur = orig_lo;
+            for &(s, e) in &pred_orig {
+                new_orig_cds.push((cur, s - 1));
+                cur = e + 1;
+            }
+            new_orig_cds.push((cur, orig_hi));
+            let mut new_cds: Vec<Span> = new_orig_cds
+                .into_iter()
+                .map(|(a, b)| orient_interval(a, b, tr.strand, len))
+                .collect();
+            new_cds.sort_unstable();
+            if new_cds == tr.cds {
+                return None;
+            }
+            let sh = changed_endpoints(&orig, &pred_orig);
+            let (old_lo, old_hi) = (tr.cds[0].0, tr.cds.last().unwrap().1);
+            Some((
+                tr.tid.clone(),
+                ModTx {
+                    old_lo,
+                    old_hi,
+                    new_cds,
+                    old_exons: Vec::new(),
+                    meta: None,
+                },
                 sh,
-            )
+            ))
         })
         .collect();
-    for (tr, (new_cds, sh)) in ds.txs.iter_mut().zip(edits) {
-        if let Some(cds) = new_cds {
-            tr.apply_cds(cds);
-            stats.repaired_tx += 1;
-            stats.boundaries_shifted += sh;
-        }
+
+    let mut modified = HashMap::with_capacity(edits.len());
+    for (tid, m, sh) in edits {
+        modified.insert(tid, m);
+        stats.repaired_tx += 1;
+        stats.boundaries_shifted += sh;
     }
-    stats
+    (modified, stats)
+}
+
+pub fn refine_gff3(
+    fasta_path: &Path,
+    gff3_path: &Path,
+    out_path: &Path,
+    wavelet: &WaveletConfig,
+    seed_bonus: f64,
+) -> Result<RefineStats, String> {
+    let genome = read_fasta(fasta_path)?;
+    let txs = scan_cds_gff3(gff3_path)?;
+    if let Some(tr) = txs.iter().find(|tr| !genome.contains_key(&tr.seqid)) {
+        return Err(format!("seqid '{}' is absent from FASTA", tr.seqid));
+    }
+    let (modified, stats) = refine_txs(&txs, &genome, wavelet, seed_bonus);
+    drop(txs);
+    drop(genome);
+    rewrite_gff3(gff3_path, out_path, modified)?;
+    Ok(stats)
 }

@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::Path;
 
-use rayon::prelude::*;
-
 use crate::io::TextReader;
 
-pub type Genome = HashMap<String, Vec<u8>>;
+pub type Genome = HashMap<String, PackedSeq>;
+
+const COMP: [u8; 5] = [3, 2, 1, 0, 4];
 
 #[inline]
 pub fn base_code(base: u8) -> u8 {
@@ -36,26 +36,84 @@ impl Strand {
     }
 }
 
-pub struct StrandSeqs<'a> {
-    fwd: &'a Genome,
-    rev: HashMap<&'a str, Vec<u8>>,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackedSeq {
+    data: Vec<u8>,
+    len: usize,
 }
 
-impl<'a> StrandSeqs<'a> {
-    pub fn new(genome: &'a Genome) -> Self {
-        let rev = genome
-            .par_iter()
-            .map(|(seqid, seq)| (seqid.as_str(), revcomp(seq)))
-            .collect();
-        Self { fwd: genome, rev }
+impl PackedSeq {
+    pub fn from_codes(codes: &[u8]) -> Self {
+        let mut out = Self {
+            data: Vec::with_capacity(codes.len().div_ceil(2)),
+            len: 0,
+        };
+        for &c in codes {
+            out.push(c);
+        }
+        out
     }
 
     #[inline]
-    pub fn get_strand(&self, seqid: &str, strand: Strand) -> &[u8] {
-        if strand == Strand::Plus {
-            &self.fwd[seqid]
+    pub fn push(&mut self, code: u8) {
+        let c = if code <= 4 { code } else { 4 };
+        if self.len.is_multiple_of(2) {
+            self.data.push(c);
         } else {
-            &self.rev[seqid]
+            *self.data.last_mut().unwrap() |= c << 4;
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> u8 {
+        let b = self.data[idx >> 1];
+        if idx.is_multiple_of(2) {
+            b & 0x0f
+        } else {
+            b >> 4
+        }
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.data.shrink_to_fit();
+    }
+
+    pub fn extract_window(
+        &self,
+        sp0: i64,
+        sp1: i64,
+        strand: Strand,
+        pad: i64,
+        buf: &mut Vec<u8>,
+    ) -> (i64, i64) {
+        let seq_len = self.len as i64;
+        let (f0, f1) = orient_interval(sp0, sp1, strand, seq_len);
+        let w_lo = (f0 - 1 - pad).max(0) as usize;
+        let w_hi = (f1 + pad).min(seq_len) as usize;
+        buf.clear();
+        buf.reserve(w_hi - w_lo);
+        if strand == Strand::Plus {
+            for i in w_lo..w_hi {
+                buf.push(self.get(i));
+            }
+            (f0 - w_lo as i64, f1 - w_lo as i64)
+        } else {
+            for i in (w_lo..w_hi).rev() {
+                buf.push(COMP[self.get(i) as usize]);
+            }
+            let local_s = (w_hi as i64 - f1) + 1;
+            (local_s, local_s + (sp1 - sp0))
         }
     }
 }
@@ -64,12 +122,14 @@ pub fn read_fasta_from<R: BufRead + ?Sized>(
     reader: &mut R,
     source: &str,
 ) -> Result<Genome, String> {
-    let (mut seqs, mut current_id, mut bases) = (Genome::new(), None::<String>, Vec::new());
-    let flush = |name: &mut Option<String>, seq_bases: &mut Vec<u8>, map: &mut Genome| {
+    let (mut seqs, mut current_id, mut bases) =
+        (Genome::new(), None::<String>, PackedSeq::default());
+    let flush = |name: &mut Option<String>, seq_bases: &mut PackedSeq, map: &mut Genome| {
         let seqid = name.take().unwrap();
         if seq_bases.is_empty() {
             return Err(format!("{source}: empty FASTA record '{seqid}'"));
         }
+        seq_bases.shrink_to_fit();
         map.insert(seqid, std::mem::take(seq_bases));
         Ok(())
     };
@@ -93,12 +153,9 @@ pub fn read_fasta_from<R: BufRead + ?Sized>(
             if current_id.is_none() {
                 return Err(format!("{source}:{line_no}: expected a FASTA header"));
             }
-            bases.extend(
-                trimmed
-                    .bytes()
-                    .filter(|b| !b.is_ascii_whitespace())
-                    .map(base_code),
-            );
+            for b in trimmed.bytes().filter(|b| !b.is_ascii_whitespace()) {
+                bases.push(base_code(b));
+            }
         }
         line.clear();
     }
@@ -118,7 +175,6 @@ pub fn read_fasta(path: &Path) -> Result<Genome, String> {
 }
 
 pub fn revcomp(codes: &[u8]) -> Vec<u8> {
-    const COMP: [u8; 5] = [3, 2, 1, 0, 4];
     codes
         .iter()
         .rev()
