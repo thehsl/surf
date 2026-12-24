@@ -4,18 +4,26 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import haar
 from _plot import SPECIES_4, plot_4class_lda
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument(
-        "-o", "--out", type=Path, default=Path("plots/figure3/lda_ss_single_base.svg")
+        "-o", "--out", type=Path, default=Path("plots/figure3/lda_ss_wide.svg")
     )
     p.add_argument("--fit-samples", type=int, default=2000)
     p.add_argument("--eval-samples", type=int, default=2000)
-    p.add_argument("--extra-half-width", type=int, default=256)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "-w",
+        "--sizes",
+        default=",".join(map(str, (*haar.DEFAULT_WAVELET_SIZES, 256, 512))),
+    )
+    p.add_argument(
+        "-m", "--mapping", choices=("ortho", "MK", "WS", "RY"), default="ortho"
+    )
     args = p.parse_args()
     plot_4class_lda(
         SPECIES_4,
@@ -23,7 +31,8 @@ def main() -> None:
         fit_samples=args.fit_samples,
         eval_samples=args.eval_samples,
         seed=args.seed,
-        extra_half_width=args.extra_half_width,
+        sizes=haar.parse_sizes(args.sizes),
+        mapping=haar.normalize_mapping(args.mapping),
     )
 
 

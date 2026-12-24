@@ -38,19 +38,12 @@ PLOT_NAMES: tuple[str, ...] = (
     "introns-non-rep",
     "regions",
 )
-COMPONENTS: tuple[str, ...] = (
-    "detail-energy",
-    "approx-energy",
-    "detail-phase",
-    "approx-phase",
-)
+COMPONENTS: tuple[str, ...] = ("energy", "phase")
 COMPONENT_STYLES: dict[str, tuple[str, float, float]] = {
-    "detail-energy": ("viridis", 0.0, 1.0),
-    "approx-energy": ("viridis", 0.0, 2.0),
-    "detail-phase": ("twilight", -math.pi, math.pi),
-    "approx-phase": ("twilight", -math.pi, math.pi),
+    "energy": ("viridis", 0.0, 2.0),
+    "phase": ("twilight", -math.pi, math.pi),
 }
-PERIODS: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0)
+SIZES: tuple[int, ...] = haar.DEFAULT_WAVELET_SIZES
 
 
 def render_abs(
@@ -216,9 +209,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument(
         "--components", nargs="+", choices=COMPONENTS, default=list(COMPONENTS)
     )
-    p.add_argument("--periods", nargs="+", type=float, default=list(PERIODS))
+    p.add_argument("-w", "--sizes", nargs="+", type=int, default=list(SIZES))
     p.add_argument("--dpi", type=int, default=330)
-    p.add_argument("--mapping", choices=("0", "1", "2"), default="0")
+    p.add_argument("-m", "--mapping", choices=("MK", "WS", "RY"), default="MK")
     args = p.parse_args(argv)
 
     selected = (
@@ -235,11 +228,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.fasta,
         selected,
         list(args.components),
-        list(args.periods),
+        list(args.sizes),
         gff=args.gff,
         representative_models=args.representative_models,
         regions=list(args.regions),
-        mapping=int(args.mapping),
+        mapping=args.mapping,
         rows=args.rows,
         radius=args.radius,
         seed=args.seed,
@@ -247,9 +240,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         pixels=args.pixels,
     )
     for item in abs_items:
-        render_abs(item, args.periods, args.radius, args.dpi, args.out)
+        render_abs(item, args.sizes, args.radius, args.dpi, args.out)
     for item in roi_items:
-        render_roi(item, args.periods, args.dpi, args.out)
+        render_roi(item, args.sizes, args.dpi, args.out)
 
 
 if __name__ == "__main__":

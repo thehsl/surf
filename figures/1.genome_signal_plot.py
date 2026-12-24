@@ -15,10 +15,11 @@ from mpl_toolkits.mplot3d import Axes3D
 def plot_genome_signal(
     seq: str,
     out_path: Path,
+    mapping: haar.ComplexMapping = "MK",
     elev: float = 20.0,
     azim: float = -65.0,
 ) -> None:
-    clean, sig = haar.map_signal(seq, mapping=0)
+    clean, sig = haar.map_signal(seq, mapping=mapping)
     n = len(clean)
     x = np.arange(n, dtype=float) - (n - 1) / 2.0
     half_span = n / 2.0
@@ -46,10 +47,13 @@ def main() -> None:
     p.add_argument(
         "-o", "--out", type=Path, default=Path("plots/figure1/genome_signal.svg")
     )
+    p.add_argument("--mapping", choices=("MK", "WS", "RY"), default="MK")
     p.add_argument("--elev", type=float, default=20.0)
     p.add_argument("--azim", type=float, default=-65.0)
     args = p.parse_args()
-    plot_genome_signal(args.seq, args.out, elev=args.elev, azim=args.azim)
+    plot_genome_signal(
+        args.seq, args.out, mapping=args.mapping, elev=args.elev, azim=args.azim
+    )
 
 
 if __name__ == "__main__":

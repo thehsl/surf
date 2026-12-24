@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from pathlib import Path
 
 import haar
@@ -12,43 +13,33 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.preprocessing import StandardScaler
 
-N_HAAR = 7
-N_KERNELS = 2 * N_HAAR
-
-
-def _without_kernels(drop_idxs: set[int]) -> list[int]:
-    return [
-        c
-        for ki in range(N_KERNELS)
-        if ki not in drop_idxs
-        for c in range(ki * 6, (ki + 1) * 6)
-    ]
-
-
-ABLATION_GROUPS: tuple[tuple[str, list[int]], ...] = (
-    ("-Detail", _without_kernels({2 * i for i in range(N_HAAR)})),
-    ("-Approx", _without_kernels({2 * i + 1 for i in range(N_HAAR)})),
-    ("+", _without_kernels(set())),
-)
-
 SITE_KEYS: tuple[str, str] = ("GT", "AG")
 
 
 def plot_ablation(
     out_path: Path,
+    sizes: Sequence[int] = haar.DEFAULT_WAVELET_SIZES,
+    mapping: haar.ComplexMapping | None = None,
     fit_samples: int = 5000,
     eval_samples: int = 5000,
     seed: int = 0,
 ) -> None:
+    dim = len(sizes) * (2 if mapping is not None else 6)
+    ablation_groups: tuple[tuple[str, list[int]], ...] = (
+        ("-Re", [c for c in range(dim) if c % 2 == 1]),
+        ("-Im", [c for c in range(dim) if c % 2 == 0]),
+        ("+", list(range(dim))),
+    )
     scores: dict[tuple[str, str, str], float] = {}
     for key, _code, fasta, gff, _color in SPECIES_4:
-        data = haar.load_ss_binary_dwt(
+        data = haar.load_ss_binary(
             fasta,
             gff,
             fit_samples=fit_samples,
             eval_samples=eval_samples,
             seed=seed,
-            paired_offsets=[0],
+            sizes=sizes,
+            mapping=mapping,
         )
         for split, site_key in zip((data.donor, data.acceptor), SITE_KEYS, strict=True):
             x_fit, y_fit, x_eval, y_eval = (
@@ -58,7 +49,7 @@ def plot_ablation(
                 split.y_eval,
             )
             y_target = y_eval if len(y_eval) else y_fit
-            for grp_name, cols in ABLATION_GROUPS:
+            for grp_name, cols in ablation_groups:
                 scaler = StandardScaler()
                 xf = scaler.fit_transform(x_fit[:, cols])
                 xe = scaler.transform(x_eval[:, cols]) if len(x_eval) else xf
@@ -69,13 +60,13 @@ def plot_ablation(
                 print(f"{key:<12} {site_key} {grp_name:<8} AUC={auc:.4f}")
 
     fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.2), sharey=True)
-    xs = np.arange(len(ABLATION_GROUPS), dtype=float)
+    xs = np.arange(len(ablation_groups), dtype=float)
     bar_w = 0.8 / len(SPECIES_4)
 
     for ax, site_key in zip(axes, SITE_KEYS, strict=True):
         for sp_idx, (key, code, _f, _g, color) in enumerate(SPECIES_4):
             off = (sp_idx - (len(SPECIES_4) - 1) / 2.0) * bar_w
-            vals = [scores[(key, site_key, g)] for g, _ in ABLATION_GROUPS]
+            vals = [scores[(key, site_key, g)] for g, _ in ablation_groups]
             ax.bar(
                 xs + off,
                 vals,
@@ -85,7 +76,7 @@ def plot_ablation(
                 label=code if site_key == "GT" else None,
             )
         ax.set_xticks(xs)
-        ax.set_xticklabels([g for g, _ in ABLATION_GROUPS], fontsize=9)
+        ax.set_xticklabels([g for g, _ in ablation_groups], fontsize=9)
         ax.set_ylim(0.5, 1.0)
         ax.tick_params(labelsize=8)
         ax.spines["top"].set_visible(False)
@@ -114,9 +105,17 @@ def main() -> None:
     p.add_argument("--fit-samples", type=int, default=5000)
     p.add_argument("--eval-samples", type=int, default=5000)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "-w", "--sizes", default=",".join(map(str, haar.DEFAULT_WAVELET_SIZES))
+    )
+    p.add_argument(
+        "-m", "--mapping", choices=("ortho", "MK", "WS", "RY"), default="ortho"
+    )
     args = p.parse_args()
     plot_ablation(
         args.out,
+        sizes=haar.parse_sizes(args.sizes),
+        mapping=haar.normalize_mapping(args.mapping),
         fit_samples=args.fit_samples,
         eval_samples=args.eval_samples,
         seed=args.seed,

@@ -157,7 +157,8 @@ def plot_4class_lda(
     fit_samples: int = 2000,
     eval_samples: int = 2000,
     seed: int = 0,
-    extra_half_width: int = 0,
+    sizes: Sequence[int] = haar.DEFAULT_WAVELET_SIZES,
+    mapping: haar.ComplexMapping | None = None,
     shuffle_introns: bool = False,
 ) -> None:
     fig, axes = plt.subplots(
@@ -173,7 +174,8 @@ def plot_4class_lda(
             fit_samples=fit_samples,
             eval_samples=eval_samples,
             seed=seed,
-            extra_half_width=extra_half_width,
+            sizes=sizes,
+            mapping=mapping,
             shuffle_introns=shuffle_introns,
         )
         x_fit, y_fit, x_eval, y_eval = (

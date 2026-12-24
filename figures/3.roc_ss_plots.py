@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from pathlib import Path
 
 import haar
@@ -11,34 +12,33 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score, roc_curve
 from sklearn.preprocessing import StandardScaler
 
-SITE_PANELS: tuple[tuple[str, str], ...] = (
-    ("GT", "5'SS (GT)"),
-    ("AG", "3'SS (AG)"),
-)
+SITE_KEYS: tuple[str, str] = ("GT", "AG")
 
 
 def plot_roc(
     out_path: Path,
+    sizes: Sequence[int] = haar.DEFAULT_WAVELET_SIZES,
+    mapping: haar.ComplexMapping | None = None,
     fit_samples: int = 5000,
     eval_samples: int = 5000,
     seed: int = 0,
-    paired_offsets: tuple[int, ...] = (0, 1),
 ) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(6.8, 3.3), sharey=True)
     for ax in axes:
         ax.plot([0.0, 1.0], [0.0, 1.0], color="#888888", lw=0.9, ls="--", zorder=1)
 
     for key, code, fasta, gff, color in SPECIES_4:
-        data = haar.load_ss_binary_dwt(
+        data = haar.load_ss_binary(
             fasta,
             gff,
             fit_samples=fit_samples,
             eval_samples=eval_samples,
             seed=seed,
-            paired_offsets=list(paired_offsets),
+            sizes=sizes,
+            mapping=mapping,
         )
-        for ax, split, (site_key, _site_label) in zip(
-            axes, (data.donor, data.acceptor), SITE_PANELS, strict=True
+        for ax, split, site_key in zip(
+            axes, (data.donor, data.acceptor), SITE_KEYS, strict=True
         ):
             x_fit, y_fit, x_eval, y_eval = (
                 split.x_fit,
@@ -80,9 +80,17 @@ def main() -> None:
     p.add_argument("--fit-samples", type=int, default=5000)
     p.add_argument("--eval-samples", type=int, default=5000)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "-w", "--sizes", default=",".join(map(str, haar.DEFAULT_WAVELET_SIZES))
+    )
+    p.add_argument(
+        "-m", "--mapping", choices=("ortho", "MK", "WS", "RY"), default="ortho"
+    )
     args = p.parse_args()
     plot_roc(
         args.out,
+        sizes=haar.parse_sizes(args.sizes),
+        mapping=haar.normalize_mapping(args.mapping),
         fit_samples=args.fit_samples,
         eval_samples=args.eval_samples,
         seed=args.seed,

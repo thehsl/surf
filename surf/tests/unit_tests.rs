@@ -1,10 +1,9 @@
-use std::f64::consts::FRAC_1_SQRT_2;
 use std::io::Cursor;
 use std::path::PathBuf;
 
 use surf::eval::evaluate_splicing;
 use surf::gff3::{SpliceSites, Tx, merge, parse_attributes, parse_gff3_from};
-use surf::haar::{HaarIndex, ORTHO_HAAR_OPS, SITE_FEAT_DIM};
+use surf::haar::{ComplexMapping, WaveletBank, WaveletConfig, wavelet_kernel};
 use surf::io::{
     TextReader, TextWriter, compute_cds_phases, write_bed, write_bed_to, write_gff3_to,
 };
@@ -146,59 +145,58 @@ fn test_gff3_unified_and_bed_roundtrip() {
 }
 
 #[test]
-fn test_haar_ortho_features_and_masking() {
-    assert_eq!(SITE_FEAT_DIM, 48);
-    let mut feat = [1.0f64; SITE_FEAT_DIM];
-    HaarIndex::new(&[4u8; 100]).eval_site_features(50, &mut feat);
-    assert!(feat.iter().all(|&v| v == 0.0));
-
-    let mut seq_gt: Vec<u8> = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT"
-        .iter()
-        .map(|&b| base_code(b))
-        .collect();
-    let mut seq_ag = seq_gt.clone();
-    (seq_gt[19], seq_gt[20]) = (base_code(b'G'), base_code(b'T'));
-    (seq_ag[19], seq_ag[20]) = (base_code(b'A'), base_code(b'G'));
-    let (mut fg, mut fa) = ([0.0; SITE_FEAT_DIM], [0.0; SITE_FEAT_DIM]);
-    HaarIndex::new(&seq_gt).eval_site_features(20, &mut fg);
-    HaarIndex::new(&seq_ag).eval_site_features(20, &mut fa);
-    assert!(fg.iter().zip(&fa).all(|(a, b)| (a - b).abs() < 1e-10));
-
-    let sample_seq: Vec<u8> = b"ATGGCCGAATTCCGTACGTAACGTNNTTGGCCAAGTACGTACGTACGTTTAGGCTAACCGGTT"
-        .iter()
-        .map(|&b| base_code(b))
-        .collect();
-    let sample_idx = HaarIndex::new(&sample_seq);
-    for tx_pos in [1i64, 5, 25, sample_seq.len() as i64 - 1] {
-        let mut got = [0.0f64; SITE_FEAT_DIM];
-        sample_idx.eval_site_features(tx_pos, &mut got);
-        let p0 = tx_pos - 1;
-        let mut expected = [0.0f64; SITE_FEAT_DIM];
-        for (wi, &(a0, a1, b0, b1, sign)) in ORTHO_HAAR_OPS.iter().enumerate() {
-            let norm = 1.0 / ((a1 - a0 + b1 - b0) as f64).sqrt();
-            let mut w = [0.0f64; 4];
-            for (lo, hi, s) in [(a0, a1, 1.0), (b0, b1, sign)] {
-                for off in lo..hi {
-                    let pos = if off < 0 { p0 + off } else { p0 + 2 + off };
-                    if pos >= 0 && pos < sample_seq.len() as i64 {
-                        let c = sample_seq[pos as usize];
-                        if c < 4 {
-                            w[c as usize] += s;
-                        }
-                    }
-                }
-            }
-            let base = wi * 3;
-            expected[base] = (w[0] - w[3]) * FRAC_1_SQRT_2 * norm;
-            expected[base + 1] = (w[1] - w[2]) * FRAC_1_SQRT_2 * norm;
-            expected[base + 2] = (w[0] - w[1] - w[2] + w[3]) * 0.5 * norm;
-        }
-        assert!(
-            got.iter()
-                .zip(&expected)
-                .all(|(a, b)| (a - b).abs() < 1e-12)
-        );
+fn test_one_cycle_wavelet_and_complex_mappings() {
+    for n in [2usize, 3, 4, 5, 8, 16] {
+        let k = wavelet_kernel(n);
+        assert_eq!(k.len(), n);
+        let sum_re: f64 = k.iter().map(|v| v[0]).sum();
+        let sum_im: f64 = k.iter().map(|v| v[1]).sum();
+        let norm2: f64 = k.iter().map(|v| v[0] * v[0] + v[1] * v[1]).sum();
+        assert!(sum_re.abs() < 1e-12 && sum_im.abs() < 1e-12);
+        assert!((norm2 - 1.0).abs() < 1e-12);
     }
+    assert_eq!(ComplexMapping::parse("mk"), Some(ComplexMapping::Mk));
+    assert_eq!(ComplexMapping::parse("WS"), Some(ComplexMapping::Ws));
+    assert_eq!(ComplexMapping::parse("ry"), Some(ComplexMapping::Ry));
+    assert_eq!(ComplexMapping::parse("bad"), None);
+
+    let seq: Vec<u8> = b"ACGTACGTTTGGCCAA".iter().map(|&b| base_code(b)).collect();
+    for (m, pair_a, pair_b) in [
+        (ComplexMapping::Mk, (0, 1), (2, 3)),
+        (ComplexMapping::Ws, (0, 3), (1, 2)),
+        (ComplexMapping::Ry, (0, 2), (1, 3)),
+    ] {
+        let a = m.map_base(pair_a.0);
+        let b = m.map_base(pair_a.1);
+        let c = m.map_base(pair_b.0);
+        let d = m.map_base(pair_b.1);
+        assert!((a[0] + b[0]).abs() < 1e-12 && (a[1] + b[1]).abs() < 1e-12);
+        assert!((c[0] + d[0]).abs() < 1e-12 && (c[1] + d[1]).abs() < 1e-12);
+        let bank = WaveletBank::new(&WaveletConfig {
+            sizes: vec![4],
+            mapping: Some(m),
+        });
+        let mut z = [0.0; 2];
+        bank.eval_at(&seq, 6, true, &mut z);
+        let z_direct_re = (-m.map_base(seq[4])[0] - m.map_base(seq[5])[1]
+            + m.map_base(seq[8])[0]
+            + m.map_base(seq[9])[1])
+            * 0.5;
+        assert!((z[0] - z_direct_re).abs() < 1e-12);
+    }
+    let ortho_bank = WaveletBank::new(&WaveletConfig {
+        sizes: vec![4],
+        mapping: None,
+    });
+    let (mut o, mut o_unex) = ([0.0; 6], [0.0; 6]);
+    ortho_bank.eval_at(&seq, 6, true, &mut o);
+    ortho_bank.eval_at(&seq, 6, false, &mut o_unex);
+    assert!(o.iter().all(|v| v.is_finite()));
+    assert!((o[0] - o_unex[0]).abs() > 1e-6 || (o[1] - o_unex[1]).abs() > 1e-6);
+
+    let mut masked = [1.0; 6];
+    ortho_bank.eval_at(&[4u8; 32], 16, true, &mut masked);
+    assert!(masked.iter().all(|&v| v == 0.0));
 }
 
 #[test]
@@ -235,7 +233,8 @@ fn test_splice_study_sites_only() {
     let mut genome = Genome::new();
     genome.insert("chr1".into(), seq.iter().map(|&b| base_code(b)).collect());
     let tx_seqs = StrandSeqs::new(&genome);
-    let rep = run_study(&txs, &tx_seqs);
+    let default_cfg = WaveletConfig::default();
+    let rep = run_study(&txs, &tx_seqs, &default_cfg);
     assert_eq!(rep.n_genes, 20);
     assert!(rep.ss5.f1() >= 0.9 && rep.ss3.f1() >= 0.9 && rep.ss_all.f1() >= 0.9);
     let rep_text = rep.to_string();
@@ -247,7 +246,7 @@ fn test_splice_study_sites_only() {
     );
     assert!(!rep_text.contains("intron"));
 
-    let self_pred = predict_self(&txs, &tx_seqs);
+    let self_pred = predict_self(&txs, &tx_seqs, &default_cfg);
     assert_eq!(self_pred.len(), 20);
     assert_eq!(self_pred[0].donors, vec![txs[0].raw_introns[0].0]);
     assert_eq!(self_pred[0].acceptors, vec![txs[0].raw_introns[0].1]);
@@ -262,7 +261,7 @@ fn test_splice_study_sites_only() {
         (txs[0].span().0, i1_start + 10),
         vec![],
     );
-    let p_d = predict_self(&mixed, &tx_seqs);
+    let p_d = predict_self(&mixed, &tx_seqs, &default_cfg);
     assert!(p_d[0].acceptors.is_empty());
     mixed[0] = make_tx(
         "chr1",
@@ -272,8 +271,16 @@ fn test_splice_study_sites_only() {
         (i1_end - 10, txs[0].span().1),
         vec![],
     );
-    let p_a = predict_self(&mixed, &tx_seqs);
+    let p_a = predict_self(&mixed, &tx_seqs, &default_cfg);
     assert!(p_a[0].donors.is_empty());
+
+    let w_cfg = WaveletConfig {
+        sizes: vec![4, 8, 16],
+        mapping: Some(ComplexMapping::Mk),
+    };
+    let w_rep = run_study(&txs, &tx_seqs, &w_cfg);
+    assert_eq!(w_rep.n_genes, 20);
+    assert!(w_rep.ss_all.f1() >= 0.9);
 
     let custom_truth = make_tx("chr1", Strand::Plus, "g0", "t0", (1, 100), vec![(10, 25)]);
     let custom_pred = vec![SpliceSites {
@@ -309,7 +316,7 @@ fn test_splice_study_sites_only() {
             )
         })
         .collect();
-    let rev_pred = predict_self(&rev_txs, &StrandSeqs::new(&rev_genome));
+    let rev_pred = predict_self(&rev_txs, &StrandSeqs::new(&rev_genome), &default_cfg);
     assert_eq!(rev_pred[0].donors, vec![rev_txs[0].raw_introns[0].1]);
     assert_eq!(rev_pred[0].acceptors, vec![rev_txs[0].raw_introns[0].0]);
 }
@@ -383,7 +390,11 @@ fn test_gff3_dataset_phase_utr_and_passthrough() {
     let mut genome = Genome::new();
     genome.insert("c1".into(), vec![0u8; 300]);
     ds.txs[0].modified = false;
-    let stats = refine_dataset(&mut ds, &StrandSeqs::new(&genome));
+    let stats = refine_dataset(
+        &mut ds,
+        &StrandSeqs::new(&genome),
+        &WaveletConfig::default(),
+    );
     assert!(stats.passed_through && stats.repaired_tx == 0 && !ds.txs[0].modified);
     assert_eq!(ds.txs[0].cds, vec![(51, 97), (150, 180)]);
 }
@@ -519,7 +530,11 @@ fn test_refine_gt_ag_only_no_repair_and_non_atg_stop_passthrough() {
     let mut genome = Genome::new();
     genome.insert("c1".into(), seq.iter().map(|&b| base_code(b)).collect());
     let mut ds = parse_gff3_from(&mut Cursor::new(gff.as_bytes()), "mem").unwrap();
-    let stats = refine_dataset(&mut ds, &StrandSeqs::new(&genome));
+    let stats = refine_dataset(
+        &mut ds,
+        &StrandSeqs::new(&genome),
+        &WaveletConfig::default(),
+    );
     assert!(!stats.passed_through);
 
     let by_tid = |tid: &str| ds.txs.iter().find(|t| t.tid == tid).unwrap();

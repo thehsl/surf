@@ -8,6 +8,7 @@ use std::process::{Child, Command, Stdio};
 use rayon::prelude::*;
 
 use crate::gff3::{Gff3, Span, SpliceSites, Tx};
+use crate::haar::{ComplexMapping, WaveletConfig};
 use crate::seq::Strand;
 
 const IO_BUF: usize = 1 << 20;
@@ -98,22 +99,60 @@ impl TextWriter {
     }
 }
 
-pub fn parse_cli(
-    short: &str,
-    long: &str,
-    usage: &str,
-) -> Result<(PathBuf, PathBuf, Option<PathBuf>, bool), String> {
-    let (mut pos, mut out, mut flag_on, mut args) = (Vec::new(), None, false, env::args().skip(1));
+pub struct CliArgs {
+    pub gff3: PathBuf,
+    pub fasta: PathBuf,
+    pub output: Option<PathBuf>,
+    pub flag: bool,
+    pub wavelet: WaveletConfig,
+}
+
+fn parse_wavelet_sizes(raw: &str) -> Result<Vec<usize>, String> {
+    let sizes = raw
+        .split(',')
+        .map(|part| {
+            let n = part
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid wavelet size: '{part}'"))?;
+            if n < 2 {
+                return Err(format!("wavelet size must be >= 2: {n}"));
+            }
+            Ok(n)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if sizes.is_empty() {
+        return Err("wavelet size list must not be empty".into());
+    }
+    Ok(sizes)
+}
+
+pub fn parse_cli(short: &str, long: &str, usage: &str) -> Result<CliArgs, String> {
+    let (mut pos, mut output, mut flag_on, mut sizes, mut mapping, mut args) =
+        (Vec::new(), None, false, None, None, env::args().skip(1));
+    let need_val = |args: &mut std::iter::Skip<env::Args>, flag: &str, val: Option<String>| {
+        val.or_else(|| args.next())
+            .ok_or_else(|| format!("argument {flag}: expected one argument"))
+    };
     while let Some(arg) = args.next() {
         let (flag, val) = match arg.split_once('=') {
             Some((k, v)) if k.starts_with('-') => (k, Some(v.to_owned())),
             _ => (arg.as_str(), None),
         };
         match flag {
-            "-o" | "--output" => {
-                out = Some(PathBuf::from(val.or_else(|| args.next()).ok_or_else(
-                    || format!("argument {flag}: expected one argument"),
-                )?));
+            "-o" | "--output" => output = Some(PathBuf::from(need_val(&mut args, flag, val)?)),
+            "-w" | "--wavelet" => {
+                sizes = Some(parse_wavelet_sizes(&need_val(&mut args, flag, val)?)?)
+            }
+            "-m" | "--mapping" => {
+                let raw = need_val(&mut args, flag, val)?;
+                mapping = Some(if raw.eq_ignore_ascii_case("ortho") {
+                    None
+                } else {
+                    Some(ComplexMapping::parse(&raw).ok_or_else(|| {
+                        format!("invalid mapping '{raw}' (expected MK, WS, RY, or ortho)")
+                    })?)
+                });
             }
             f if (f == short || f == long) && val.is_none() => flag_on = true,
             f if f == short || f == long => {
@@ -126,7 +165,17 @@ pub fn parse_cli(
     if pos.len() != 2 {
         return Err(usage.into());
     }
-    Ok((pos.remove(0), pos.remove(0), out, flag_on))
+    let wavelet = WaveletConfig {
+        sizes: sizes.unwrap_or_else(|| WaveletConfig::default().sizes),
+        mapping: mapping.flatten(),
+    };
+    Ok(CliArgs {
+        gff3: pos.remove(0),
+        fasta: pos.remove(0),
+        output,
+        flag: flag_on,
+        wavelet,
+    })
 }
 
 pub fn default_output(gff3_path: &Path, suffix: &str) -> PathBuf {

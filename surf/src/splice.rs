@@ -4,7 +4,7 @@ use rayon::prelude::*;
 
 use crate::eval::{EvalReport, evaluate_splicing};
 use crate::gff3::{Gff3, Span, SpliceSites, Tx, merge};
-use crate::haar::{HaarIndex, SITE_FEAT_DIM};
+use crate::haar::{WaveletBank, WaveletConfig};
 use crate::mlp::{MlpModel, RowSource, fit_mlp};
 use crate::seq::{Strand, StrandSeqs, orient_interval};
 
@@ -17,6 +17,7 @@ type StrandKey<'a> = (&'a str, Strand);
 type StrandSpans<'a> = HashMap<StrandKey<'a>, Vec<Span>>;
 type StrandSites<'a> = HashMap<StrandKey<'a>, HashSet<i64>>;
 type ScoredSite = (i64, f64);
+type FeatureSegment<'a> = (&'a [u8], &'a [i64], usize);
 
 #[inline]
 fn dinuc_at(seq: &[u8], pos: i64) -> Option<&[u8]> {
@@ -30,34 +31,9 @@ fn is_gt_ag(seq: &[u8], start: i64, end: i64) -> bool {
     dinuc_at(seq, start) == Some(&GT[..]) && dinuc_at(seq, end - 1) == Some(&AG[..])
 }
 
-struct IndexedGenome<'a> {
-    seqs: &'a StrandSeqs<'a>,
-    indices: HashMap<String, [Option<HaarIndex>; 2]>,
-}
-
-impl<'a> IndexedGenome<'a> {
-    fn build(txs: &[Tx], seqs: &'a StrandSeqs<'a>) -> Self {
-        let keys: HashSet<_> = txs.iter().map(|t| (t.seqid.clone(), t.strand)).collect();
-        let built: Vec<_> = keys
-            .into_par_iter()
-            .map(|(s, st)| (s.clone(), st, HaarIndex::new(seqs.get_strand(&s, st))))
-            .collect();
-        let mut indices: HashMap<String, [Option<HaarIndex>; 2]> = HashMap::new();
-        for (s, st, h) in built {
-            indices.entry(s).or_default()[st as usize] = Some(h);
-        }
-        Self { seqs, indices }
-    }
-
-    #[inline]
-    fn view(&self, seqid: &str, strand: Strand) -> Option<(&'a [u8], &HaarIndex)> {
-        let haar = self.indices.get(seqid)?[strand as usize].as_ref()?;
-        Some((self.seqs.get_strand(seqid, strand), haar))
-    }
-}
-
 struct SiteFeatures<'a> {
-    segments: &'a [(&'a HaarIndex, &'a [i64], usize)],
+    segments: &'a [FeatureSegment<'a>],
+    bank: &'a WaveletBank,
     n_rows: usize,
 }
 
@@ -67,20 +43,20 @@ impl RowSource for SiteFeatures<'_> {
     }
 
     fn ncols(&self) -> usize {
-        SITE_FEAT_DIM
+        self.bank.dim()
     }
 
     fn for_each_row<F: FnMut(usize, &[f64])>(&self, start: usize, end: usize, mut f: F) {
-        let mut feat = [0.0f64; SITE_FEAT_DIM];
+        let mut feat = vec![0.0f64; self.bank.dim()];
         let mut row = start;
         let mut seg = self
             .segments
             .partition_point(|&(_, pos, off)| off + pos.len() <= row);
         while row < end {
-            let (haar, pos, off) = self.segments[seg];
+            let (seq, pos, off) = self.segments[seg];
             let take = end.min(off + pos.len());
             for r in row..take {
-                haar.eval_site_features(pos[r - off], &mut feat);
+                self.bank.eval_site(seq, pos[r - off], &mut feat);
                 f(r, &feat);
             }
             row = take;
@@ -90,7 +66,8 @@ impl RowSource for SiteFeatures<'_> {
 }
 
 fn fit_site_mlp<'a>(
-    genome: &'a IndexedGenome<'a>,
+    seqs: &'a StrandSeqs<'a>,
+    bank: &WaveletBank,
     spans: &StrandSpans<'a>,
     positives: &StrandSites<'a>,
     motif: [u8; 2],
@@ -99,9 +76,7 @@ fn fit_site_mlp<'a>(
     keys.sort_unstable();
     let mut scanned = Vec::with_capacity(keys.len());
     for &(seqid, strand) in &keys {
-        let Some((seq, haar)) = genome.view(seqid, strand) else {
-            continue;
-        };
+        let seq = seqs.get_strand(seqid, strand);
         let seq_len = seq.len() as i64;
         let pos: Vec<i64> = spans[&(seqid, strand)]
             .par_iter()
@@ -117,7 +92,7 @@ fn fit_site_mlp<'a>(
             })
             .collect();
         if !pos.is_empty() {
-            scanned.push((seqid, strand, haar, pos));
+            scanned.push((seqid, strand, seq, pos));
         }
     }
     let n: usize = scanned.iter().map(|s| s.3.len()).sum();
@@ -130,8 +105,8 @@ fn fit_site_mlp<'a>(
         0,
         0,
     );
-    for (seqid, strand, haar, pos) in &scanned {
-        segs.push((*haar, pos.as_slice(), off));
+    for (seqid, strand, seq, pos) in &scanned {
+        segs.push((*seq, pos.as_slice(), off));
         off += pos.len();
         let ps = positives.get(&(*seqid, *strand));
         for &p in pos {
@@ -145,6 +120,7 @@ fn fit_site_mlp<'a>(
             fit_mlp(
                 &SiteFeatures {
                     segments: &segs,
+                    bank,
                     n_rows: n,
                 },
                 &labels,
@@ -159,12 +135,14 @@ fn fit_site_mlp<'a>(
 struct SpliceModel {
     donor: MlpModel,
     acceptor: MlpModel,
+    bank: WaveletBank,
 }
 
 impl SpliceModel {
     fn fit<'a>(
-        genome: &'a IndexedGenome<'a>,
+        seqs: &'a StrandSeqs<'a>,
         items: &[(&'a str, Strand, Span, Vec<Span>)],
+        bank: WaveletBank,
     ) -> Option<Self> {
         if items.is_empty() {
             return None;
@@ -172,9 +150,7 @@ impl SpliceModel {
         let (mut spans, mut donors, mut acceptors): (StrandSpans, StrandSites, StrandSites) =
             Default::default();
         for (seqid, strand, span, introns) in items {
-            let Some((seq, _)) = genome.view(seqid, *strand) else {
-                continue;
-            };
+            let seq = seqs.get_strand(seqid, *strand);
             let key = (*seqid, *strand);
             spans.entry(key).or_default().push(*span);
             for &(s, e) in introns {
@@ -185,27 +161,29 @@ impl SpliceModel {
             }
         }
         let merged: StrandSpans = spans.into_iter().map(|(k, v)| (k, merge(&v))).collect();
+        let donor = fit_site_mlp(seqs, &bank, &merged, &donors, GT)?;
+        let acceptor = fit_site_mlp(seqs, &bank, &merged, &acceptors, AG)?;
         Some(Self {
-            donor: fit_site_mlp(genome, &merged, &donors, GT)?,
-            acceptor: fit_site_mlp(genome, &merged, &acceptors, AG)?,
+            donor,
+            acceptor,
+            bank,
         })
     }
 
     fn predict_scored(
         &self,
         seq: &[u8],
-        haar: &HaarIndex,
         (tx_start, tx_end): Span,
     ) -> (Vec<ScoredSite>, Vec<ScoredSite>) {
         let (mut donors, mut acceptors) = (Vec::new(), Vec::new());
-        let mut feat = [0.0; SITE_FEAT_DIM];
+        let mut feat = vec![0.0; self.bank.dim()];
         for pos in (tx_start + 1)..=(tx_end - 2) {
             let pair = dinuc_at(seq, pos);
             let is_gt = pair == Some(&GT[..]);
             if !is_gt && pair != Some(&AG[..]) {
                 continue;
             }
-            haar.eval_site_features(pos, &mut feat);
+            self.bank.eval_site(seq, pos, &mut feat);
             if is_gt {
                 let l = self.donor.score(&feat);
                 if l > 0.0 {
@@ -221,14 +199,13 @@ impl SpliceModel {
         (donors, acceptors)
     }
 
-    fn predict_txs<'a>(&self, txs: &[&'a Tx], genome: &IndexedGenome<'_>) -> Vec<SpliceSites<'a>> {
+    fn predict_txs<'a>(&self, txs: &[&'a Tx], seqs: &StrandSeqs<'_>) -> Vec<SpliceSites<'a>> {
         txs.par_iter()
-            .filter_map(|&tx| {
-                let (seq, haar) = genome.view(&tx.seqid, tx.strand)?;
+            .map(|&tx| {
+                let seq = seqs.get_strand(&tx.seqid, tx.strand);
                 let len = seq.len() as i64;
                 let sp = tx.span();
-                let (d, a) =
-                    self.predict_scored(seq, haar, orient_interval(sp.0, sp.1, tx.strand, len));
+                let (d, a) = self.predict_scored(seq, orient_interval(sp.0, sp.1, tx.strand, len));
                 let map = |xs: Vec<ScoredSite>| {
                     let mut v: Vec<i64> = xs
                         .into_iter()
@@ -237,11 +214,11 @@ impl SpliceModel {
                     v.sort_unstable();
                     v
                 };
-                Some(SpliceSites {
+                SpliceSites {
                     tx,
                     donors: map(d),
                     acceptors: map(a),
-                })
+                }
             })
             .collect()
     }
@@ -321,22 +298,25 @@ fn locus_folds(txs: &[&Tx]) -> Vec<usize> {
 
 fn orient_items<'a>(
     txs: &[&'a Tx],
-    genome: &IndexedGenome<'_>,
+    seqs: &StrandSeqs<'_>,
 ) -> Vec<(&'a str, Strand, Span, Vec<Span>)> {
     txs.par_iter()
         .filter_map(|&tr| {
-            let (seq, _) = genome.view(&tr.seqid, tr.strand)?;
+            let seq = seqs.get_strand(&tr.seqid, tr.strand);
             let (sp, ivs) = tr.oriented(seq.len() as i64, false)?;
             Some((tr.seqid.as_str(), tr.strand, sp, ivs))
         })
         .collect()
 }
 
-pub fn predict_self<'a>(txs: &'a [Tx], strand_seqs: &StrandSeqs<'_>) -> Vec<SpliceSites<'a>> {
-    let genome = IndexedGenome::build(txs, strand_seqs);
+pub fn predict_self<'a>(
+    txs: &'a [Tx],
+    seqs: &StrandSeqs<'_>,
+    wavelet: &WaveletConfig,
+) -> Vec<SpliceSites<'a>> {
     let refs: Vec<&Tx> = txs.iter().collect();
-    match SpliceModel::fit(&genome, &orient_items(&refs, &genome)) {
-        Some(model) => model.predict_txs(&refs, &genome),
+    match SpliceModel::fit(seqs, &orient_items(&refs, seqs), WaveletBank::new(wavelet)) {
+        Some(model) => model.predict_txs(&refs, seqs),
         None => refs
             .into_iter()
             .map(|tx| SpliceSites {
@@ -348,9 +328,8 @@ pub fn predict_self<'a>(txs: &'a [Tx], strand_seqs: &StrandSeqs<'_>) -> Vec<Spli
     }
 }
 
-pub fn run_study(txs: &[Tx], strand_seqs: &StrandSeqs<'_>) -> EvalReport {
+pub fn run_study(txs: &[Tx], seqs: &StrandSeqs<'_>, wavelet: &WaveletConfig) -> EvalReport {
     let canonical = select_canonical(txs, false);
-    let genome = IndexedGenome::build(txs, strand_seqs);
     let folds = locus_folds(&canonical);
     let mut preds = Vec::with_capacity(canonical.len());
     for fold in 0..STUDY_FOLDS {
@@ -362,8 +341,10 @@ pub fn run_study(txs: &[Tx], strand_seqs: &StrandSeqs<'_>) -> EvalReport {
                 train.push(tr);
             }
         }
-        if let Some(model) = SpliceModel::fit(&genome, &orient_items(&train, &genome)) {
-            preds.extend(model.predict_txs(&test, &genome));
+        if let Some(model) =
+            SpliceModel::fit(seqs, &orient_items(&train, seqs), WaveletBank::new(wavelet))
+        {
+            preds.extend(model.predict_txs(&test, seqs));
         }
     }
     evaluate_splicing(&canonical, &preds)
@@ -497,14 +478,9 @@ fn sites_in(sites: &[ScoredSite], lo: i64, hi: i64) -> &[ScoredSite] {
     &sites[sites.partition_point(|&(p, _)| p < lo)..sites.partition_point(|&(p, _)| p <= hi)]
 }
 
-fn refine_tx_cds(
-    model: &SpliceModel,
-    seq: &[u8],
-    haar: &HaarIndex,
-    orig: &[Span],
-) -> (Vec<Span>, usize) {
+fn refine_tx_cds(model: &SpliceModel, seq: &[u8], orig: &[Span]) -> (Vec<Span>, usize) {
     let mut out = orig.to_vec();
-    let (donors, acceptors) = model.predict_scored(seq, haar, (out[0].0, out.last().unwrap().1));
+    let (donors, acceptors) = model.predict_scored(seq, (out[0].0, out.last().unwrap().1));
     let (mut shifted, mut k, mut frame) = (0usize, 0usize, 0usize);
     while k + 1 < out.len() {
         let (d, e) = (out[k].1 + 1, out[k + 1].0 - 1);
@@ -614,16 +590,21 @@ fn refine_tx_cds(
     (final_cds, shifted)
 }
 
-pub fn refine_dataset(ds: &mut Gff3, strand_seqs: &StrandSeqs<'_>) -> RefineStats {
+pub fn refine_dataset(
+    ds: &mut Gff3,
+    seqs: &StrandSeqs<'_>,
+    wavelet: &WaveletConfig,
+) -> RefineStats {
     let mut stats = RefineStats {
         total_tx: ds.txs.iter().filter(|t| !t.cds.is_empty()).count(),
         ..Default::default()
     };
-    let genome = IndexedGenome::build(&ds.txs, strand_seqs);
+    let bank = WaveletBank::new(wavelet);
+    let feat_dim = bank.dim();
     let clean: Vec<_> = select_canonical(&ds.txs, true)
         .into_iter()
         .filter_map(|tr| {
-            let (seq, _) = genome.view(&tr.seqid, tr.strand)?;
+            let seq = seqs.get_strand(&tr.seqid, tr.strand);
             let len = seq.len() as i64;
             if !cds_valid_orf(&orient_cds(&tr.cds, tr.strand, len), seq).2 {
                 return None;
@@ -636,8 +617,8 @@ pub fn refine_dataset(ds: &mut Gff3, strand_seqs: &StrandSeqs<'_>) -> RefineStat
         .collect();
     stats.clean_tx = clean.len();
     stats.clean_introns = clean.iter().map(|t| t.3.len()).sum();
-    let Some(model) = (stats.clean_introns >= SITE_FEAT_DIM)
-        .then(|| SpliceModel::fit(&genome, &clean))
+    let Some(model) = (stats.clean_introns >= feat_dim)
+        .then(|| SpliceModel::fit(seqs, &clean, bank))
         .flatten()
     else {
         stats.passed_through = true;
@@ -650,9 +631,7 @@ pub fn refine_dataset(ds: &mut Gff3, strand_seqs: &StrandSeqs<'_>) -> RefineStat
             if tr.cds.is_empty() {
                 return (None, 0);
             }
-            let Some((seq, haar)) = genome.view(&tr.seqid, tr.strand) else {
-                return (None, 0);
-            };
+            let seq = seqs.get_strand(&tr.seqid, tr.strand);
             let len = seq.len() as i64;
             let orig = orient_cds(&tr.cds, tr.strand, len);
             let (atg, stop, _) = cds_valid_orf(&orig, seq);
@@ -663,7 +642,7 @@ pub fn refine_dataset(ds: &mut Gff3, strand_seqs: &StrandSeqs<'_>) -> RefineStat
             if !atg || !stop || !ok_gt_ag {
                 return (None, 0);
             }
-            let (new_cds, sh) = refine_tx_cds(&model, seq, haar, &orig);
+            let (new_cds, sh) = refine_tx_cds(&model, seq, &orig);
             (
                 Some(orient_cds(&new_cds, tr.strand, len)).filter(|c| *c != tr.cds),
                 sh,

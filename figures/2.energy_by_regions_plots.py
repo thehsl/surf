@@ -18,8 +18,6 @@ SPECIES: tuple[tuple[str, str], ...] = (
     ("human", "H. sapiens"),
 )
 
-DEFAULT_COMPONENTS: tuple[str, ...] = ("detail", "approx")
-DEFAULT_PERIODS: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0)
 REGIONS: tuple[tuple[str, str, str], ...] = (
     ("genome_mean_energy", "Genome", "#7f8c8d"),
     ("exon_mean_energy", "Exon", "#245b78"),
@@ -28,8 +26,8 @@ REGIONS: tuple[tuple[str, str, str], ...] = (
     ("ss3_mean_energy", "3'SS", "#169243"),
 )
 FIELDNAMES: tuple[str, ...] = (
-    "component",
-    "period",
+    "size",
+    "mapping",
     "species",
     "display_name",
     "genome_mean_energy",
@@ -47,23 +45,24 @@ FIELDNAMES: tuple[str, ...] = (
 
 def quantify_all(
     data_dir: Path,
-    specs: Sequence[tuple[str, float]],
+    sizes: Sequence[int],
+    mapping: haar.ComplexMapping | None,
     species_list: Sequence[tuple[str, str]],
 ) -> list[dict[str, float | int | str]]:
     rows: list[dict[str, float | int | str]] = []
     for sp, display in species_list:
         fasta = data_dir / f"{sp}.fasta"
         gff = data_dir / f"{sp}.gff3"
-        res = haar.region_energy(
+        for r in haar.region_energy(
             fasta,
-            list(specs),
+            sizes=sizes,
             gff=gff if gff.is_file() else None,
-        )
-        for r in res:
+            mapping=mapping,
+        ):
             rows.append(
                 {
-                    "component": r.component,
-                    "period": r.period,
+                    "size": r.size,
+                    "mapping": r.mapping,
                     "species": sp,
                     "display_name": display,
                     "genome_mean_energy": r.genome_mean_energy,
@@ -95,8 +94,8 @@ def load_csv(path: Path) -> list[dict[str, float | int | str]]:
         for row in csv.DictReader(handle):
             out.append(
                 {
-                    "component": row.get("component") or "detail",
-                    "period": float(row.get("period", 8.0)),
+                    "size": int(row["size"]),
+                    "mapping": row["mapping"],
                     "species": row["species"],
                     "display_name": row["display_name"],
                     "genome_mean_energy": float(row.get("genome_mean_energy") or 0.0),
@@ -114,19 +113,14 @@ def load_csv(path: Path) -> list[dict[str, float | int | str]]:
     return out
 
 
-def plot_component(
-    rows: Sequence[dict[str, float | int | str]],
-    component: str,
-    out_path: Path,
-) -> None:
-    sub = [r for r in rows if r["component"] == component]
-    if not sub:
+def plot_energy(rows: Sequence[dict[str, float | int | str]], out_path: Path) -> None:
+    if not rows:
         return
-    periods = sorted({float(r["period"]) for r in sub})
+    sizes = sorted({int(r["size"]) for r in rows})
     sp_order = list(
-        dict.fromkeys((str(r["species"]), str(r["display_name"])) for r in sub)
+        dict.fromkeys((str(r["species"]), str(r["display_name"])) for r in rows)
     )
-    lookup = {(str(r["species"]), float(r["period"])): r for r in sub}
+    lookup = {(str(r["species"]), int(r["size"])): r for r in rows}
 
     fig, axes = plt.subplots(
         1,
@@ -135,10 +129,10 @@ def plot_component(
         sharey=True,
         squeeze=False,
     )
-    xs = np.arange(len(periods), dtype=float)
+    xs = np.arange(len(sizes), dtype=float)
     for ax, (sp, _disp) in zip(axes[0], sp_order, strict=True):
         for col_key, label, color in REGIONS:
-            ys = [float(lookup[(sp, p)][col_key]) for p in periods if (sp, p) in lookup]
+            ys = [float(lookup[(sp, n)][col_key]) for n in sizes if (sp, n) in lookup]
             if ys:
                 ax.plot(
                     xs[: len(ys)],
@@ -150,13 +144,13 @@ def plot_component(
                     label=label,
                 )
         ax.set_xticks(xs)
-        ax.set_xticklabels([f"{p:g}" for p in periods], fontsize=7.5)
-        ax.set_xlabel("Period (bp)", fontsize=8.5)
+        ax.set_xticklabels([str(n) for n in sizes], fontsize=7.5)
+        ax.set_xlabel("Wavelet size (bp)", fontsize=8.5)
         ax.tick_params(labelsize=8)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
 
-    axes[0, 0].set_ylabel("Mean Haar energy", fontsize=9)
+    axes[0, 0].set_ylabel("Mean wavelet energy", fontsize=9)
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(
         handles,
@@ -168,7 +162,7 @@ def plot_component(
         fontsize=8.5,
     )
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.93))
-    save_fig(fig, out_path.with_name(f"{out_path.stem}_{component}{out_path.suffix}"))
+    save_fig(fig, out_path)
 
 
 def main() -> None:
@@ -182,23 +176,24 @@ def main() -> None:
     )
     p.add_argument("--from-csv", action="store_true")
     p.add_argument(
-        "--components",
-        nargs="+",
-        choices=DEFAULT_COMPONENTS,
-        default=list(DEFAULT_COMPONENTS),
+        "-w", "--sizes", default=",".join(map(str, haar.DEFAULT_WAVELET_SIZES))
     )
-    p.add_argument("--periods", nargs="+", type=float, default=list(DEFAULT_PERIODS))
+    p.add_argument(
+        "-m", "--mapping", choices=("ortho", "MK", "WS", "RY"), default="ortho"
+    )
     args = p.parse_args()
 
     if args.from_csv and args.csv.is_file():
         rows = load_csv(args.csv)
     else:
-        specs = [(c, per) for c in args.components for per in args.periods]
-        rows = quantify_all(args.data_dir, specs, SPECIES)
+        rows = quantify_all(
+            args.data_dir,
+            haar.parse_sizes(args.sizes),
+            haar.normalize_mapping(args.mapping),
+            SPECIES,
+        )
         save_csv(rows, args.csv)
-
-    for comp in args.components:
-        plot_component(rows, comp, args.out)
+    plot_energy(rows, args.out)
 
 
 if __name__ == "__main__":

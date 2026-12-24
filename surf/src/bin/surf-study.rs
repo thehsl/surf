@@ -6,10 +6,10 @@ use surf::seq::{StrandSeqs, read_fasta};
 use surf::splice::{predict_self, run_study};
 
 fn main() -> ExitCode {
-    let (gff3_path, fasta_path, output, study) = match parse_cli(
+    let cli = match parse_cli(
         "-s",
         "--study",
-        "usage: surf-study <input.gff3> <input.fasta> [-o <out> | -s]",
+        "usage: surf-study <input.gff3> <input.fasta> [-o <out> | -s] [-w <n[,n,...]>] [-m <MK|WS|RY|ortho>]",
     ) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -17,23 +17,25 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if study && output.is_some() {
+    if cli.flag && cli.output.is_some() {
         eprintln!("error: cannot combine -s/--study with -o/--output");
         return ExitCode::from(2);
     }
     let result = (|| -> Result<(), String> {
-        let genome = read_fasta(&fasta_path)?;
+        let genome = read_fasta(&cli.fasta)?;
         let strand_seqs = StrandSeqs::new(&genome);
-        let ds = parse_gff3(&gff3_path)?;
+        let ds = parse_gff3(&cli.gff3)?;
         if let Some(tr) = ds.txs.iter().find(|tr| !genome.contains_key(&tr.seqid)) {
             return Err(format!("seqid '{}' is absent from FASTA", tr.seqid));
         }
-        if study {
-            println!("{}", run_study(&ds.txs, &strand_seqs));
+        if cli.flag {
+            println!("{}", run_study(&ds.txs, &strand_seqs, &cli.wavelet));
             Ok(())
         } else {
-            let out = output.unwrap_or_else(|| default_output(&gff3_path, ".study.bed"));
-            write_bed(&out, &predict_self(&ds.txs, &strand_seqs))
+            let out = cli
+                .output
+                .unwrap_or_else(|| default_output(&cli.gff3, ".study.bed"));
+            write_bed(&out, &predict_self(&ds.txs, &strand_seqs, &cli.wavelet))
         }
     })();
     if let Err(err) = result {

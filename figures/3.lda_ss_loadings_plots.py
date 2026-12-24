@@ -13,24 +13,35 @@ from _plot import SPECIES_4, save_fig
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.preprocessing import StandardScaler
 
-KERNEL_NAMES: tuple[str, ...] = ("approx", "detail")
-KERNEL_LABELS: dict[str, str] = {"approx": "Approx", "detail": "Detail"}
+ORTHO_AXES: tuple[str, ...] = ("A-T", "C-G", "AT-CG")
+PHASE_AXES: tuple[str, ...] = ("Re", "Im")
 
 
 def compute_loading_rows(
     datasets: Sequence[tuple[str, str, str, str, str]],
+    sizes: Sequence[int],
+    mapping: haar.ComplexMapping | None,
     fit_samples: int = 2000,
     seed: int = 0,
 ) -> list[dict[str, str | float]]:
-    specs = haar.ortho_haar_specs()
-    scales = np.asarray(specs.scales, dtype=np.int64)
-    kernels = np.asarray(specs.kernels, dtype=object)
-    half_widths = specs.half_widths
+    axis_names = PHASE_AXES if mapping is not None else ORTHO_AXES
+    stride = 2 if mapping is not None else 6
+    scale_idx = np.repeat(np.asarray(sizes, dtype=np.int64), stride)
+    axis_idx = np.tile(
+        np.arange(2) if mapping is not None else np.repeat(np.arange(3), 2),
+        len(sizes),
+    )
     rows: list[dict[str, str | float]] = []
 
     for key, code, fasta, gff, _color in datasets:
         split = haar.load_ss_4class(
-            fasta, gff, fit_samples=fit_samples, eval_samples=0, seed=seed
+            fasta,
+            gff,
+            fit_samples=fit_samples,
+            eval_samples=0,
+            seed=seed,
+            sizes=sizes,
+            mapping=mapping,
         )
         x_fit, y_fit = split.x_fit, split.y_fit
         x_fit_s = StandardScaler().fit_transform(x_fit)
@@ -46,29 +57,29 @@ def compute_loading_rows(
             z_norm = (z_col - float(np.mean(z_col))) / max(float(np.std(z_col)), 1e-12)
             corr = (x_fit_s.T @ z_norm) / float(len(z_col))
             w2 = corr**2
-            w2 /= float(np.sum(w2))
+            w2 /= max(float(np.sum(w2)), 1e-12)
             ld_label = f"LD{ld_idx + 1}"
-            for h in half_widths:
+            for n in sizes:
                 rows.append(
                     {
                         "species": key,
                         "code": code,
                         "pc": ld_label,
-                        "group": "scale",
-                        "category": str(h),
-                        "weight": float(w2[scales == h].sum()),
+                        "group": "size",
+                        "category": str(n),
+                        "weight": float(w2[scale_idx == n].sum()),
                         "evr": float(evr[ld_idx]),
                     }
                 )
-            for kname in KERNEL_NAMES:
+            for ai, aname in enumerate(axis_names):
                 rows.append(
                     {
                         "species": key,
                         "code": code,
                         "pc": ld_label,
-                        "group": "kernel",
-                        "category": kname,
-                        "weight": float(w2[kernels == kname].sum()),
+                        "group": "axis",
+                        "category": aname,
+                        "weight": float(w2[axis_idx == ai].sum()),
                         "evr": float(evr[ld_idx]),
                     }
                 )
@@ -78,31 +89,26 @@ def compute_loading_rows(
 def plot_loadings(
     rows: Sequence[dict[str, str | float]],
     datasets: Sequence[tuple[str, str, str, str, str]],
+    sizes: Sequence[int],
+    mapping: haar.ComplexMapping | None,
     out_path: Path,
 ) -> None:
-    half_widths = haar.ortho_haar_specs().half_widths
+    axis_names = PHASE_AXES if mapping is not None else ORTHO_AXES
     lookup = {
         (str(r["species"]), str(r["pc"]), str(r["group"]), str(r["category"])): float(
             r["weight"]
         )
         for r in rows
     }
-    scale_cats = [str(h) for h in half_widths]
+    size_cats = [str(n) for n in sizes]
     fig, axes = plt.subplots(
         2, 2, figsize=(7.6, 5.2), gridspec_kw={"width_ratios": [2.2, 1.0]}
     )
     bar_w = 0.8 / max(1, len(datasets))
 
     for row_idx, pc in enumerate(("LD1", "LD2")):
-        for col_idx, (grp, cats, xlabels) in enumerate(
-            (
-                ("scale", scale_cats, [str(h) for h in half_widths]),
-                (
-                    "kernel",
-                    list(KERNEL_NAMES),
-                    [KERNEL_LABELS[k] for k in KERNEL_NAMES],
-                ),
-            )
+        for col_idx, (grp, cats) in enumerate(
+            (("size", size_cats), ("axis", list(axis_names)))
         ):
             ax = axes[row_idx, col_idx]
             xs = np.arange(len(cats), dtype=float)
@@ -118,10 +124,10 @@ def plot_loadings(
                     label=code if row_idx == 0 and col_idx == 0 else None,
                 )
             ax.set_xticks(xs)
-            ax.set_xticklabels(xlabels, fontsize=8.5)
+            ax.set_xticklabels(cats, fontsize=8.5)
             ax.set_ylabel(f"{pc} weight (%)" if col_idx == 0 else "", fontsize=8.5)
             ax.set_xlabel(
-                "Haar half-width (bp)" if row_idx == 1 and col_idx == 0 else "",
+                "Wavelet size (bp)" if row_idx == 1 and col_idx == 0 else "",
                 fontsize=8.5,
             )
             ax.tick_params(labelsize=8)
@@ -150,8 +156,18 @@ def main() -> None:
     p.add_argument("--csv", type=Path, default=None)
     p.add_argument("--fit-samples", type=int, default=2000)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "-w", "--sizes", default=",".join(map(str, haar.DEFAULT_WAVELET_SIZES))
+    )
+    p.add_argument(
+        "-m", "--mapping", choices=("ortho", "MK", "WS", "RY"), default="ortho"
+    )
     args = p.parse_args()
-    rows = compute_loading_rows(SPECIES_4, fit_samples=args.fit_samples, seed=args.seed)
+    sizes = haar.parse_sizes(args.sizes)
+    mapping = haar.normalize_mapping(args.mapping)
+    rows = compute_loading_rows(
+        SPECIES_4, sizes, mapping, fit_samples=args.fit_samples, seed=args.seed
+    )
     if args.csv is not None:
         args.csv.parent.mkdir(parents=True, exist_ok=True)
         with args.csv.open("w", encoding="utf-8", newline="") as handle:
@@ -169,7 +185,7 @@ def main() -> None:
             )
             writer.writeheader()
             writer.writerows(rows)
-    plot_loadings(rows, SPECIES_4, args.out)
+    plot_loadings(rows, SPECIES_4, sizes, mapping, args.out)
 
 
 if __name__ == "__main__":

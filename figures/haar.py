@@ -15,50 +15,35 @@ import numpy as np
 from numpy.typing import NDArray
 
 PathInput: TypeAlias = str | PathLike[str]
-Component: TypeAlias = Literal["approx", "detail"]
+ComplexMapping: TypeAlias = Literal["MK", "WS", "RY"]
+MappingOpt: TypeAlias = Literal["ortho", "MK", "WS", "RY"]
 Interval: TypeAlias = tuple[int, int, int, int]
 
+DEFAULT_WAVELET_SIZES: tuple[int, ...] = (2, 3, 4, 8, 16, 32, 64, 128)
 LUT = np.full(256, 4, np.uint8)
 for _code, _val in zip(b"ACGTacgt", (0, 1, 2, 3, 0, 1, 2, 3), strict=True):
     LUT[_code] = _val
 COMPLEMENT = np.array([3, 2, 1, 0, 4], np.uint8)
 
-HAAR_HALF_WIDTHS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
-INDEP_MAPS: tuple[int, int, int] = (0, 2, 4)
-ORTHO_HAAR_OPS: tuple[tuple[int, int, int, int, float], ...] = (
-    (-64, 0, 0, 64, 1.0),
-    (-64, 0, 0, 64, -1.0),
-    (-64, -32, -32, 0, -1.0),
-    (-32, -16, -16, 0, -1.0),
-    (-16, -8, -8, 0, -1.0),
-    (-8, -4, -4, 0, -1.0),
-    (-4, -2, -2, 0, -1.0),
-    (-4, -3, -3, -2, -1.0),
-    (-2, -1, -1, 0, -1.0),
-    (0, 32, 32, 64, -1.0),
-    (0, 16, 16, 32, -1.0),
-    (0, 8, 8, 16, -1.0),
-    (0, 4, 4, 8, -1.0),
-    (0, 2, 2, 4, -1.0),
-    (0, 1, 1, 2, -1.0),
-    (2, 3, 3, 4, -1.0),
-)
-ROOTS = np.array([1.0, 1.0j, -1.0, -1.0j], np.complex128)
-MAPPINGS = np.array(
+COMPLEX_TABLES: dict[ComplexMapping, NDArray[np.complex128]] = {
+    "MK": np.array([1.0, -1.0, 1.0j, -1.0j, 0.0], dtype=np.complex128),
+    "WS": np.array([1.0, -1.0j, 1.0j, -1.0, 0.0], dtype=np.complex128),
+    "RY": np.array([1.0, 1.0j, -1.0, -1.0j, 0.0], dtype=np.complex128),
+}
+ORTHO_BASE = np.array(
     [
-        [ROOTS[0]] * 6,
-        [ROOTS[1], ROOTS[1], ROOTS[2], ROOTS[2], ROOTS[3], ROOTS[3]],
-        [ROOTS[2], ROOTS[3], ROOTS[1], ROOTS[3], ROOTS[1], ROOTS[2]],
-        [ROOTS[3], ROOTS[2], ROOTS[3], ROOTS[1], ROOTS[2], ROOTS[1]],
-        [0.0] * 6,
+        [1.0 / math.sqrt(2.0), 0.0, 0.5],
+        [0.0, 1.0 / math.sqrt(2.0), -0.5],
+        [0.0, -1.0 / math.sqrt(2.0), -0.5],
+        [-1.0 / math.sqrt(2.0), 0.0, 0.5],
+        [0.0, 0.0, 0.0],
     ],
-    dtype=np.complex128,
+    dtype=np.float64,
 )
-INV_SQRT2 = 1.0 / math.sqrt(2.0)
 
 
 @dataclass(frozen=True)
-class HaarConv:
+class WaveletConv:
     seq: str
     signal: NDArray[np.complex128]
     kernel: NDArray[np.complex128]
@@ -67,16 +52,9 @@ class HaarConv:
 
 
 @dataclass(frozen=True)
-class HaarSpecs:
-    scales: list[int]
-    kernels: list[Component]
-    half_widths: list[int]
-
-
-@dataclass(frozen=True)
 class RegionEnergy:
-    component: Component
-    period: float
+    size: int
+    mapping: MappingOpt
     genome_mean_energy: float
     exon_mean_energy: float
     intron_mean_energy: float
@@ -128,6 +106,22 @@ class RoiPlot:
     matching_exons: list[list[tuple[int, int]]]
 
 
+def parse_sizes(raw: str) -> tuple[int, ...]:
+    sizes = tuple(int(part.strip()) for part in raw.split(","))
+    if not sizes or any(n < 2 for n in sizes):
+        raise ValueError(f"Wavelet sizes must be integers >= 2: {raw}")
+    return sizes
+
+
+def normalize_mapping(mapping: str | None) -> ComplexMapping | None:
+    if mapping is None or mapping.lower() == "ortho":
+        return None
+    key = mapping.upper()
+    if key not in COMPLEX_TABLES:
+        raise ValueError(f"Unknown mapping: {mapping}")
+    return cast(ComplexMapping, key)
+
+
 def _open_text(path: PathInput) -> IO[str]:
     p = str(path)
     return cast(
@@ -136,34 +130,21 @@ def _open_text(path: PathInput) -> IO[str]:
     )
 
 
-def _is_approx(component: str) -> bool:
-    if component == "approx":
-        return True
-    if component == "detail":
-        return False
-    raise ValueError(f"Unknown component: {component}")
-
-
-def _map_table(mapping: int) -> NDArray[np.complex128]:
-    if mapping == 0:
-        z = MAPPINGS[:, 2]
-        return -z.imag + 1j * z.real
-    if mapping == 1:
-        return MAPPINGS[:, 0]
-    if mapping == 2:
-        return np.conj(MAPPINGS[:, 4])
-    return MAPPINGS[:, mapping % 6]
+def _map_table(mapping: ComplexMapping) -> NDArray[np.complex128]:
+    key = mapping.upper()
+    if key not in COMPLEX_TABLES:
+        raise ValueError(f"Unknown complex mapping: {mapping}")
+    return COMPLEX_TABLES[cast(ComplexMapping, key)]
 
 
 def _encode_dna(seq: str) -> tuple[str, NDArray[np.uint8]]:
     clean = seq.strip().upper()
     if not clean:
         raise ValueError("Sequence must be non-empty")
-    raw = clean.encode("ascii", errors="replace")
     for ch in clean:
         if ch not in "ACGTN":
             raise ValueError(f"Unsupported nucleotide character: {ch}")
-    return clean, LUT[np.frombuffer(raw, np.uint8)]
+    return clean, LUT[np.frombuffer(clean.encode("ascii"), np.uint8)]
 
 
 def _read_fasta(path: PathInput) -> dict[str, NDArray[np.uint8]]:
@@ -217,172 +198,157 @@ def _parse_attrs(text: str) -> dict[str, str]:
     return attrs
 
 
-def _complex_prefix(
-    codes: NDArray[np.uint8], table: NDArray[np.complex128]
+def map_signal(
+    seq: str, mapping: ComplexMapping = "MK"
+) -> tuple[str, NDArray[np.complex128]]:
+    clean, codes = _encode_dna(seq)
+    return clean, _map_table(mapping)[codes]
+
+
+def wavelet_kernel(n: int) -> NDArray[np.complex128]:
+    if n < 2:
+        raise ValueError("Wavelet length n must be >= 2")
+    half = n // 2
+    k = np.arange(-half, n - half, dtype=np.float64)
+    return np.exp(-1j * (2.0 * math.pi * k / n)) / math.sqrt(n)
+
+
+def wavelet_at(
+    codes: NDArray[np.uint8],
+    targets: int | Sequence[int] | NDArray[np.int64],
+    n: int,
+    mapping: ComplexMapping = "MK",
+    excise: bool = False,
 ) -> NDArray[np.complex128]:
-    out = np.empty(len(codes) + 1, dtype=np.complex128)
-    out[0] = 0.0
-    np.cumsum(table[codes], out=out[1:])
+    kernel = wavelet_kernel(n)
+    half = n // 2
+    k = np.arange(-half, n - half, dtype=np.int64)
+    offs = k + np.where(k >= 0, 2 if excise else 0, 0)
+    t = np.atleast_1d(np.asarray(targets, dtype=np.int64))
+    pos = t[:, None] + offs[None, :]
+    valid = (pos >= 0) & (pos < len(codes))
+    sig = _map_table(mapping)[codes[np.clip(pos, 0, max(len(codes) - 1, 0))]]
+    return (np.where(valid, sig, 0.0j) @ kernel).astype(np.complex128)
+
+
+def ortho_wavelet_at(
+    codes: NDArray[np.uint8],
+    targets: int | Sequence[int] | NDArray[np.int64],
+    n: int,
+    excise: bool = False,
+) -> NDArray[np.complex128]:
+    kernel = wavelet_kernel(n)
+    half = n // 2
+    k = np.arange(-half, n - half, dtype=np.int64)
+    offs = k + np.where(k >= 0, 2 if excise else 0, 0)
+    t = np.atleast_1d(np.asarray(targets, dtype=np.int64))
+    pos = t[:, None] + offs[None, :]
+    valid = (pos >= 0) & (pos < len(codes))
+    u = ORTHO_BASE[codes[np.clip(pos, 0, max(len(codes) - 1, 0))]]
+    u = np.where(valid[:, :, None], u, 0.0)
+    return np.einsum("tnk,n->tk", u, kernel).astype(np.complex128)
+
+
+def eval_wavelet_features(
+    codes: NDArray[np.uint8],
+    targets: Sequence[int] | NDArray[np.int64],
+    sizes: Sequence[int] = DEFAULT_WAVELET_SIZES,
+    mapping: ComplexMapping | None = None,
+    excise: bool = True,
+) -> NDArray[np.float32]:
+    t = np.asarray(targets, dtype=np.int64)
+    stride = 2 if mapping is not None else 6
+    if len(t) == 0:
+        return np.empty((0, len(sizes) * stride), dtype=np.float32)
+    out = np.empty((len(t), len(sizes) * stride), dtype=np.float32)
+    for si, n in enumerate(sizes):
+        if mapping is not None:
+            z = wavelet_at(codes, t, n, mapping=mapping, excise=excise)
+            out[:, si * 2] = z.real.astype(np.float32)
+            out[:, si * 2 + 1] = z.imag.astype(np.float32)
+        else:
+            z = ortho_wavelet_at(codes, t, n, excise=excise)
+            for c in range(3):
+                out[:, si * 6 + c * 2] = z[:, c].real.astype(np.float32)
+                out[:, si * 6 + c * 2 + 1] = z[:, c].imag.astype(np.float32)
     return out
 
 
-def _eval_dwt_at(
-    prefix: NDArray[np.complex128],
-    pos: NDArray[np.int64],
-    half_width: int,
-    is_approx: bool,
-) -> NDArray[np.complex128]:
-    n = len(prefix) - 1
-    h = max(half_width, 1)
-    q = max(h // 2, 1)
-    val = 1.0 / math.sqrt(4.0 * h)
-
-    def rsum(lo: NDArray[np.int64], hi: NDArray[np.int64]) -> NDArray[np.complex128]:
-        s = np.clip(lo, 0, n)
-        e = np.clip(hi, 0, n)
-        return np.where(e > s, prefix[e] - prefix[s], 0.0j)
-
-    if is_approx:
-        c_re = rsum(pos - h, pos + h)
-        c_im = rsum(pos - h + q, pos + h + q)
-    else:
-        c_re = rsum(pos - h, pos) - rsum(pos, pos + h)
-        c_im = rsum(pos - h + q, pos + q) - rsum(pos + q, pos + h + q)
-    return (c_re + 1j * c_im) * val
+def wavelet_convolve(
+    seq: str,
+    n: int,
+    mapping: ComplexMapping = "MK",
+    excise: bool = False,
+) -> WaveletConv:
+    clean, codes = _encode_dna(seq)
+    sig = _map_table(mapping)[codes]
+    kernel = wavelet_kernel(n)
+    conv = wavelet_at(codes, np.arange(len(codes), dtype=np.int64), n, mapping, excise)
+    energy = conv.real * conv.real + conv.imag * conv.imag
+    return WaveletConv(seq=clean, signal=sig, kernel=kernel, conv=conv, energy=energy)
 
 
-def _haar_dwt_scalogram(
+def _wavelet_scalogram(
     codes: NDArray[np.uint8],
-    half_widths: Sequence[int],
-    is_approx: bool,
+    sizes: Sequence[int],
     is_phase: bool,
-    mapping: int,
+    mapping: ComplexMapping,
 ) -> NDArray[np.float32]:
-    n = len(codes)
-    n_w = len(half_widths)
-    if n == 0 or n_w == 0:
-        return np.empty((n, n_w), dtype=np.float32)
-    prefix = _complex_prefix(codes, _map_table(mapping))
-    out = np.empty((n, n_w), dtype=np.float32)
-
-    def rsum(lo: NDArray[np.int64], hi: NDArray[np.int64]) -> NDArray[np.complex128]:
-        s = np.clip(lo, 0, n)
-        e = np.clip(hi, 0, n)
-        return np.where(e > s, prefix[e] - prefix[s], 0.0j)
-
-    for j, hw in enumerate(half_widths):
-        h = max(hw, 1)
-        s = 2 * h
-        q = max(h // 2, 1)
-        val = 1.0 / math.sqrt(s)
-        base = np.arange(math.ceil(n / s), dtype=np.int64) * s
-        if is_approx:
-            ca = rsum(base, base + s) * val
-            cb = rsum(base + q, base + q + s) * val
-        else:
-            ca = (rsum(base, base + h) - rsum(base + h, base + s)) * val
-            cb = (rsum(base + q, base + q + h) - rsum(base + q + h, base + q + s)) * val
-        w = (ca + 1j * cb) * INV_SQRT2
+    n_pos = len(codes)
+    n_s = len(sizes)
+    if n_pos == 0 or n_s == 0:
+        return np.empty((n_pos, n_s), dtype=np.float32)
+    sig = _map_table(mapping)[codes]
+    out = np.empty((n_pos, n_s), dtype=np.float32)
+    for j, n in enumerate(sizes):
+        k = wavelet_kernel(n)
+        n_blk = math.ceil(n_pos / n)
+        padded = np.zeros(n_blk * n, dtype=np.complex128)
+        padded[:n_pos] = sig
+        w = padded.reshape(n_blk, n) @ k
         energy = w.real * w.real + w.imag * w.imag
         vals = (
             np.where(energy > 1e-12, np.arctan2(w.imag, w.real), np.nan)
             if is_phase
             else energy
         )
-        out[:, j] = np.repeat(vals, s)[:n].astype(np.float32)
+        out[:, j] = np.repeat(vals, n)[:n_pos].astype(np.float32)
     return out
 
 
-def map_signal(seq: str, mapping: int = 0) -> tuple[str, NDArray[np.complex128]]:
-    clean, codes = _encode_dna(seq)
-    return clean, _map_table(mapping)[codes]
-
-
-def haar_kernel(
-    half_width: int, component: Component = "detail"
-) -> NDArray[np.complex128]:
-    approx = _is_approx(component)
-    h = max(half_width, 1)
-    q = max(h // 2, 1)
-    r = h + q - 1
-    val = 1.0 / math.sqrt(4.0 * h)
-    t = np.arange(-r, r + 1, dtype=np.int64)
-    if approx:
-        re = np.where((t >= -h) & (t < h), val, 0.0)
-        im = np.where((t >= -h + q) & (t < h + q), val, 0.0)
-    else:
-        re = np.where((t >= -h) & (t < 0), val, np.where((t >= 0) & (t < h), -val, 0.0))
-        im = np.where(
-            (t >= -h + q) & (t < q),
-            val,
-            np.where((t >= q) & (t < h + q), -val, 0.0),
-        )
-    return re + 1j * im
-
-
-def haar_convolve(
-    seq: str,
-    half_width: int,
-    component: Component = "detail",
-    mapping: int = 0,
-) -> HaarConv:
-    clean, sig = map_signal(seq, mapping)
-    kernel = haar_kernel(half_width, component)
-    r = len(kernel) // 2
-    conv = np.convolve(sig, kernel, mode="full")[r : r + len(sig)]
-    energy = conv.real * conv.real + conv.imag * conv.imag
-    return HaarConv(seq=clean, signal=sig, kernel=kernel, conv=conv, energy=energy)
-
-
-def ortho_haar_specs() -> HaarSpecs:
-    scales: list[int] = []
-    kernels: list[Component] = []
-    for a0, a1, b0, b1, sign in ORTHO_HAAR_OPS:
-        h = (a1 - a0 + b1 - b0) // 2
-        k: Component = "approx" if sign > 0 else "detail"
-        scales.extend((h, h, h))
-        kernels.extend((k, k, k))
-    return HaarSpecs(scales=scales, kernels=kernels, half_widths=list(HAAR_HALF_WIDTHS))
-
-
-def _base_csum(codes: NDArray[np.uint8]) -> NDArray[np.int32]:
-    out = np.zeros((len(codes) + 1, 4), dtype=np.int32)
-    for b in range(4):
-        np.cumsum(codes == b, out=out[1:, b])
-    return out
-
-
-def _eval_site_features_batch(
-    codes: NDArray[np.uint8],
-    dinuc_starts: NDArray[np.int64],
-    extra_half_width: int = 0,
-) -> NDArray[np.float32]:
-    ops = list(ORTHO_HAAR_OPS)
-    if extra_half_width > 0:
-        ew = int(extra_half_width)
-        ops.extend([(-ew, 0, 0, ew, 1.0), (-ew, 0, 0, ew, -1.0)])
-    n = len(codes)
-    csum = _base_csum(codes)
-    m0 = dinuc_starts
-    m1 = m0 + 2
-    out = np.empty((len(dinuc_starts), 3 * len(ops)), dtype=np.float32)
-
-    def rcounts(lo: int, hi: int) -> NDArray[np.float64]:
-        base = m0 if hi <= 0 else m1
-        s = np.clip(base + lo, 0, n)
-        e = np.clip(base + hi, 0, n)
-        return np.where((e > s)[:, None], csum[e] - csum[s], 0).astype(np.float64)
-
-    for oi, (a0, a1, b0, b1, sign) in enumerate(ops):
-        w = rcounts(a0, a1) + sign * rcounts(b0, b1)
-        norm = 1.0 / math.sqrt(a1 - a0 + b1 - b0)
-        b = oi * 3
-        out[:, b] = ((w[:, 0] - w[:, 3]) * INV_SQRT2 * norm).astype(np.float32)
-        out[:, b + 1] = ((w[:, 1] - w[:, 2]) * INV_SQRT2 * norm).astype(np.float32)
-        out[:, b + 2] = ((w[:, 0] - w[:, 1] - w[:, 2] + w[:, 3]) * 0.5 * norm).astype(
-            np.float32
-        )
-    return out
+def _chunk_wavelet_energy(
+    vals: NDArray[np.complex128] | NDArray[np.float64],
+    start: int,
+    end: int,
+    n: int,
+) -> NDArray[np.float64]:
+    total = vals.shape[0]
+    half = n // 2
+    lo = start - half
+    hi = end + (n - half)
+    cl = max(0, lo)
+    cr = min(total, hi)
+    seg_len = hi - lo
+    padded = (
+        np.zeros(seg_len, dtype=vals.dtype)
+        if vals.ndim == 1
+        else np.zeros((seg_len, vals.shape[1]), dtype=vals.dtype)
+    )
+    if cr > cl:
+        padded[cl - lo : cr - lo] = vals[cl:cr]
+    m = np.arange(seg_len, dtype=np.float64)
+    phase = np.exp(-1j * (2.0 * math.pi * m / n))
+    i = np.arange(end - start, dtype=np.int64)
+    back = np.exp(1j * (2.0 * math.pi * (i + half) / n)) / math.sqrt(n)
+    if vals.ndim == 1:
+        pref = np.zeros(seg_len + 1, dtype=np.complex128)
+        np.cumsum(padded * phase, out=pref[1:])
+        z = (pref[i + n] - pref[i]) * back
+        return z.real * z.real + z.imag * z.imag
+    pref = np.zeros((seg_len + 1, vals.shape[1]), dtype=np.complex128)
+    np.cumsum(padded * phase[:, None], axis=0, out=pref[1:])
+    z = (pref[i + n] - pref[i]) * back[:, None]
+    return np.sum(z.real * z.real + z.imag * z.imag, axis=1)
 
 
 def _is_rrna_attrs(ftype: str, attrs: dict[str, str]) -> bool:
@@ -522,19 +488,19 @@ def _build_region_mask(
 
 def region_energy(
     fasta: PathInput,
-    specs: Sequence[tuple[Component, float]],
+    sizes: Sequence[int] = DEFAULT_WAVELET_SIZES,
     gff: PathInput | None = None,
+    mapping: ComplexMapping | None = None,
 ) -> list[RegionEnergy]:
     genome = _read_fasta(fasta)
-    parsed = [(_is_approx(c), max(round(p * 0.5), 1)) for c, p in specs]
     exons_by_cs, introns_by_cs = _parse_region_gff(gff) if gff is not None else ({}, {})
     has_gff = gff is not None
-    table = _map_table(0)
-    sums = np.zeros((len(specs), 4), dtype=np.float64)
+    sums = np.zeros((len(sizes), 4), dtype=np.float64)
     counts = np.zeros(4, dtype=np.int64)
-    g_sums = np.zeros(len(specs), dtype=np.float64)
+    g_sums = np.zeros(len(sizes), dtype=np.float64)
     g_bp = 0
-    chunk = 1 << 20
+    chunk = 1 << 18
+    map_label: MappingOpt = "ortho" if mapping is None else mapping
 
     for name, codes in genome.items():
         if len(codes) == 0:
@@ -557,38 +523,30 @@ def region_energy(
             if region is not None:
                 for k in range(4):
                     counts[k] += int(np.count_nonzero(region == k + 1))
-            prefix = _complex_prefix(tx, table)
-            n = len(tx)
-            for start in range(0, n, chunk):
-                end = min(start + chunk, n)
-                idx = np.arange(start, end, dtype=np.int64)
-                valid_g = (tx[start:end] < 4) if count_g else None
+            vals = _map_table(mapping)[tx] if mapping is not None else ORTHO_BASE[tx]
+            n_bp = len(tx)
+            for start in range(0, n_bp, chunk):
+                end = min(start + chunk, n_bp)
                 reg = region[start:end] if region is not None else None
-                active = (
-                    (reg > 0) | valid_g
-                    if reg is not None and valid_g is not None
-                    else (reg > 0 if reg is not None else valid_g)
-                )
-                if active is None or not np.any(active):
+                vg = (tx[start:end] < 4) if count_g else None
+                if (reg is None or not np.any(reg > 0)) and (
+                    vg is None or not np.any(vg)
+                ):
                     continue
-                pos = idx[active]
-                reg_a = reg[active] if reg is not None else None
-                vg_a = valid_g[active] if valid_g is not None else None
-                for si, (approx, hw) in enumerate(parsed):
-                    z = _eval_dwt_at(prefix, pos, hw, approx)
-                    e = z.real * z.real + z.imag * z.imag
-                    if vg_a is not None:
-                        g_sums[si] += float(np.sum(e[vg_a]))
-                    if reg_a is not None:
+                for si, n in enumerate(sizes):
+                    e = _chunk_wavelet_energy(vals, start, end, n)
+                    if vg is not None:
+                        g_sums[si] += float(np.sum(e[vg]))
+                    if reg is not None:
                         for k in range(4):
-                            m = reg_a == k + 1
+                            m = reg == k + 1
                             if np.any(m):
                                 sums[si, k] += float(np.sum(e[m]))
 
     return [
         RegionEnergy(
-            component=comp,
-            period=period,
+            size=n,
+            mapping=map_label,
             genome_mean_energy=float(g_sums[si] / g_bp) if g_bp else 0.0,
             exon_mean_energy=float(sums[si, 0] / counts[0]) if counts[0] else 0.0,
             intron_mean_energy=float(sums[si, 1] / counts[1]) if counts[1] else 0.0,
@@ -600,7 +558,7 @@ def region_energy(
             ss5_bp=int(counts[2]),
             ss3_bp=int(counts[3]),
         )
-        for si, (comp, period) in enumerate(specs)
+        for si, n in enumerate(sizes)
     ]
 
 
@@ -729,13 +687,40 @@ def _split_idx(
     return perm[:nf], perm[nf : nf + ne]
 
 
+def _extract_site_requests(
+    names: Sequence[str],
+    genome: dict[str, NDArray[np.uint8]],
+    reqs: list[tuple[int, int, int, int]],
+    sizes: Sequence[int],
+    mapping: ComplexMapping | None,
+) -> tuple[NDArray[np.float32], NDArray[np.int8]]:
+    dim = len(sizes) * (2 if mapping is not None else 6)
+    if not reqs:
+        return np.empty((0, dim), dtype=np.float32), np.empty(0, dtype=np.int8)
+    grouped: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
+    for cid, s, pos, lbl in reqs:
+        grouped[(cid, s)].append((pos, lbl))
+    xs: list[NDArray[np.float32]] = []
+    ys: list[NDArray[np.int8]] = []
+    for (cid, s), pts in sorted(grouped.items()):
+        fwd = genome[names[cid]]
+        tx = fwd if s == 0 else _revcomp(fwd)
+        arr = np.asarray([p for p, _ in pts], dtype=np.int64)
+        xs.append(
+            eval_wavelet_features(tx, arr, sizes=sizes, mapping=mapping, excise=True)
+        )
+        ys.append(np.asarray([lbl for _, lbl in pts], dtype=np.int8))
+    return np.vstack(xs), np.concatenate(ys)
+
+
 def load_ss_4class(
     fasta: PathInput,
     gff: PathInput,
     fit_samples: int = 2000,
     eval_samples: int = 0,
     seed: int = 0,
-    extra_half_width: int = 0,
+    sizes: Sequence[int] = DEFAULT_WAVELET_SIZES,
+    mapping: ComplexMapping | None = None,
     shuffle_introns: bool = False,
 ) -> SplitData:
     genome = _read_fasta(fasta)
@@ -769,91 +754,44 @@ def load_ss_4class(
             (items[int(i)][0], items[int(i)][1], items[int(i)][2] - shift, cls_id)
             for i in ei
         )
-    dim = 3 * len(ORTHO_HAAR_OPS) + (6 if extra_half_width > 0 else 0)
-
-    def extract(
-        reqs: list[tuple[int, int, int, int]],
-    ) -> tuple[NDArray[np.float32], NDArray[np.int8]]:
-        if not reqs:
-            return np.empty((0, dim), dtype=np.float32), np.empty(0, dtype=np.int8)
-        grouped: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
-        for cid, s, pos, cls_id in reqs:
-            grouped[(cid, s)].append((pos, cls_id))
-        xs: list[NDArray[np.float32]] = []
-        ys: list[NDArray[np.int8]] = []
-        for (cid, s), pts in sorted(grouped.items()):
-            fwd = genome[names[cid]]
-            tx = fwd if s == 0 else _revcomp(fwd)
-            arr = np.asarray([p for p, _ in pts], dtype=np.int64)
-            xs.append(_eval_site_features_batch(tx, arr, extra_half_width))
-            ys.append(np.asarray([c for _, c in pts], dtype=np.int8))
-        return np.vstack(xs), np.concatenate(ys)
-
-    xf, yf = extract(fit_reqs)
-    xe, ye = extract(eval_reqs)
+    xf, yf = _extract_site_requests(names, genome, fit_reqs, sizes, mapping)
+    xe, ye = _extract_site_requests(names, genome, eval_reqs, sizes, mapping)
     return SplitData(x_fit=xf, y_fit=yf, x_eval=xe, y_eval=ye)
 
 
-def load_ss_binary_dwt(
+def load_ss_binary(
     fasta: PathInput,
     gff: PathInput,
     fit_samples: int = 5000,
     eval_samples: int = 5000,
     seed: int = 0,
-    paired_offsets: Sequence[int] = (0,),
+    sizes: Sequence[int] = DEFAULT_WAVELET_SIZES,
+    mapping: ComplexMapping | None = None,
 ) -> BinarySiteData:
     genome = _read_fasta(fasta)
     by_contig = _parse_cds_transcripts(gff)
     names = sorted(genome)
     dp, dn, ap, an = _collect_cds_sites(names, genome, by_contig)
-    offsets = list(paired_offsets) if paired_offsets else [0]
-    dim = len(HAAR_HALF_WIDTHS) * 2 * len(INDEP_MAPS) * 2 * len(offsets)
     rng = np.random.default_rng(seed)
 
-    def build_split(
-        pos: list[tuple[int, int, int]], neg: list[tuple[int, int, int]]
+    def build(
+        pos: list[tuple[int, int, int]],
+        neg: list[tuple[int, int, int]],
+        shift: int,
     ) -> SplitData:
         pf, pe = _split_idx(len(pos), fit_samples, eval_samples, rng)
         nf, ne = _split_idx(len(neg), fit_samples, eval_samples, rng)
-
-        def run(
-            pi: NDArray[np.int64], ni: NDArray[np.int64]
-        ) -> tuple[NDArray[np.float32], NDArray[np.int8]]:
-            reqs = [(pos[int(i)][0], pos[int(i)][1], pos[int(i)][2], 1) for i in pi] + [
-                (neg[int(i)][0], neg[int(i)][1], neg[int(i)][2], 0) for i in ni
-            ]
-            if not reqs:
-                return np.empty((0, dim), dtype=np.float32), np.empty(0, dtype=np.int8)
-            grouped: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
-            for cid, s, c, lbl in reqs:
-                grouped[(cid, s)].append((c, lbl))
-            xs: list[NDArray[np.float32]] = []
-            ys: list[NDArray[np.int8]] = []
-            for (cid, s), pts in sorted(grouped.items()):
-                fwd = genome[names[cid]]
-                tx = fwd if s == 0 else _revcomp(fwd)
-                prefs = [_complex_prefix(tx, MAPPINGS[:, col]) for col in INDEP_MAPS]
-                centers = np.asarray([c for c, _ in pts], dtype=np.int64)
-                x = np.empty((len(pts), dim), dtype=np.float32)
-                ci = 0
-                for off in offsets:
-                    positions = centers + off
-                    for hw in HAAR_HALF_WIDTHS:
-                        for approx in (False, True):
-                            for pref in prefs:
-                                z = _eval_dwt_at(pref, positions, hw, approx)
-                                x[:, ci] = z.real.astype(np.float32)
-                                x[:, ci + 1] = z.imag.astype(np.float32)
-                                ci += 2
-                xs.append(x)
-                ys.append(np.asarray([lbl for _, lbl in pts], dtype=np.int8))
-            return np.vstack(xs), np.concatenate(ys)
-
-        xf, yf = run(pf, nf)
-        xe, ye = run(pe, ne)
+        fit_reqs = [
+            (pos[int(i)][0], pos[int(i)][1], pos[int(i)][2] - shift, 1) for i in pf
+        ] + [(neg[int(i)][0], neg[int(i)][1], neg[int(i)][2] - shift, 0) for i in nf]
+        eval_reqs = [
+            (pos[int(i)][0], pos[int(i)][1], pos[int(i)][2] - shift, 1) for i in pe
+        ] + [(neg[int(i)][0], neg[int(i)][1], neg[int(i)][2] - shift, 0) for i in ne]
+        xf, yf = _extract_site_requests(names, genome, fit_reqs, sizes, mapping)
+        xe, ye = _extract_site_requests(names, genome, eval_reqs, sizes, mapping)
         return SplitData(x_fit=xf, y_fit=yf, x_eval=xe, y_eval=ye)
 
-    return BinarySiteData(donor=build_split(dp, dn), acceptor=build_split(ap, an))
+    return BinarySiteData(donor=build(dp, dn, 0), acceptor=build(ap, an, 1))
 
 
 def _sort_intervals(intervals: list[Interval]) -> list[Interval]:
@@ -1306,11 +1244,11 @@ def stacked_plots(
     fasta: PathInput,
     plots: Sequence[str],
     components: Sequence[str],
-    periods: Sequence[float],
+    sizes: Sequence[int] = DEFAULT_WAVELET_SIZES,
     gff: PathInput | None = None,
     representative_models: PathInput | None = None,
     regions: Sequence[str] = (),
-    mapping: int = 0,
+    mapping: ComplexMapping = "MK",
     rows: int = 1500,
     radius: int = 300,
     seed: int = 42,
@@ -1345,8 +1283,7 @@ def stacked_plots(
     region_ivs = (
         _parse_region_specs(regions, name_to_id, lens) if "regions" in plots else None
     )
-    hws = [max(round(p * 0.5), 1) for p in periods]
-    n_w = len(hws)
+    n_w = len(sizes)
 
     groups = (
         ("original", [p for p in plots if not p.endswith(("-mutated", "-shuffled"))]),
@@ -1389,15 +1326,13 @@ def stacked_plots(
             codes_cur = codes_orig
 
         for component in components:
-            is_approx = component.startswith("approx")
-            is_phase = component.endswith("phase")
+            is_phase = component == "phase"
             plus_mats = [
-                _haar_dwt_scalogram(c, hws, is_approx, is_phase, mapping)
-                for c in codes_cur
+                _wavelet_scalogram(c, sizes, is_phase, mapping) for c in codes_cur
             ]
             minus_mats = (
                 [
-                    _haar_dwt_scalogram(_revcomp(c), hws, is_approx, True, mapping)
+                    _wavelet_scalogram(_revcomp(c), sizes, True, mapping)
                     for c in codes_cur
                 ]
                 if is_phase

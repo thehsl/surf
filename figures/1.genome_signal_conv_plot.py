@@ -17,12 +17,12 @@ WAVELET_COLOR = "#1f2937"
 def build_step_curve(
     x_center: float, kernel: np.ndarray, half_span: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    radius = len(kernel) // 2
+    half = len(kernel) // 2
     xs, ys, zs = [-half_span], [0.0], [0.0]
-    for u in range(-radius, radius + 1):
-        kv = kernel[radius - u]
-        x0 = max(-half_span, x_center + u - 0.5)
-        x1 = min(half_span, x_center + u + 0.5)
+    for k in range(-half, len(kernel) - half):
+        kv = kernel[k + half]
+        x0 = max(-half_span, x_center + k - 0.5)
+        x1 = min(half_span, x_center + k + 0.5)
         if x1 <= x0:
             continue
         xs.extend([x0, x0, x1])
@@ -37,13 +37,13 @@ def build_step_curve(
 def plot_genome_signal_conv(
     seq: str,
     out_path: Path,
-    half_width: int = 2,
-    component: str = "detail",
+    size: int = 4,
+    mapping: haar.ComplexMapping = "MK",
     center_idx: int | None = None,
     elev: float = 20.0,
     azim: float = -65.0,
 ) -> None:
-    res = haar.haar_convolve(seq, half_width, component=component, mapping=0)
+    res = haar.wavelet_convolve(seq, size, mapping=mapping)
     clean, sig, kernel, energy = res.seq, res.signal, res.kernel, res.energy
     n = len(clean)
     x = np.arange(n, dtype=float) - (n - 1) / 2.0
@@ -56,18 +56,18 @@ def plot_genome_signal_conv(
     draw_genome_ribbon(ax3d, clean, sig, x, half_span)
 
     x_center = float(x[c_idx])
-    radius = len(kernel) // 2
+    half = len(kernel) // 2
     sx, sy, sz = build_step_curve(x_center, kernel, half_span)
     ax3d.plot(sx, sy, sz, color=WAVELET_COLOR, lw=2.0, zorder=10)
 
     taps = [
         (
             float(x[i]),
-            float(kernel[radius - (i - c_idx)].real),
-            float(kernel[radius - (i - c_idx)].imag),
+            float(kernel[half + (i - c_idx)].real),
+            float(kernel[half + (i - c_idx)].imag),
         )
         for i in range(n)
-        if -radius <= i - c_idx <= radius
+        if -half <= i - c_idx < len(kernel) - half
     ]
     if taps:
         tx, ty, tz = zip(*taps, strict=True)
@@ -81,7 +81,7 @@ def plot_genome_signal_conv(
             markersize=3.2,
             zorder=11,
         )
-    kc = kernel[radius]
+    kc = kernel[half]
     ax3d.plot(
         [x_center],
         [float(kc.real)],
@@ -123,8 +123,8 @@ def plot_genome_signal_conv(
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--seq", default="ACGTACCGGTTAGCTA")
-    p.add_argument("--half-width", type=int, default=2)
-    p.add_argument("--component", choices=("detail", "approx"), default="detail")
+    p.add_argument("-w", "--size", type=int, default=4)
+    p.add_argument("-m", "--mapping", choices=("MK", "WS", "RY"), default="MK")
     p.add_argument("--center", type=int, default=None)
     p.add_argument(
         "-o", "--out", type=Path, default=Path("plots/figure1/genome_signal_conv.svg")
@@ -135,8 +135,8 @@ def main() -> None:
     plot_genome_signal_conv(
         args.seq,
         args.out,
-        half_width=args.half_width,
-        component=args.component,
+        size=args.size,
+        mapping=args.mapping,
         center_idx=args.center,
         elev=args.elev,
         azim=args.azim,
