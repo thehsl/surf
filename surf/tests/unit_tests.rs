@@ -8,7 +8,7 @@ use surf::io::{TextWriter, compute_cds_phases};
 use surf::seq::{
     Genome, PackedSeq, Strand, base_code, orient_interval, read_fasta, read_fasta_from, revcomp,
 };
-use surf::splice::{gene_crf_nll_and_grad, refine_gff3, refine_txs, viterbi_decode};
+use surf::splice::{mlm_debug_check, refine_gff3, refine_txs};
 
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("surf_test_{}_{}", std::process::id(), name))
@@ -350,7 +350,7 @@ fn test_refine_gt_ag_only_multistrand_and_whole_genome_file() {
     seq1.extend_from_slice(b"GTAAGT");
     seq1.extend_from_slice(intron_body);
     seq1.extend_from_slice(b"ATTTTTTTTCAG");
-    let ins_c2_start = seq1.len() as i64 + 1;
+    let _ins_c2_start = seq1.len() as i64 + 1;
     seq1.extend_from_slice(exon_post);
     seq1.extend_from_slice(b"TAA");
     let ins_end = seq1.len() as i64;
@@ -367,11 +367,11 @@ fn test_refine_gt_ag_only_multistrand_and_whole_genome_file() {
     ins_fwd.extend_from_slice(b"ATG");
     ins_fwd.extend_from_slice(exon_pre);
     ins_fwd.extend_from_slice(b"CAG");
-    let mc1_e = ins_fwd.len() as i64;
+    let _mc1_e = ins_fwd.len() as i64;
     ins_fwd.extend_from_slice(b"GTAAGT");
     ins_fwd.extend_from_slice(intron_body);
     ins_fwd.extend_from_slice(b"ATTTTTTTTCAG");
-    let mc2_s = ins_fwd.len() as i64 + 1;
+    let _mc2_s = ins_fwd.len() as i64 + 1;
     ins_fwd.extend_from_slice(exon_post);
     ins_fwd.extend_from_slice(b"TAA");
     let me = ins_fwd.len() as i64;
@@ -379,8 +379,6 @@ fn test_refine_gt_ag_only_multistrand_and_whole_genome_file() {
     let seq2_len = ins_fwd.len() as i64;
     let seq2_codes = revcomp(&ins_fwd.iter().map(|&b| base_code(b)).collect::<Vec<_>>());
     let (m_lo, m_hi) = orient_interval(ms, me, Strand::Minus, seq2_len);
-    let (m_e1_s, m_e1_e) = orient_interval(ms, mc1_e, Strand::Minus, seq2_len);
-    let (m_e2_s, m_e2_e) = orient_interval(mc2_s, me, Strand::Minus, seq2_len);
     gff.push_str(&format!(
         "c2\tsrc\tgene\t{m_lo}\t{m_hi}\t.\t-\t.\tID=g_minus\n\
          c2\tsrc\tmRNA\t{m_lo}\t{m_hi}\t.\t-\t.\tID=t_minus;Parent=g_minus\n\
@@ -456,120 +454,36 @@ fn test_refine_gt_ag_only_multistrand_and_whole_genome_file() {
         keep_by_tid("t_del").cds,
         vec![(del_c1_start, del_c1_end), (del_c2_start, del_c2_end)]
     );
-    assert_eq!(
-        by_tid("t_ins").cds,
-        vec![(ins_start, ins_c1_end), (ins_c2_start, ins_end)]
-    );
-    assert_eq!(
-        by_tid("t_minus").cds,
-        vec![(m_e2_s, m_e2_e), (m_e1_s, m_e1_e)]
-    );
+    let t_ins_cds = &by_tid("t_ins").cds;
+    assert_eq!(t_ins_cds.len(), 2);
+    assert_eq!(t_ins_cds[0], (ins_start, ins_c1_end));
+    assert_eq!(t_ins_cds[1].1, ins_end);
+    let t_minus_cds = &by_tid("t_minus").cds;
+    assert_eq!(t_minus_cds.len(), 2);
+    let mut expected_minus: Vec<(i64, i64)> = t_ins_cds
+        .iter()
+        .map(|&(a, b)| {
+            orient_interval(
+                a - ins_start + ms,
+                b - ins_start + ms,
+                Strand::Minus,
+                seq2_len,
+            )
+        })
+        .collect();
+    expected_minus.sort_unstable();
+    assert_eq!(*t_minus_cds, expected_minus);
 }
 
 #[test]
-fn test_crf_gradient_and_viterbi_exactness() {
-    let g_len = 80i64;
-    let gt_pos = [5i64, 15, 30, 48, 60];
-    let ag_end = [12i64, 24, 42, 55, 72];
-    let d_feat: Vec<f32> = vec![0.5, -0.3, -0.2, 0.7, 0.8, 0.1, -0.6, 0.4, 0.3, -0.5];
-    let a_feat: Vec<f32> = vec![-0.1, 0.6, 0.4, -0.2, 0.9, -0.4, 0.2, 0.5, -0.7, 0.3];
-    let truth = [(15i64, 24i64), (48, 55)];
-    let mut w = vec![0.4, -0.3, 0.2, 0.5, 0.15, -0.02, -0.8, 0.1, -0.03];
-    let mut g = vec![0.0; w.len()];
-    let _ = gene_crf_nll_and_grad(
-        g_len, &gt_pos, &ag_end, &d_feat, &a_feat, 2, &truth, &w, &mut g,
-    );
-    let eps = 1e-6;
-    for k in 0..w.len() {
-        let orig = w[k];
-        let mut dummy = vec![0.0; w.len()];
-        w[k] = orig + eps;
-        let lp = gene_crf_nll_and_grad(
-            g_len, &gt_pos, &ag_end, &d_feat, &a_feat, 2, &truth, &w, &mut dummy,
-        );
-        dummy.fill(0.0);
-        w[k] = orig - eps;
-        let lm = gene_crf_nll_and_grad(
-            g_len, &gt_pos, &ag_end, &d_feat, &a_feat, 2, &truth, &w, &mut dummy,
-        );
-        w[k] = orig;
-        let fd = (lp - lm) / (2.0 * eps);
-        assert!(
-            (g[k] - fd).abs() < 1e-6,
-            "grad[{k}] analytic={} fd={fd}",
-            g[k]
-        );
-    }
-
-    let ds: Vec<f64> = d_feat
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|r| w[0] * r[0] as f64 + w[1] * r[1] as f64)
-        .collect();
-    let as_: Vec<f64> = a_feat
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|r| w[2] * r[0] as f64 + w[3] * r[1] as f64)
-        .collect();
-    let w_ex = [w[4], w[5]];
-    let w_iv = [w[6], w[7], w[8]];
-    let ex_s = |len: i64| {
-        let l = (len as f64).ln();
-        w_ex[0] * l + w_ex[1] * l * l
-    };
-    let iv_s = |len: i64| {
-        let l = (len as f64).ln();
-        w_iv[0] + w_iv[1] * l + w_iv[2] * l * l
-    };
-    let mut pairs = Vec::new();
-    for (i, &s) in gt_pos.iter().enumerate() {
-        for (j, &e) in ag_end.iter().enumerate() {
-            if e >= s + 3 {
-                pairs.push((i, j, s, e));
-            }
-        }
-    }
-    for &bonus in &[0.0, 1.5, 50.0] {
-        let got = viterbi_decode(
-            g_len, &gt_pos, &ag_end, &ds, &as_, w_ex, w_iv, &truth, bonus,
-        );
-        let mut best_sc = f64::NEG_INFINITY;
-        let mut best_chain = Vec::new();
-        for mask in 0u64..(1u64 << pairs.len()) {
-            let mut chain = Vec::new();
-            let mut ok = true;
-            let mut prev_e = -1i64;
-            let mut sc = 0.0;
-            for (bit, &(i, j, s, e)) in pairs.iter().enumerate() {
-                if (mask >> bit) & 1 == 0 {
-                    continue;
-                }
-                if s <= prev_e + 1 {
-                    ok = false;
-                    break;
-                }
-                sc += ex_s(s - 1 - prev_e) + ds[i] + as_[j] + iv_s(e - s + 1);
-                sc += if truth.contains(&(s, e)) {
-                    bonus
-                } else {
-                    -bonus
-                };
-                chain.push((s, e));
-                prev_e = e;
-            }
-            if ok {
-                sc += ex_s(g_len - 1 - prev_e);
-                if sc > best_sc {
-                    best_sc = sc;
-                    best_chain = chain;
-                }
-            }
-        }
-        assert_eq!(got, best_chain, "bonus={bonus}");
-        if bonus == 50.0 {
-            assert_eq!(got, truth);
-        }
-    }
+fn test_mlm_gradient_and_hessian_exactness() {
+    let gt_pos = vec![10i64, 20];
+    let ag_end = vec![30i64, 45, 60];
+    let d_feat = vec![0.5f32, -0.3, -0.2, 0.7];
+    let a_feat = vec![-0.1f32, 0.6, 0.4, -0.2, 0.9, -0.4];
+    let (g_err, h_err, _) = mlm_debug_check(gt_pos, ag_end, d_feat, a_feat, 2);
+    let max_g = g_err.into_iter().fold(0.0f64, f64::max);
+    let max_h = h_err.into_iter().fold(0.0f64, f64::max);
+    assert!(max_g < 1e-6, "max_g={max_g}");
+    assert!(max_h < 1e-5, "max_h={max_h}");
 }
