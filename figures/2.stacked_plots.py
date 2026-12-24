@@ -11,11 +11,9 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+import haar
 import matplotlib.pyplot as plt
-import numpy as np
 from matplotlib.patches import Rectangle
-
-import surf
 
 plt.rcParams["svg.fonttype"] = "none"
 
@@ -56,16 +54,16 @@ PERIODS: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0)
 
 
 def render_abs(
-    item: dict,
+    item: haar.AbsPlot,
     widths: Sequence[float],
     radius: int,
     dpi: int,
     out_root: Path,
 ) -> None:
-    data = np.asarray(item["data"])
-    boundary = str(item["boundary"])
-    component = str(item["component"])
-    interval_count = int(item["interval_count"])
+    data = item.data
+    boundary = item.boundary
+    component = item.component
+    interval_count = item.interval_count
     extent = (-radius - 0.5, radius + 0.5, 0, interval_count)
     col_width = 5.2 if len(widths) == 1 else 4.1
     fig, axes = plt.subplots(
@@ -100,21 +98,23 @@ def render_abs(
         ax.set_xticks(
             (-radius, 0, radius), (f"-{radius}", "0", f"+{radius}"), fontsize=8
         )
-    out_dir = out_root / str(item["rel_dir"])
+    out_dir = out_root / item.rel_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_dir / f"{boundary}.png", dpi=dpi)
     plt.close(fig)
 
 
-def render_roi(item: dict, widths: Sequence[float], dpi: int, out_root: Path) -> None:
-    panel = np.asarray(item["panel"])
-    component = str(item["component"])
-    name = str(item["contig"])
-    start, end = int(item["start"]), int(item["end"])
-    strand = str(item["strand"])
-    up, down = int(item["upstream_flank"]), int(item["downstream_flank"])
-    body_end, view_span = int(item["body_end"]), int(item["view_span"])
-    matching_exons: list[list[tuple[int, int]]] = item["matching_exons"]
+def render_roi(
+    item: haar.RoiPlot, widths: Sequence[float], dpi: int, out_root: Path
+) -> None:
+    panel = item.panel
+    component = item.component
+    name = item.contig
+    start, end = item.start, item.end
+    strand = item.strand
+    up, down = item.upstream_flank, item.downstream_flank
+    body_end, view_span = item.body_end, item.view_span
+    matching_exons = item.matching_exons
 
     if matching_exons:
         fig, (ax, gene_ax) = plt.subplots(
@@ -189,7 +189,7 @@ def render_roi(item: dict, widths: Sequence[float], dpi: int, out_root: Path) ->
         lbl.set_horizontalalignment(align)
     bottom.tick_params(axis="x", labelsize=8, pad=6)
 
-    out_dir = out_root / str(item["rel_dir"])
+    out_dir = out_root / item.rel_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     sname = "plus" if strand == "+" else "minus"
     fig.savefig(out_dir / f"{name}_{start:06d}_{end:06d}_{sname}.png", dpi=dpi)
@@ -231,15 +231,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         if "all" in args.plots
         else [name for name in PLOT_NAMES if name in args.plots]
     )
-    abs_items, roi_items = surf.stacked_plots(
-        str(args.fasta),
+    abs_items, roi_items = haar.stacked_plots(
+        args.fasta,
         selected,
         list(args.components),
         list(args.periods),
-        gff=str(args.gff) if args.gff else None,
-        representative_models=str(args.representative_models)
-        if args.representative_models
-        else None,
+        gff=args.gff,
+        representative_models=args.representative_models,
         regions=list(args.regions),
         mapping=int(args.mapping),
         rows=args.rows,

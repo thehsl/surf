@@ -1,7 +1,5 @@
 use std::f64::consts::FRAC_1_SQRT_2;
-use std::ops::Add;
 
-pub const INDEP_MAPS: [usize; 3] = [0, 2, 4];
 pub const HAAR_HALF_WIDTH: i64 = 64;
 pub const ORTHO_HAAR_OPS: [(i64, i64, i64, i64, f64); 16] = [
     (-HAAR_HALF_WIDTH, 0, 0, HAAR_HALF_WIDTH, 1.0),
@@ -22,71 +20,6 @@ pub const ORTHO_HAAR_OPS: [(i64, i64, i64, i64, f64); 16] = [
     (2, 3, 3, 4, -1.0),
 ];
 pub const SITE_FEAT_DIM: usize = 3 * ORTHO_HAAR_OPS.len();
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Complex64 {
-    pub re: f64,
-    pub im: f64,
-}
-
-impl Complex64 {
-    pub const ZERO: Self = Self { re: 0.0, im: 0.0 };
-
-    #[inline]
-    pub const fn new(re: f64, im: f64) -> Self {
-        Self { re, im }
-    }
-
-    #[inline]
-    pub fn scale(self, s: f64) -> Self {
-        Self {
-            re: self.re * s,
-            im: self.im * s,
-        }
-    }
-}
-
-impl Add for Complex64 {
-    type Output = Self;
-
-    #[inline]
-    fn add(self, rhs: Self) -> Self {
-        Self {
-            re: self.re + rhs.re,
-            im: self.im + rhs.im,
-        }
-    }
-}
-
-pub const ROOTS: [Complex64; 4] = [
-    Complex64::new(1.0, 0.0),
-    Complex64::new(0.0, 1.0),
-    Complex64::new(-1.0, 0.0),
-    Complex64::new(0.0, -1.0),
-];
-
-pub const MAPPINGS: [[Complex64; 6]; 5] = [
-    [ROOTS[0]; 6],
-    [ROOTS[1], ROOTS[1], ROOTS[2], ROOTS[2], ROOTS[3], ROOTS[3]],
-    [ROOTS[2], ROOTS[3], ROOTS[1], ROOTS[3], ROOTS[1], ROOTS[2]],
-    [ROOTS[3], ROOTS[2], ROOTS[3], ROOTS[1], ROOTS[2], ROOTS[1]],
-    [Complex64::ZERO; 6],
-];
-
-#[inline]
-pub(crate) fn map_complex_ortho3(w: [f64; 4], norm: f64, out: &mut [f64]) {
-    let mut z = [Complex64::ZERO; 3];
-    for (mi, &col) in INDEP_MAPS.iter().enumerate() {
-        let mut acc = Complex64::ZERO;
-        for (b, &wb) in w.iter().enumerate() {
-            acc = acc + MAPPINGS[b][col].scale(wb);
-        }
-        z[mi] = acc;
-    }
-    out[0] = z[2].re * FRAC_1_SQRT_2 * norm;
-    out[1] = -z[2].im * FRAC_1_SQRT_2 * norm;
-    out[2] = (z[0].re + z[1].re - z[2].re) * 0.5 * norm;
-}
 
 pub struct HaarIndex {
     csum: Vec<[u32; 4]>,
@@ -114,53 +47,30 @@ impl HaarIndex {
         if end <= start {
             return [0.0; 4];
         }
-        let (start_counts, end_counts) = (self.csum[start], self.csum[end]);
-        [
-            (end_counts[0] - start_counts[0]) as f64,
-            (end_counts[1] - start_counts[1]) as f64,
-            (end_counts[2] - start_counts[2]) as f64,
-            (end_counts[3] - start_counts[3]) as f64,
-        ]
+        let (sc, ec) = (self.csum[start], self.csum[end]);
+        std::array::from_fn(|b| (ec[b] - sc[b]) as f64)
     }
 
     #[inline]
-    fn eval_ops(&self, pos_1b: i64, ops: &[(i64, i64, i64, i64, f64)], out: &mut [f64]) {
+    pub fn eval_site_features(&self, pos_1b: i64, out: &mut [f64; SITE_FEAT_DIM]) {
         let motif_start = pos_1b - 1;
         let motif_end = motif_start + 2;
-        let excised_counts = |lo: i64, hi: i64| {
+        let excised = |lo: i64, hi: i64| {
             if hi <= 0 {
                 self.range_counts(motif_start + lo, motif_start + hi)
             } else {
                 self.range_counts(motif_end + lo, motif_end + hi)
             }
         };
-        for (op_idx, &(a0, a1, b0, b1, sign)) in ops.iter().enumerate() {
-            let counts_a = excised_counts(a0, a1);
-            let counts_b = excised_counts(b0, b1);
+        for (op_idx, &(a0, a1, b0, b1, sign)) in ORTHO_HAAR_OPS.iter().enumerate() {
+            let ca = excised(a0, a1);
+            let cb = excised(b0, b1);
             let norm = 1.0 / ((a1 - a0 + b1 - b0) as f64).sqrt();
-            let diff = std::array::from_fn(|base| counts_a[base] + sign * counts_b[base]);
-            map_complex_ortho3(diff, norm, &mut out[op_idx * 3..op_idx * 3 + 3]);
-        }
-    }
-
-    #[inline]
-    pub fn eval_site_features(&self, pos_1b: i64, out: &mut [f64; SITE_FEAT_DIM]) {
-        self.eval_ops(pos_1b, &ORTHO_HAAR_OPS, out);
-    }
-
-    #[inline]
-    pub fn eval_site_features_extra(&self, pos_1b: i64, extra_half_width: i64, out: &mut [f64]) {
-        self.eval_ops(pos_1b, &ORTHO_HAAR_OPS, &mut out[..SITE_FEAT_DIM]);
-        if extra_half_width > 0 {
-            let extra_ops = [
-                (-extra_half_width, 0, 0, extra_half_width, 1.0),
-                (-extra_half_width, 0, 0, extra_half_width, -1.0),
-            ];
-            self.eval_ops(
-                pos_1b,
-                &extra_ops,
-                &mut out[SITE_FEAT_DIM..SITE_FEAT_DIM + 6],
-            );
+            let w: [f64; 4] = std::array::from_fn(|b| ca[b] + sign * cb[b]);
+            let base = op_idx * 3;
+            out[base] = (w[0] - w[3]) * FRAC_1_SQRT_2 * norm;
+            out[base + 1] = (w[1] - w[2]) * FRAC_1_SQRT_2 * norm;
+            out[base + 2] = (w[0] - w[1] - w[2] + w[3]) * 0.5 * norm;
         }
     }
 }

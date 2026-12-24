@@ -6,11 +6,10 @@ import csv
 from collections.abc import Sequence
 from pathlib import Path
 
+import haar
 import matplotlib.pyplot as plt
 import numpy as np
 from _plot import save_fig
-
-import surf
 
 SPECIES: tuple[tuple[str, str], ...] = (
     ("arabidopsis", "A. thaliana"),
@@ -55,15 +54,30 @@ def quantify_all(
     for sp, display in species_list:
         fasta = data_dir / f"{sp}.fasta"
         gff = data_dir / f"{sp}.gff3"
-        res = surf.region_energy(
-            str(fasta),
+        res = haar.region_energy(
+            fasta,
             list(specs),
-            gff=str(gff) if gff.is_file() else None,
+            gff=gff if gff.is_file() else None,
         )
         for r in res:
-            r["species"] = sp
-            r["display_name"] = display
-            rows.append(r)
+            rows.append(
+                {
+                    "component": r.component,
+                    "period": r.period,
+                    "species": sp,
+                    "display_name": display,
+                    "genome_mean_energy": r.genome_mean_energy,
+                    "exon_mean_energy": r.exon_mean_energy,
+                    "intron_mean_energy": r.intron_mean_energy,
+                    "ss5_mean_energy": r.ss5_mean_energy,
+                    "ss3_mean_energy": r.ss3_mean_energy,
+                    "genome_bp": r.genome_bp,
+                    "exon_bp": r.exon_bp,
+                    "intron_bp": r.intron_bp,
+                    "ss5_bp": r.ss5_bp,
+                    "ss3_bp": r.ss3_bp,
+                }
+            )
     return rows
 
 

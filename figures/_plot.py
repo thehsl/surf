@@ -8,14 +8,13 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+import haar
 import matplotlib.pyplot as plt
 import numpy as np
 from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.preprocessing import StandardScaler
-
-import surf
 
 plt.rcParams["svg.fonttype"] = "none"
 
@@ -168,7 +167,7 @@ def plot_4class_lda(
         squeeze=False,
     )
     for ax, (key, _code, fasta, gff, _color) in zip(axes[0], datasets, strict=True):
-        x_fit, y_fit, x_eval, y_eval = surf.load_ss_4class(
+        split = haar.load_ss_4class(
             fasta,
             gff,
             fit_samples=fit_samples,
@@ -176,6 +175,12 @@ def plot_4class_lda(
             seed=seed,
             extra_half_width=extra_half_width,
             shuffle_introns=shuffle_introns,
+        )
+        x_fit, y_fit, x_eval, y_eval = (
+            split.x_fit,
+            split.y_fit,
+            split.x_eval,
+            split.y_eval,
         )
         scaler = StandardScaler()
         x_fit_s = scaler.fit_transform(x_fit)

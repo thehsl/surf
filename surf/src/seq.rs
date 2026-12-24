@@ -6,7 +6,6 @@ use rayon::prelude::*;
 
 use crate::io::TextReader;
 
-pub const NUM_MOTIF2: usize = 16;
 pub type Genome = HashMap<String, Vec<u8>>;
 
 #[inline]
@@ -34,28 +33,6 @@ impl Strand {
             "-" => Some(Self::Minus),
             _ => None,
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Motif2(u8);
-
-impl Motif2 {
-    #[inline]
-    pub fn at(seq: &[u8], pos_1b: i64) -> Option<Self> {
-        let idx = usize::try_from(pos_1b - 1).ok()?;
-        let pair = seq.get(idx..idx + 2)?;
-        Self::from_codes(pair[0], pair[1])
-    }
-
-    #[inline]
-    pub fn from_codes(base0: u8, base1: u8) -> Option<Self> {
-        (base0 < 4 && base1 < 4).then_some(Self((base0 << 2) | base1))
-    }
-
-    #[inline]
-    pub fn index(self) -> usize {
-        self.0 as usize
     }
 }
 

@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
+use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use rayon::prelude::*;
 
-use crate::gff3::{Gff3Dataset, RefinedTx, Span, Transcript};
+use crate::gff3::{Gff3, Span, SpliceSites, Tx};
 use crate::seq::Strand;
 
 const IO_BUF: usize = 1 << 20;
@@ -32,20 +33,14 @@ pub struct TextReader {
 impl TextReader {
     pub fn open(path: &Path) -> io::Result<Self> {
         let (inner, child): (Box<dyn BufRead>, Option<Child>) = if is_gzip(path) {
-            let mut child = Command::new("gzip")
+            let mut c = Command::new("gzip")
                 .args(["-dc"])
                 .arg(path)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
                 .spawn()?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| io::Error::other("gzip"))?;
-            (
-                Box::new(BufReader::with_capacity(IO_BUF, stdout)),
-                Some(child),
-            )
+            let out = c.stdout.take().ok_or_else(|| io::Error::other("gzip"))?;
+            (Box::new(BufReader::with_capacity(IO_BUF, out)), Some(c))
         } else {
             (
                 Box::new(BufReader::with_capacity(IO_BUF, File::open(path)?)),
@@ -74,17 +69,14 @@ impl TextWriter {
     pub fn create(path: &Path) -> io::Result<Self> {
         let file = File::create(path)?;
         let (inner, child): (Box<dyn Write>, Option<Child>) = if is_gzip(path) {
-            let mut child = Command::new("gzip")
+            let mut c = Command::new("gzip")
                 .arg("-c")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::from(file))
                 .stderr(Stdio::inherit())
                 .spawn()?;
-            let stdin = child.stdin.take().ok_or_else(|| io::Error::other("gzip"))?;
-            (
-                Box::new(BufWriter::with_capacity(IO_BUF, stdin)),
-                Some(child),
-            )
+            let stdin = c.stdin.take().ok_or_else(|| io::Error::other("gzip"))?;
+            (Box::new(BufWriter::with_capacity(IO_BUF, stdin)), Some(c))
         } else {
             (Box::new(BufWriter::with_capacity(IO_BUF, file)), None)
         };
@@ -99,14 +91,45 @@ impl TextWriter {
     }
 
     pub fn finish(mut self) -> io::Result<()> {
-        if let Some(mut writer) = self.inner.take() {
-            writer.flush()?;
+        if let Some(mut w) = self.inner.take() {
+            w.flush()?;
         }
         wait_child(self.child, "compression")
     }
 }
 
-pub fn default_output(gff3_path: &Path, suffix: &str) -> std::path::PathBuf {
+pub fn parse_cli(
+    short: &str,
+    long: &str,
+    usage: &str,
+) -> Result<(PathBuf, PathBuf, Option<PathBuf>, bool), String> {
+    let (mut pos, mut out, mut flag_on, mut args) = (Vec::new(), None, false, env::args().skip(1));
+    while let Some(arg) = args.next() {
+        let (flag, val) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with('-') => (k, Some(v.to_owned())),
+            _ => (arg.as_str(), None),
+        };
+        match flag {
+            "-o" | "--output" => {
+                out = Some(PathBuf::from(val.or_else(|| args.next()).ok_or_else(
+                    || format!("argument {flag}: expected one argument"),
+                )?));
+            }
+            f if (f == short || f == long) && val.is_none() => flag_on = true,
+            f if f == short || f == long => {
+                return Err(format!("argument {f}: does not take a value"));
+            }
+            _ if arg.starts_with('-') => return Err(format!("unrecognized arguments: {arg}")),
+            _ => pos.push(PathBuf::from(arg)),
+        }
+    }
+    if pos.len() != 2 {
+        return Err(usage.into());
+    }
+    Ok((pos.remove(0), pos.remove(0), out, flag_on))
+}
+
+pub fn default_output(gff3_path: &Path, suffix: &str) -> PathBuf {
     let name = gff3_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -118,51 +141,69 @@ pub fn default_output(gff3_path: &Path, suffix: &str) -> std::path::PathBuf {
     gff3_path.with_file_name(format!("{stem}{suffix}"))
 }
 
+fn with_writer(
+    path: &Path,
+    f: impl FnOnce(&mut dyn Write, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let label = path.display().to_string();
+    let mut w = TextWriter::create(path).map_err(|e| format!("{label}: {e}"))?;
+    f(w.writer(), &label)?;
+    w.finish().map_err(|e| format!("{label}: {e}"))
+}
+
 pub fn write_bed_to<W: Write + ?Sized>(
     writer: &mut W,
-    transcripts: &[Transcript],
+    preds: &[SpliceSites<'_>],
     source: &str,
 ) -> Result<(), String> {
-    let mut rows: Vec<_> = transcripts
+    let mut rows: Vec<_> = preds
         .par_iter()
-        .flat_map_iter(|tr| {
-            tr.introns
+        .flat_map_iter(|p| {
+            let st = if p.tx.strand == Strand::Plus {
+                "+"
+            } else {
+                "-"
+            };
+            p.donors
                 .iter()
-                .filter_map(move |&(intron_start, intron_end)| {
-                    (intron_start >= 1 && intron_end >= intron_start).then_some((
-                        tr.seqid.as_str(),
-                        intron_start - 1,
-                        intron_end,
-                        tr.gid.as_str(),
+                .map(move |&pos| (pos, "5ss"))
+                .chain(p.acceptors.iter().map(move |&pos| (pos, "3ss")))
+                .filter_map(move |(pos, k)| {
+                    (pos >= 1).then_some((
+                        p.tx.seqid.as_str(),
+                        pos - 1,
+                        pos,
+                        st,
+                        k,
+                        p.tx.gid.as_str(),
                     ))
                 })
         })
         .collect();
     rows.par_sort_unstable();
-    rows.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
-    let mut counts: HashMap<(&str, &str), usize> = HashMap::new();
-    for (chrom, start, end, gid) in rows {
-        let idx = counts.entry((chrom, gid)).or_insert(0);
+    rows.dedup_by(|a, b| (a.0, a.1, a.2, a.3, a.4) == (b.0, b.1, b.2, b.3, b.4));
+    let mut counts: HashMap<(&str, &str, &str, &str), usize> = HashMap::new();
+    for (chrom, start, end, st, kind, gid) in rows {
+        let idx = counts.entry((chrom, st, kind, gid)).or_insert(0);
         *idx += 1;
-        writeln!(writer, "{chrom}\t{start}\t{end}\t{gid}.intron{idx}")
-            .map_err(|e| format!("{source}: write error: {e}"))?;
+        writeln!(
+            writer,
+            "{chrom}\t{start}\t{end}\t{gid}.{kind}{idx}\t.\t{st}"
+        )
+        .map_err(|e| format!("{source}: write error: {e}"))?;
     }
     Ok(())
 }
 
-pub fn write_bed(path: &Path, transcripts: &[Transcript]) -> Result<(), String> {
-    let label = path.display().to_string();
-    let mut writer = TextWriter::create(path).map_err(|e| format!("{label}: {e}"))?;
-    write_bed_to(writer.writer(), transcripts, &label)?;
-    writer.finish().map_err(|e| format!("{label}: {e}"))
+pub fn write_bed(path: &Path, preds: &[SpliceSites<'_>]) -> Result<(), String> {
+    with_writer(path, |w, label| write_bed_to(w, preds, label))
 }
 
 pub fn compute_cds_phases(cds: &[Span], strand: Strand) -> Vec<u8> {
-    let mut phases = vec![0u8; cds.len()];
-    let mut cum_len = 0i64;
+    let (mut phases, mut cum) = (vec![0u8; cds.len()], 0i64);
     let mut step = |i: usize| {
-        phases[i] = ((3 - (cum_len % 3)) % 3) as u8;
-        cum_len += (cds[i].1 - cds[i].0 + 1).max(0);
+        phases[i] = ((3 - (cum % 3)) % 3) as u8;
+        cum += (cds[i].1 - cds[i].0 + 1).max(0);
     };
     if strand == Strand::Plus {
         (0..cds.len()).for_each(&mut step);
@@ -174,83 +215,89 @@ pub fn compute_cds_phases(cds: &[Span], strand: Strand) -> Vec<u8> {
 
 pub fn write_gff3_to<W: Write + ?Sized>(
     writer: &mut W,
-    dataset: &Gff3Dataset,
+    ds: &Gff3,
     source: &str,
 ) -> Result<(), String> {
-    let mut writeln_checked = |line: std::fmt::Arguments<'_>| {
+    let mut wl = |args: std::fmt::Arguments<'_>| {
         writer
-            .write_fmt(line)
+            .write_fmt(args)
             .and_then(|()| writer.write_all(b"\n"))
             .map_err(|e| format!("{source}: write error: {e}"))
     };
-    let mut wrote_version = false;
-    for header in &dataset.headers {
-        wrote_version |= header.starts_with("##gff-version");
-        writeln_checked(format_args!("{header}"))?;
+    let mut wrote_ver = false;
+    for h in &ds.headers {
+        wrote_ver |= h.starts_with("##gff-version");
+        wl(format_args!("{h}"))?;
     }
-    if !wrote_version {
-        writeln_checked(format_args!("##gff-version 3"))?;
+    if !wrote_ver {
+        wl(format_args!("##gff-version 3"))?;
     }
-    let mut by_gene: BTreeMap<(&str, &str), Vec<&RefinedTx>> = BTreeMap::new();
-    for tr in &dataset.txs {
-        by_gene.entry((&tr.seqid, &tr.gid)).or_default().push(tr);
+    let mut by_gene: BTreeMap<(&str, &str), Vec<&Tx>> = BTreeMap::new();
+    let mut extra = Vec::new();
+    for tr in &ds.txs {
+        if tr.cds.is_empty() {
+            extra.extend(tr.raw_lines.iter().map(String::as_str));
+        } else {
+            by_gene.entry((&tr.seqid, &tr.gid)).or_default().push(tr);
+        }
     }
     for ((seqid, gid), group) in by_gene {
         let (g_lo, g_hi) = group.iter().fold((i64::MAX, i64::MIN), |(lo, hi), tr| {
-            let (t_lo, t_hi) = tr.span();
-            (lo.min(t_lo), hi.max(t_hi))
+            let (a, b) = tr.span();
+            (lo.min(a), hi.max(b))
         });
-        let (g_src, g_strand, g_score) = match dataset.gene_meta.get(gid) {
-            Some(gm) => (gm.1.as_str(), gm.2, gm.3.as_str()),
-            None => (group[0].source.as_str(), group[0].strand, "."),
-        };
+        let (g_src, g_strand, g_score) = ds
+            .gene_meta
+            .get(gid)
+            .map_or((group[0].source.as_str(), group[0].strand, "."), |m| {
+                (m.0.as_str(), m.1, m.2.as_str())
+            });
         let gst = if g_strand == Strand::Plus { "+" } else { "-" };
-        writeln_checked(format_args!(
+        wl(format_args!(
             "{seqid}\t{g_src}\tgene\t{g_lo}\t{g_hi}\t{g_score}\t{gst}\t.\tID={gid}"
         ))?;
         for tr in group {
             if !tr.modified && !tr.raw_lines.is_empty() {
                 for raw in &tr.raw_lines {
-                    writeln_checked(format_args!("{raw}"))?;
+                    wl(format_args!("{raw}"))?;
                 }
                 continue;
             }
-            let (t_lo, t_hi) = tr.span();
-            let st = if tr.strand == Strand::Plus { "+" } else { "-" };
-            writeln_checked(format_args!(
+            let ((t_lo, t_hi), st) = (tr.span(), if tr.strand == Strand::Plus { "+" } else { "-" });
+            wl(format_args!(
                 "{}\t{}\t{}\t{t_lo}\t{t_hi}\t{}\t{st}\t.\tID={};Parent={}",
                 tr.seqid, tr.source, tr.tx_feature, tr.score, tr.tid, tr.gid
             ))?;
             let phases = compute_cds_phases(&tr.cds, tr.strand);
-            for (kind, tag, spans, opt_phases) in [
+            for (kind, tag, spans, ph) in [
                 ("exon", "exon", tr.exons.as_slice(), None),
                 ("five_prime_UTR", "utr5", tr.utr5.as_slice(), None),
                 ("CDS", "CDS", tr.cds.as_slice(), Some(phases.as_slice())),
                 ("three_prime_UTR", "utr3", tr.utr3.as_slice(), None),
             ] {
-                for (idx, &(a, b)) in spans.iter().enumerate() {
-                    let phase = opt_phases.map_or(b'.', |p| b'0' + p[idx]) as char;
-                    writeln_checked(format_args!(
+                for (i, &(a, b)) in spans.iter().enumerate() {
+                    let phase = ph.map_or(b'.', |p| b'0' + p[i]) as char;
+                    wl(format_args!(
                         "{}\t{}\t{kind}\t{a}\t{b}\t.\t{st}\t{phase}\tID={}.{tag}.{};Parent={}",
                         tr.seqid,
                         tr.source,
                         tr.tid,
-                        idx + 1,
+                        i + 1,
                         tr.tid
                     ))?;
                 }
             }
         }
     }
-    for line in &dataset.passthrough {
-        writeln_checked(format_args!("{line}"))?;
+    for line in extra
+        .into_iter()
+        .chain(ds.passthrough.iter().map(String::as_str))
+    {
+        wl(format_args!("{line}"))?;
     }
     Ok(())
 }
 
-pub fn write_gff3(path: &Path, dataset: &Gff3Dataset) -> Result<(), String> {
-    let label = path.display().to_string();
-    let mut writer = TextWriter::create(path).map_err(|e| format!("{label}: {e}"))?;
-    write_gff3_to(writer.writer(), dataset, &label)?;
-    writer.finish().map_err(|e| format!("{label}: {e}"))
+pub fn write_gff3(path: &Path, ds: &Gff3) -> Result<(), String> {
+    with_writer(path, |w, label| write_gff3_to(w, ds, label))
 }

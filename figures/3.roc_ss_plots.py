@@ -4,13 +4,12 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import haar
 import matplotlib.pyplot as plt
 from _plot import SPECIES_4, save_fig
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score, roc_curve
 from sklearn.preprocessing import StandardScaler
-
-import surf
 
 SITE_PANELS: tuple[tuple[str, str], ...] = (
     ("GT", "5'SS (GT)"),
@@ -30,7 +29,7 @@ def plot_roc(
         ax.plot([0.0, 1.0], [0.0, 1.0], color="#888888", lw=0.9, ls="--", zorder=1)
 
     for key, code, fasta, gff, color in SPECIES_4:
-        data = surf.load_ss_binary_dwt(
+        data = haar.load_ss_binary_dwt(
             fasta,
             gff,
             fit_samples=fit_samples,
@@ -38,8 +37,15 @@ def plot_roc(
             seed=seed,
             paired_offsets=list(paired_offsets),
         )
-        for ax, (site_key, _site_label) in zip(axes, SITE_PANELS, strict=True):
-            x_fit, y_fit, x_eval, y_eval = data[site_key]
+        for ax, split, (site_key, _site_label) in zip(
+            axes, (data.donor, data.acceptor), SITE_PANELS, strict=True
+        ):
+            x_fit, y_fit, x_eval, y_eval = (
+                split.x_fit,
+                split.y_fit,
+                split.x_eval,
+                split.y_eval,
+            )
             scaler = StandardScaler()
             x_fit_s = scaler.fit_transform(x_fit)
             x_eval_s = scaler.transform(x_eval) if len(x_eval) else x_fit_s

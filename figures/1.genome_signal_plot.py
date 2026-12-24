@@ -5,12 +5,11 @@ import argparse
 from pathlib import Path
 from typing import cast
 
+import haar
 import matplotlib.pyplot as plt
 import numpy as np
 from _plot import draw_genome_ribbon, save_fig
 from mpl_toolkits.mplot3d import Axes3D
-
-import surf
 
 
 def plot_genome_signal(
@@ -19,7 +18,7 @@ def plot_genome_signal(
     elev: float = 20.0,
     azim: float = -65.0,
 ) -> None:
-    clean, sig = surf.map_signal(seq, mapping=0)
+    clean, sig = haar.map_signal(seq, mapping=0)
     n = len(clean)
     x = np.arange(n, dtype=float) - (n - 1) / 2.0
     half_span = n / 2.0

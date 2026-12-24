@@ -4,7 +4,7 @@ use std::ops::AddAssign;
 
 use rayon::prelude::*;
 
-use crate::gff3::{Span, Transcript};
+use crate::gff3::{SpliceSites, Tx};
 use crate::seq::Strand;
 
 #[derive(Clone, Copy, Default)]
@@ -15,30 +15,28 @@ pub struct MetricRow {
 }
 
 impl MetricRow {
-    pub fn precision(self) -> f64 {
-        let denom = self.tp + self.fp;
-        if denom == 0 {
+    fn ratio(num: usize, den: usize) -> f64 {
+        if den == 0 {
             0.0
         } else {
-            self.tp as f64 / denom as f64
+            num as f64 / den as f64
         }
+    }
+
+    pub fn precision(self) -> f64 {
+        Self::ratio(self.tp, self.tp + self.fp)
     }
 
     pub fn recall(self) -> f64 {
-        let denom = self.tp + self.fn_;
-        if denom == 0 {
-            0.0
-        } else {
-            self.tp as f64 / denom as f64
-        }
+        Self::ratio(self.tp, self.tp + self.fn_)
     }
 
     pub fn f1(self) -> f64 {
-        let (prec, rec) = (self.precision(), self.recall());
-        if prec + rec == 0.0 {
+        let (p, r) = (self.precision(), self.recall());
+        if p + r == 0.0 {
             0.0
         } else {
-            2.0 * prec * rec / (prec + rec)
+            2.0 * p * r / (p + r)
         }
     }
 }
@@ -57,8 +55,6 @@ pub struct EvalReport {
     pub ss5: MetricRow,
     pub ss3: MetricRow,
     pub ss_all: MetricRow,
-    pub intron: MetricRow,
-    pub chain: MetricRow,
 }
 
 impl fmt::Display for EvalReport {
@@ -73,8 +69,6 @@ impl fmt::Display for EvalReport {
             ("5ss", self.ss5),
             ("3ss", self.ss3),
             ("all-ss", self.ss_all),
-            ("intron", self.intron),
-            ("intron-chain", self.chain),
         ] {
             write!(
                 f,
@@ -92,79 +86,52 @@ impl fmt::Display for EvalReport {
     }
 }
 
-fn tally<T: Eq + std::hash::Hash>(truth: &HashSet<T>, pred: &HashSet<T>) -> MetricRow {
-    let tp = pred.iter().filter(|x| truth.contains(*x)).count();
+fn tally(truth: &HashSet<i64>, pred: &[i64]) -> MetricRow {
+    let ps: HashSet<i64> = pred.iter().copied().collect();
+    let tp = ps.iter().filter(|x| truth.contains(*x)).count();
     MetricRow {
         tp,
-        fp: pred.len() - tp,
+        fp: ps.len() - tp,
         fn_: truth.len() - tp,
     }
 }
 
-fn transcript_splice_parts(
-    tr: &Transcript,
-) -> (HashSet<i64>, HashSet<i64>, HashSet<Span>, Vec<Span>) {
-    let mut sorted_introns = tr.introns.clone();
-    sorted_introns.sort_unstable();
-    let is_plus = tr.strand_enum() == Some(Strand::Plus);
-    let (mut donors, mut acceptors, mut introns) = (HashSet::new(), HashSet::new(), HashSet::new());
-    for &interval in &sorted_introns {
-        if interval.1 >= interval.0 {
-            introns.insert(interval);
-            let (donor_pos, acceptor_pos) = if is_plus {
-                interval
-            } else {
-                (interval.1, interval.0)
-            };
-            donors.insert(donor_pos);
-            acceptors.insert(acceptor_pos);
-        }
-    }
-    (donors, acceptors, introns, sorted_introns)
-}
-
-pub fn evaluate_splicing(truth: &[Transcript], pred: &[Transcript]) -> EvalReport {
-    let pred_by_tid: HashMap<&str, &Transcript> =
-        pred.iter().map(|tr| (tr.tid.as_str(), tr)).collect();
-    let mut report = truth
+pub fn evaluate_splicing(truth: &[&Tx], pred: &[SpliceSites<'_>]) -> EvalReport {
+    let by_tid: HashMap<&str, &SpliceSites<'_>> =
+        pred.iter().map(|p| (p.tx.tid.as_str(), p)).collect();
+    let mut rep = truth
         .par_iter()
-        .fold(EvalReport::default, |mut acc, truth_tx| {
-            let Some(&pred_tx) = pred_by_tid.get(truth_tx.tid.as_str()) else {
+        .fold(EvalReport::default, |mut acc, tr| {
+            let Some(&p) = by_tid.get(tr.tid.as_str()) else {
                 return acc;
             };
             acc.n_genes += 1;
-            let (
-                (truth_donors, truth_acceptors, truth_introns, truth_chain),
-                (pred_donors, pred_acceptors, pred_introns, pred_chain),
-            ) = (
-                transcript_splice_parts(truth_tx),
-                transcript_splice_parts(pred_tx),
-            );
-            acc.ss5 += tally(&truth_donors, &pred_donors);
-            acc.ss3 += tally(&truth_acceptors, &pred_acceptors);
-            acc.intron += tally(&truth_introns, &pred_introns);
-            if !truth_chain.is_empty() || !pred_chain.is_empty() {
-                if truth_chain == pred_chain {
-                    acc.chain.tp += 1;
-                } else {
-                    acc.chain.fp += usize::from(!pred_chain.is_empty());
-                    acc.chain.fn_ += usize::from(!truth_chain.is_empty());
+            let (mut td, mut ta) = (HashSet::new(), HashSet::new());
+            for (s, e) in tr.introns() {
+                if e >= s {
+                    let (d, a) = if tr.strand == Strand::Plus {
+                        (s, e)
+                    } else {
+                        (e, s)
+                    };
+                    td.insert(d);
+                    ta.insert(a);
                 }
             }
+            acc.ss5 += tally(&td, &p.donors);
+            acc.ss3 += tally(&ta, &p.acceptors);
             acc
         })
-        .reduce(EvalReport::default, |mut acc, part| {
-            acc.n_genes += part.n_genes;
-            acc.ss5 += part.ss5;
-            acc.ss3 += part.ss3;
-            acc.intron += part.intron;
-            acc.chain += part.chain;
-            acc
+        .reduce(EvalReport::default, |mut a, b| {
+            a.n_genes += b.n_genes;
+            a.ss5 += b.ss5;
+            a.ss3 += b.ss3;
+            a
         });
-    report.ss_all = MetricRow {
-        tp: report.ss5.tp + report.ss3.tp,
-        fp: report.ss5.fp + report.ss3.fp,
-        fn_: report.ss5.fn_ + report.ss3.fn_,
+    rep.ss_all = MetricRow {
+        tp: rep.ss5.tp + rep.ss3.tp,
+        fp: rep.ss5.fp + rep.ss3.fp,
+        fn_: rep.ss5.fn_ + rep.ss3.fn_,
     };
-    report
+    rep
 }

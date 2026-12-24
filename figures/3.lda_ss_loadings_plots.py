@@ -6,13 +6,12 @@ import csv
 from collections.abc import Sequence
 from pathlib import Path
 
+import haar
 import matplotlib.pyplot as plt
 import numpy as np
 from _plot import SPECIES_4, save_fig
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.preprocessing import StandardScaler
-
-import surf
 
 KERNEL_NAMES: tuple[str, ...] = ("approx", "detail")
 KERNEL_LABELS: dict[str, str] = {"approx": "Approx", "detail": "Detail"}
@@ -23,15 +22,17 @@ def compute_loading_rows(
     fit_samples: int = 2000,
     seed: int = 0,
 ) -> list[dict[str, str | float]]:
-    scales_l, kernels_l, half_widths = surf.ortho_haar_specs()
-    scales = np.asarray(scales_l, dtype=np.int64)
-    kernels = np.asarray(kernels_l, dtype=object)
+    specs = haar.ortho_haar_specs()
+    scales = np.asarray(specs.scales, dtype=np.int64)
+    kernels = np.asarray(specs.kernels, dtype=object)
+    half_widths = specs.half_widths
     rows: list[dict[str, str | float]] = []
 
     for key, code, fasta, gff, _color in datasets:
-        x_fit, y_fit, _, _ = surf.load_ss_4class(
+        split = haar.load_ss_4class(
             fasta, gff, fit_samples=fit_samples, eval_samples=0, seed=seed
         )
+        x_fit, y_fit = split.x_fit, split.y_fit
         x_fit_s = StandardScaler().fit_transform(x_fit)
         lda = LinearDiscriminantAnalysis(n_components=2)
         z_fit = np.asarray(lda.fit_transform(x_fit_s, y_fit))
@@ -79,7 +80,7 @@ def plot_loadings(
     datasets: Sequence[tuple[str, str, str, str, str]],
     out_path: Path,
 ) -> None:
-    _, _, half_widths = surf.ortho_haar_specs()
+    half_widths = haar.ortho_haar_specs().half_widths
     lookup = {
         (str(r["species"]), str(r["pc"]), str(r["group"]), str(r["category"])): float(
             r["weight"]

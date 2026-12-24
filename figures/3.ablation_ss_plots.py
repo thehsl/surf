@@ -4,14 +4,13 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import haar
 import matplotlib.pyplot as plt
 import numpy as np
 from _plot import SPECIES_4, save_fig
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.preprocessing import StandardScaler
-
-import surf
 
 N_HAAR = 7
 N_KERNELS = 2 * N_HAAR
@@ -43,7 +42,7 @@ def plot_ablation(
 ) -> None:
     scores: dict[tuple[str, str, str], float] = {}
     for key, _code, fasta, gff, _color in SPECIES_4:
-        data = surf.load_ss_binary_dwt(
+        data = haar.load_ss_binary_dwt(
             fasta,
             gff,
             fit_samples=fit_samples,
@@ -51,8 +50,13 @@ def plot_ablation(
             seed=seed,
             paired_offsets=[0],
         )
-        for site_key in SITE_KEYS:
-            x_fit, y_fit, x_eval, y_eval = data[site_key]
+        for split, site_key in zip((data.donor, data.acceptor), SITE_KEYS, strict=True):
+            x_fit, y_fit, x_eval, y_eval = (
+                split.x_fit,
+                split.y_fit,
+                split.x_eval,
+                split.y_eval,
+            )
             y_target = y_eval if len(y_eval) else y_fit
             for grp_name, cols in ABLATION_GROUPS:
                 scaler = StandardScaler()

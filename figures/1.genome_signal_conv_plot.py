@@ -5,12 +5,11 @@ import argparse
 from pathlib import Path
 from typing import cast
 
+import haar
 import matplotlib.pyplot as plt
 import numpy as np
 from _plot import draw_genome_ribbon, save_fig
 from mpl_toolkits.mplot3d import Axes3D
-
-import surf
 
 WAVELET_COLOR = "#1f2937"
 
@@ -44,9 +43,8 @@ def plot_genome_signal_conv(
     elev: float = 20.0,
     azim: float = -65.0,
 ) -> None:
-    clean, sig, kernel, _conv, energy = surf.haar_convolve(
-        seq, half_width, component=component, mapping=0
-    )
+    res = haar.haar_convolve(seq, half_width, component=component, mapping=0)
+    clean, sig, kernel, energy = res.seq, res.signal, res.kernel, res.energy
     n = len(clean)
     x = np.arange(n, dtype=float) - (n - 1) / 2.0
     half_span = n / 2.0

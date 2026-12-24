@@ -5,12 +5,11 @@ import argparse
 from pathlib import Path
 from typing import cast
 
+import haar
 import matplotlib.pyplot as plt
 import numpy as np
 from _plot import save_fig, style_3d_axis
 from mpl_toolkits.mplot3d import Axes3D
-
-import surf
 
 COMPONENTS: tuple[tuple[str, str, str], ...] = (
     ("detail", "#de600f", "#339cd1"),
@@ -26,7 +25,7 @@ def plot_wavelets(
 ) -> None:
     fig = plt.figure(figsize=(8.4, 3.2))
     for idx, (comp, c_re, c_im) in enumerate(COMPONENTS, start=1):
-        kernel = surf.haar_kernel(half_width, component=comp)
+        kernel = haar.haar_kernel(half_width, component=comp)
         r = len(kernel) // 2
         t = np.arange(-r, r + 1, dtype=float)
         re = np.real(kernel)

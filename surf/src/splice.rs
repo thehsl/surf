@@ -3,126 +3,57 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use rayon::prelude::*;
 
 use crate::eval::{EvalReport, evaluate_splicing};
-use crate::gff3::{Gff3Dataset, OrientedTx, Span, Transcript, merge};
-use crate::haar::{HAAR_HALF_WIDTH, HaarIndex, SITE_FEAT_DIM};
+use crate::gff3::{Gff3, Span, SpliceSites, Tx, merge};
+use crate::haar::{HaarIndex, SITE_FEAT_DIM};
 use crate::mlp::{MlpModel, RowSource, fit_mlp};
-use crate::seq::{Motif2, NUM_MOTIF2, Strand, StrandSeqs, base_code, orient_interval};
+use crate::seq::{Strand, StrandSeqs, orient_interval};
 
 const STUDY_FOLDS: usize = 5;
 const MIN_INTRON_LEN: i64 = 4;
+const GT: [u8; 2] = [2, 3];
+const AG: [u8; 2] = [0, 2];
 
 type StrandKey<'a> = (&'a str, Strand);
 type StrandSpans<'a> = HashMap<StrandKey<'a>, Vec<Span>>;
 type StrandSites<'a> = HashMap<StrandKey<'a>, HashSet<i64>>;
-type LocusEntry = (i64, i64, usize);
+type ScoredSite = (i64, f64);
 
-#[derive(Clone, Copy)]
-pub struct StrandView<'a> {
-    pub seq: &'a [u8],
-    pub haar: &'a HaarIndex,
+#[inline]
+fn dinuc_at(seq: &[u8], pos: i64) -> Option<&[u8]> {
+    usize::try_from(pos - 1)
+        .ok()
+        .and_then(|i| seq.get(i..i + 2))
 }
 
-pub struct IndexedGenome<'a> {
-    strand_seqs: &'a StrandSeqs<'a>,
+#[inline]
+fn is_gt_ag(seq: &[u8], start: i64, end: i64) -> bool {
+    dinuc_at(seq, start) == Some(&GT[..]) && dinuc_at(seq, end - 1) == Some(&AG[..])
+}
+
+struct IndexedGenome<'a> {
+    seqs: &'a StrandSeqs<'a>,
     indices: HashMap<String, [Option<HaarIndex>; 2]>,
 }
 
 impl<'a> IndexedGenome<'a> {
-    pub fn build(transcripts: &[Transcript], strand_seqs: &'a StrandSeqs<'a>) -> Self {
-        let strand_keys: HashSet<_> = transcripts
-            .iter()
-            .filter_map(|tr| Some((tr.seqid.clone(), tr.strand_enum()?)))
-            .collect();
-        let built_indices: Vec<_> = strand_keys
+    fn build(txs: &[Tx], seqs: &'a StrandSeqs<'a>) -> Self {
+        let keys: HashSet<_> = txs.iter().map(|t| (t.seqid.clone(), t.strand)).collect();
+        let built: Vec<_> = keys
             .into_par_iter()
-            .map(|(seqid, strand)| {
-                let haar_index = HaarIndex::new(strand_seqs.get_strand(&seqid, strand));
-                (seqid, strand, haar_index)
-            })
+            .map(|(s, st)| (s.clone(), st, HaarIndex::new(seqs.get_strand(&s, st))))
             .collect();
         let mut indices: HashMap<String, [Option<HaarIndex>; 2]> = HashMap::new();
-        for (seqid, strand, haar_index) in built_indices {
-            indices.entry(seqid).or_default()[strand as usize] = Some(haar_index);
+        for (s, st, h) in built {
+            indices.entry(s).or_default()[st as usize] = Some(h);
         }
-        Self {
-            strand_seqs,
-            indices,
-        }
+        Self { seqs, indices }
     }
 
     #[inline]
-    pub fn view(&self, seqid: &str, strand: Strand) -> Option<StrandView<'_>> {
+    fn view(&self, seqid: &str, strand: Strand) -> Option<(&'a [u8], &HaarIndex)> {
         let haar = self.indices.get(seqid)?[strand as usize].as_ref()?;
-        Some(StrandView {
-            seq: self.strand_seqs.get_strand(seqid, strand),
-            haar,
-        })
+        Some((self.seqs.get_strand(seqid, strand), haar))
     }
-}
-
-pub struct MotifPairFilter {
-    pub donor_mask: [bool; NUM_MOTIF2],
-    pub acceptor_mask: [bool; NUM_MOTIF2],
-    allowed_pairs: [u16; NUM_MOTIF2],
-}
-
-impl MotifPairFilter {
-    pub fn gt_ag() -> Self {
-        let donor = Motif2::from_codes(base_code(b'G'), base_code(b'T'))
-            .unwrap()
-            .index();
-        let acceptor = Motif2::from_codes(base_code(b'A'), base_code(b'G'))
-            .unwrap()
-            .index();
-        let mut donor_mask = [false; NUM_MOTIF2];
-        let mut acceptor_mask = [false; NUM_MOTIF2];
-        let mut allowed_pairs = [0u16; NUM_MOTIF2];
-        donor_mask[donor] = true;
-        acceptor_mask[acceptor] = true;
-        allowed_pairs[donor] = 1u16 << acceptor;
-        Self {
-            donor_mask,
-            acceptor_mask,
-            allowed_pairs,
-        }
-    }
-
-    #[inline]
-    pub fn contains(&self, donor_motif: Motif2, acceptor_motif: Motif2) -> bool {
-        (self.allowed_pairs[donor_motif.index()] & (1u16 << acceptor_motif.index())) != 0
-    }
-
-    #[inline]
-    fn intron_ok(&self, seq: &[u8], start: i64, end: i64) -> bool {
-        Motif2::at(seq, start)
-            .zip(Motif2::at(seq, end - 1))
-            .is_some_and(|(dm, am)| self.contains(dm, am))
-    }
-}
-
-#[inline]
-fn laplace_logit(n_pos: usize, n_neg: usize) -> f64 {
-    ((n_pos as f64 + 1.0) / (n_neg as f64 + 1.0)).ln()
-}
-
-#[inline]
-fn softplus(x: f64) -> f64 {
-    if x > 0.0 {
-        x + (-x).exp().ln_1p()
-    } else {
-        x.exp().ln_1p()
-    }
-}
-
-#[inline]
-fn prob_prod_logit(ld: f64, la: f64) -> f64 {
-    let log_p = -softplus(-ld) - softplus(-la);
-    let log_q = if log_p > -std::f64::consts::LN_2 {
-        (-log_p.exp_m1()).ln()
-    } else {
-        (-log_p.exp()).ln_1p()
-    };
-    log_p - log_q
 }
 
 struct SiteFeatures<'a> {
@@ -139,399 +70,303 @@ impl RowSource for SiteFeatures<'_> {
         SITE_FEAT_DIM
     }
 
-    fn for_each_row<F: FnMut(usize, &[f64])>(&self, start: usize, end: usize, mut callback: F) {
-        let mut features = [0.0f64; SITE_FEAT_DIM];
+    fn for_each_row<F: FnMut(usize, &[f64])>(&self, start: usize, end: usize, mut f: F) {
+        let mut feat = [0.0f64; SITE_FEAT_DIM];
         let mut row = start;
-        let mut seg_idx = self
+        let mut seg = self
             .segments
-            .partition_point(|&(_, positions, offset)| offset + positions.len() <= row);
+            .partition_point(|&(_, pos, off)| off + pos.len() <= row);
         while row < end {
-            let (haar_index, positions, offset) = self.segments[seg_idx];
-            let take_end = end.min(offset + positions.len());
-            for row_idx in row..take_end {
-                haar_index.eval_site_features(positions[row_idx - offset], &mut features);
-                callback(row_idx, &features);
+            let (haar, pos, off) = self.segments[seg];
+            let take = end.min(off + pos.len());
+            for r in row..take {
+                haar.eval_site_features(pos[r - off], &mut feat);
+                f(r, &feat);
             }
-            row = take_end;
-            seg_idx += 1;
+            row = take;
+            seg += 1;
         }
     }
 }
 
-struct SiteClassifier {
-    model: MlpModel,
-    prior_logit: f64,
-    motif_mask: [bool; NUM_MOTIF2],
-}
-
-impl SiteClassifier {
-    fn fit<'a>(
-        genome: &'a IndexedGenome<'a>,
-        spans_by_strand: &HashMap<StrandKey<'a>, Vec<Span>>,
-        positive_sites: &HashMap<StrandKey<'a>, HashSet<i64>>,
-        motif_mask: [bool; NUM_MOTIF2],
-    ) -> Option<Self> {
-        let mut strand_keys: Vec<_> = spans_by_strand.keys().copied().collect();
-        strand_keys.sort_unstable();
-        let mut scanned_segments = Vec::with_capacity(strand_keys.len());
-        for &(seqid, strand) in &strand_keys {
-            let (Some(spans), Some(view)) = (
-                spans_by_strand.get(&(seqid, strand)),
-                genome.view(seqid, strand),
-            ) else {
-                continue;
-            };
-            let seq_len = view.seq.len() as i64;
-            let candidate_positions: Vec<i64> = spans
-                .par_iter()
-                .flat_map(|&(span_start, span_end)| {
-                    let (start_idx, end_idx) = (
-                        (span_start - 1).max(0) as usize,
-                        (span_end - 1).min(seq_len - 1).max(0) as usize,
-                    );
-                    (start_idx..end_idx)
-                        .filter_map(|idx| {
-                            Motif2::from_codes(view.seq[idx], view.seq[idx + 1])
-                                .filter(|motif| motif_mask[motif.index()])
-                                .map(|_| (idx + 1) as i64)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            if !candidate_positions.is_empty() {
-                scanned_segments.push((seqid, strand, view, candidate_positions));
-            }
-        }
-        let n_samples: usize = scanned_segments.iter().map(|seg| seg.3.len()).sum();
-        if n_samples < 4 {
-            return None;
-        }
-        let (mut segments, mut labels, mut offset, mut n_pos) = (
-            Vec::with_capacity(scanned_segments.len()),
-            Vec::with_capacity(n_samples),
-            0usize,
-            0usize,
-        );
-        for (seqid, strand, view, candidate_positions) in &scanned_segments {
-            segments.push((view.haar, candidate_positions.as_slice(), offset));
-            offset += candidate_positions.len();
-            let strand_positives = positive_sites.get(&(*seqid, *strand));
-            for &pos in candidate_positions {
-                let is_positive = strand_positives.is_some_and(|sites| sites.contains(&pos));
-                n_pos += usize::from(is_positive);
-                labels.push(is_positive);
-            }
-        }
-        let n_neg = n_samples - n_pos;
-        if n_pos < 2 || n_neg < 2 {
-            return None;
-        }
-        let model = fit_mlp(
-            &SiteFeatures {
-                segments: &segments,
-                n_rows: n_samples,
-            },
-            &labels,
-            1e-5,
-            15,
-            42,
-        )?;
-        let prior_logit = laplace_logit(n_pos, n_neg);
-        Some(Self {
-            model,
-            prior_logit,
-            motif_mask,
-        })
-    }
-
-    #[inline]
-    fn score(&self, features: &[f64; SITE_FEAT_DIM]) -> f64 {
-        self.model.score(features)
-    }
-
-    fn fit_pair<'a>(
-        genome: &'a IndexedGenome<'a>,
-        transcripts: impl IntoIterator<Item = &'a OrientedTx<'a>>,
-        motif_pairs: &MotifPairFilter,
-    ) -> Option<(Self, Self)> {
-        let (mut spans_by_strand, mut donor_sites, mut acceptor_sites): (
-            StrandSpans<'a>,
-            StrandSites<'a>,
-            StrandSites<'a>,
-        ) = (HashMap::new(), HashMap::new(), HashMap::new());
-        for tr in transcripts {
-            let Some(view) = genome.view(tr.seqid, tr.strand) else {
-                continue;
-            };
-            let key = (tr.seqid, tr.strand);
-            spans_by_strand.entry(key).or_default().push(tr.span);
-            for &(start, end) in &tr.introns {
-                if motif_pairs.intron_ok(view.seq, start, end) {
-                    donor_sites.entry(key).or_default().insert(start);
-                    acceptor_sites.entry(key).or_default().insert(end - 1);
-                }
-            }
-        }
-        let merged_spans: HashMap<_, _> = spans_by_strand
-            .into_iter()
-            .map(|(k, v)| (k, merge(&v)))
+fn fit_site_mlp<'a>(
+    genome: &'a IndexedGenome<'a>,
+    spans: &StrandSpans<'a>,
+    positives: &StrandSites<'a>,
+    motif: [u8; 2],
+) -> Option<MlpModel> {
+    let mut keys: Vec<_> = spans.keys().copied().collect();
+    keys.sort_unstable();
+    let mut scanned = Vec::with_capacity(keys.len());
+    for &(seqid, strand) in &keys {
+        let Some((seq, haar)) = genome.view(seqid, strand) else {
+            continue;
+        };
+        let seq_len = seq.len() as i64;
+        let pos: Vec<i64> = spans[&(seqid, strand)]
+            .par_iter()
+            .flat_map(|&(s, e)| {
+                let (lo, hi) = (
+                    (s - 1).max(0) as usize,
+                    (e - 1).min(seq_len - 1).max(0) as usize,
+                );
+                (lo..hi)
+                    .filter(|&i| seq[i..i + 2] == motif)
+                    .map(|i| (i + 1) as i64)
+                    .collect::<Vec<_>>()
+            })
             .collect();
-        let donor = Self::fit(genome, &merged_spans, &donor_sites, motif_pairs.donor_mask)?;
-        let acceptor = Self::fit(
-            genome,
-            &merged_spans,
-            &acceptor_sites,
-            motif_pairs.acceptor_mask,
-        )?;
-        Some((donor, acceptor))
-    }
-}
-
-struct CandidateSite {
-    pos: i64,
-    motif: Motif2,
-    logit: f64,
-}
-
-fn cmp_canonical_pref(lhs: &Transcript, rhs: &Transcript) -> std::cmp::Ordering {
-    let exon_len = |tr: &Transcript| {
-        tr.span.1 - tr.span.0 + 1
-            - tr.introns
-                .iter()
-                .map(|&(start, end)| end - start + 1)
-                .sum::<i64>()
-    };
-    exon_len(lhs)
-        .cmp(&exon_len(rhs))
-        .then_with(|| rhs.tid.cmp(&lhs.tid))
-}
-
-fn group_loci(transcripts: &[Transcript]) -> Vec<Vec<usize>> {
-    let mut by_strand: BTreeMap<StrandKey<'_>, Vec<LocusEntry>> = BTreeMap::new();
-    for (tx_idx, tr) in transcripts.iter().enumerate() {
-        if let Some(strand) = tr.strand_enum()
-            && tr.span.1 >= tr.span.0
-        {
-            by_strand
-                .entry((&tr.seqid, strand))
-                .or_default()
-                .push((tr.span.0, tr.span.1, tx_idx));
+        if !pos.is_empty() {
+            scanned.push((seqid, strand, haar, pos));
         }
     }
-    let mut loci = Vec::new();
-    for mut entries in by_strand.into_values() {
-        entries.sort_unstable();
-        let mut current_end = i64::MIN;
-        for (start, end, tx_idx) in entries {
-            if start > current_end {
-                loci.push(vec![tx_idx]);
-                current_end = end;
-            } else {
-                current_end = current_end.max(end);
-                loci.last_mut().unwrap().push(tx_idx);
-            }
+    let n: usize = scanned.iter().map(|s| s.3.len()).sum();
+    if n < 4 {
+        return None;
+    }
+    let (mut segs, mut labels, mut off, mut n_pos) = (
+        Vec::with_capacity(scanned.len()),
+        Vec::with_capacity(n),
+        0,
+        0,
+    );
+    for (seqid, strand, haar, pos) in &scanned {
+        segs.push((*haar, pos.as_slice(), off));
+        off += pos.len();
+        let ps = positives.get(&(*seqid, *strand));
+        for &p in pos {
+            let y = ps.is_some_and(|s| s.contains(&p));
+            n_pos += usize::from(y);
+            labels.push(y);
         }
     }
-    loci
+    (n_pos >= 2 && n - n_pos >= 2)
+        .then(|| {
+            fit_mlp(
+                &SiteFeatures {
+                    segments: &segs,
+                    n_rows: n,
+                },
+                &labels,
+                1e-5,
+                15,
+                42,
+            )
+        })
+        .flatten()
 }
 
-fn orient_transcript<'a>(
-    transcript: &'a Transcript,
-    genome: &IndexedGenome<'_>,
-) -> Option<OrientedTx<'a>> {
-    let strand = transcript.strand_enum()?;
-    transcript.orient(genome.view(&transcript.seqid, strand)?.seq.len() as i64)
-}
-
-pub struct SpliceModel {
-    donor_classifier: SiteClassifier,
-    acceptor_classifier: SiteClassifier,
-    motif_pairs: MotifPairFilter,
+struct SpliceModel {
+    donor: MlpModel,
+    acceptor: MlpModel,
 }
 
 impl SpliceModel {
-    pub fn fit(train_txs: &[Transcript], genome: &IndexedGenome<'_>) -> Option<Self> {
-        let oriented_txs: Vec<_> = train_txs
-            .par_iter()
-            .filter_map(|tr| orient_transcript(tr, genome))
-            .collect();
-        Self::fit_oriented(&oriented_txs, genome)
-    }
-
-    fn fit_oriented(oriented_txs: &[OrientedTx<'_>], genome: &IndexedGenome<'_>) -> Option<Self> {
-        if oriented_txs.is_empty() {
+    fn fit<'a>(
+        genome: &'a IndexedGenome<'a>,
+        items: &[(&'a str, Strand, Span, Vec<Span>)],
+    ) -> Option<Self> {
+        if items.is_empty() {
             return None;
         }
-        let motif_pairs = MotifPairFilter::gt_ag();
-        let (donor_classifier, acceptor_classifier) =
-            SiteClassifier::fit_pair(genome, oriented_txs, &motif_pairs)?;
-        Some(Self {
-            donor_classifier,
-            acceptor_classifier,
-            motif_pairs,
-        })
-    }
-
-    pub fn predict_introns(&self, view: StrandView<'_>, (tx_start, tx_end): Span) -> Vec<Span> {
-        if tx_end - tx_start + 1 < 6 {
-            return Vec::new();
-        }
-        let (mut donor_candidates, mut acceptor_candidates) = (Vec::new(), Vec::new());
-        let mut site_features = [0.0; SITE_FEAT_DIM];
-        for pos in (tx_start + 1)..=(tx_end - 2) {
-            let Some(motif) = Motif2::at(view.seq, pos) else {
+        let (mut spans, mut donors, mut acceptors): (StrandSpans, StrandSites, StrandSites) =
+            Default::default();
+        for (seqid, strand, span, introns) in items {
+            let Some((seq, _)) = genome.view(seqid, *strand) else {
                 continue;
             };
-            let can_be_donor = pos <= tx_end - 4 && self.donor_classifier.motif_mask[motif.index()];
-            let can_be_acceptor =
-                pos >= tx_start + 3 && self.acceptor_classifier.motif_mask[motif.index()];
-            if !can_be_donor && !can_be_acceptor {
+            let key = (*seqid, *strand);
+            spans.entry(key).or_default().push(*span);
+            for &(s, e) in introns {
+                if is_gt_ag(seq, s, e) {
+                    donors.entry(key).or_default().insert(s);
+                    acceptors.entry(key).or_default().insert(e - 1);
+                }
+            }
+        }
+        let merged: StrandSpans = spans.into_iter().map(|(k, v)| (k, merge(&v))).collect();
+        Some(Self {
+            donor: fit_site_mlp(genome, &merged, &donors, GT)?,
+            acceptor: fit_site_mlp(genome, &merged, &acceptors, AG)?,
+        })
+    }
+
+    fn predict_scored(
+        &self,
+        seq: &[u8],
+        haar: &HaarIndex,
+        (tx_start, tx_end): Span,
+    ) -> (Vec<ScoredSite>, Vec<ScoredSite>) {
+        let (mut donors, mut acceptors) = (Vec::new(), Vec::new());
+        let mut feat = [0.0; SITE_FEAT_DIM];
+        for pos in (tx_start + 1)..=(tx_end - 2) {
+            let pair = dinuc_at(seq, pos);
+            let is_gt = pair == Some(&GT[..]);
+            if !is_gt && pair != Some(&AG[..]) {
                 continue;
             }
-            view.haar.eval_site_features(pos, &mut site_features);
-            if can_be_donor {
-                let logit = self.donor_classifier.score(&site_features);
-                if logit > 0.0 {
-                    donor_candidates.push(CandidateSite { pos, motif, logit });
+            haar.eval_site_features(pos, &mut feat);
+            if is_gt {
+                let l = self.donor.score(&feat);
+                if l > 0.0 {
+                    donors.push((pos, l));
                 }
-            }
-            if can_be_acceptor {
-                let logit = self.acceptor_classifier.score(&site_features);
-                if logit > 0.0 {
-                    acceptor_candidates.push(CandidateSite { pos, motif, logit });
-                }
-            }
-        }
-        if donor_candidates.is_empty() || acceptor_candidates.is_empty() {
-            return Vec::new();
-        }
-        let mut introns = Vec::new();
-        let mut donor_end = 0usize;
-        for acceptor in &acceptor_candidates {
-            while donor_end < donor_candidates.len()
-                && donor_candidates[donor_end].pos + 2 <= acceptor.pos
-            {
-                donor_end += 1;
-            }
-            for donor in &donor_candidates[..donor_end] {
-                if self.motif_pairs.contains(donor.motif, acceptor.motif)
-                    && prob_prod_logit(donor.logit, acceptor.logit) > 0.0
-                {
-                    introns.push((donor.pos, acceptor.pos + 1));
+            } else {
+                let l = self.acceptor.score(&feat);
+                if l > 0.0 {
+                    acceptors.push((pos + 1, l));
                 }
             }
         }
-        introns.sort_unstable();
-        introns
+        (donors, acceptors)
     }
-}
 
-pub fn predict_transcripts<F: Fn(StrandView<'_>, Span) -> Vec<Span> + Sync>(
-    predict: F,
-    transcripts: &[Transcript],
-    genome: &IndexedGenome<'_>,
-) -> Vec<Transcript> {
-    let mut order: Vec<usize> = (0..transcripts.len()).collect();
-    order.sort_unstable_by_key(|&idx| -(transcripts[idx].span.1 - transcripts[idx].span.0));
-    let computed: Vec<_> = order
-        .into_par_iter()
-        .map(|idx| {
-            let transcript = &transcripts[idx];
-            let predicted = transcript.strand_enum().and_then(|strand| {
-                let view = genome.view(&transcript.seqid, strand)?;
-                let seq_len = view.seq.len() as i64;
-                let oriented_span =
-                    orient_interval(transcript.span.0, transcript.span.1, strand, seq_len);
-                let mut introns: Vec<_> = predict(view, oriented_span)
-                    .into_iter()
-                    .map(|(start, end)| orient_interval(start, end, strand, seq_len))
-                    .collect();
-                introns.sort_unstable();
-                Some(Transcript {
-                    introns,
-                    ..transcript.clone()
+    fn predict_txs<'a>(&self, txs: &[&'a Tx], genome: &IndexedGenome<'_>) -> Vec<SpliceSites<'a>> {
+        txs.par_iter()
+            .filter_map(|&tx| {
+                let (seq, haar) = genome.view(&tx.seqid, tx.strand)?;
+                let len = seq.len() as i64;
+                let sp = tx.span();
+                let (d, a) =
+                    self.predict_scored(seq, haar, orient_interval(sp.0, sp.1, tx.strand, len));
+                let map = |xs: Vec<ScoredSite>| {
+                    let mut v: Vec<i64> = xs
+                        .into_iter()
+                        .map(|(p, _)| orient_interval(p, p, tx.strand, len).0)
+                        .collect();
+                    v.sort_unstable();
+                    v
+                };
+                Some(SpliceSites {
+                    tx,
+                    donors: map(d),
+                    acceptors: map(a),
                 })
-            });
-            (idx, predicted)
-        })
-        .collect();
-    let mut slots = vec![None; transcripts.len()];
-    for (idx, predicted) in computed {
-        slots[idx] = predicted;
+            })
+            .collect()
     }
-    slots.into_iter().flatten().collect()
 }
 
-pub fn select_canonical_transcripts(transcripts: &[Transcript]) -> Vec<Transcript> {
-    let mut by_gene: BTreeMap<(&str, Strand, &str), Vec<&Transcript>> = BTreeMap::new();
-    for tr in transcripts {
-        if let Some(strand) = tr.strand_enum()
-            && tr.span.1 >= tr.span.0
-        {
+fn select_canonical(txs: &[Tx], use_cds: bool) -> Vec<&Tx> {
+    let mut by_gene: BTreeMap<(&str, Strand, &str), Vec<&Tx>> = BTreeMap::new();
+    for tr in txs {
+        if use_cds && tr.cds.is_empty() {
+            continue;
+        }
+        let sp = if use_cds {
+            (tr.cds[0].0, tr.cds.last().unwrap().1)
+        } else {
+            tr.span()
+        };
+        if sp.1 >= sp.0 {
             by_gene
-                .entry((&tr.seqid, strand, &tr.gid))
+                .entry((&tr.seqid, tr.strand, &tr.gid))
                 .or_default()
                 .push(tr);
         }
     }
+    let exon_len = |tr: &Tx| {
+        let (sp, ivs) = if use_cds {
+            (
+                (tr.cds[0].0, tr.cds.last().unwrap().1),
+                crate::gff3::gaps(&tr.cds),
+            )
+        } else {
+            (tr.span(), tr.introns())
+        };
+        sp.1 - sp.0 + 1 - ivs.iter().map(|&(s, e)| e - s + 1).sum::<i64>()
+    };
     by_gene
         .into_values()
-        .map(|gene_transcripts| {
-            gene_transcripts
-                .into_iter()
-                .max_by(|lhs, rhs| cmp_canonical_pref(lhs, rhs))
+        .map(|g| {
+            g.into_iter()
+                .max_by(|a, b| {
+                    exon_len(a)
+                        .cmp(&exon_len(b))
+                        .then_with(|| b.tid.cmp(&a.tid))
+                })
                 .unwrap()
-                .clone()
         })
         .collect()
 }
 
-pub fn assign_locus_folds(transcripts: &[Transcript], n_folds: usize) -> Vec<usize> {
-    let fold_count = n_folds.max(1);
-    let mut folds = vec![0usize; transcripts.len()];
-    for (locus_idx, group) in group_loci(transcripts).into_iter().enumerate() {
-        for tx_idx in group {
-            folds[tx_idx] = locus_idx % fold_count;
+fn locus_folds(txs: &[&Tx]) -> Vec<usize> {
+    let mut by_strand: BTreeMap<StrandKey<'_>, Vec<(i64, i64, usize)>> = BTreeMap::new();
+    for (idx, tr) in txs.iter().enumerate() {
+        let sp = tr.span();
+        if sp.1 >= sp.0 {
+            by_strand
+                .entry((&tr.seqid, tr.strand))
+                .or_default()
+                .push((sp.0, sp.1, idx));
         }
+    }
+    let (mut folds, mut locus) = (vec![0; txs.len()], 0);
+    for mut entries in by_strand.into_values() {
+        entries.sort_unstable();
+        let mut cur_end = i64::MIN;
+        for (start, end, idx) in entries {
+            if start > cur_end {
+                locus += usize::from(cur_end != i64::MIN);
+                cur_end = end;
+            } else {
+                cur_end = cur_end.max(end);
+            }
+            folds[idx] = locus % STUDY_FOLDS;
+        }
+        locus += 1;
     }
     folds
 }
 
-pub fn predict_self(transcripts: &[Transcript], strand_seqs: &StrandSeqs<'_>) -> Vec<Transcript> {
-    let genome = IndexedGenome::build(transcripts, strand_seqs);
-    match SpliceModel::fit(transcripts, &genome) {
-        Some(model) => predict_transcripts(
-            |view, span| model.predict_introns(view, span),
-            transcripts,
-            &genome,
-        ),
-        None => predict_transcripts(|_, _| Vec::new(), transcripts, &genome),
+fn orient_items<'a>(
+    txs: &[&'a Tx],
+    genome: &IndexedGenome<'_>,
+) -> Vec<(&'a str, Strand, Span, Vec<Span>)> {
+    txs.par_iter()
+        .filter_map(|&tr| {
+            let (seq, _) = genome.view(&tr.seqid, tr.strand)?;
+            let (sp, ivs) = tr.oriented(seq.len() as i64, false)?;
+            Some((tr.seqid.as_str(), tr.strand, sp, ivs))
+        })
+        .collect()
+}
+
+pub fn predict_self<'a>(txs: &'a [Tx], strand_seqs: &StrandSeqs<'_>) -> Vec<SpliceSites<'a>> {
+    let genome = IndexedGenome::build(txs, strand_seqs);
+    let refs: Vec<&Tx> = txs.iter().collect();
+    match SpliceModel::fit(&genome, &orient_items(&refs, &genome)) {
+        Some(model) => model.predict_txs(&refs, &genome),
+        None => refs
+            .into_iter()
+            .map(|tx| SpliceSites {
+                tx,
+                donors: Vec::new(),
+                acceptors: Vec::new(),
+            })
+            .collect(),
     }
 }
 
-pub fn run_study(transcripts: &[Transcript], strand_seqs: &StrandSeqs<'_>) -> EvalReport {
-    let canonical = select_canonical_transcripts(transcripts);
-    let genome = IndexedGenome::build(&canonical, strand_seqs);
-    let folds = assign_locus_folds(&canonical, STUDY_FOLDS);
-    let mut predictions = Vec::with_capacity(canonical.len());
+pub fn run_study(txs: &[Tx], strand_seqs: &StrandSeqs<'_>) -> EvalReport {
+    let canonical = select_canonical(txs, false);
+    let genome = IndexedGenome::build(txs, strand_seqs);
+    let folds = locus_folds(&canonical);
+    let mut preds = Vec::with_capacity(canonical.len());
     for fold in 0..STUDY_FOLDS {
         let (mut train, mut test) = (Vec::new(), Vec::new());
-        for (transcript, &tx_fold) in canonical.iter().zip(&folds) {
-            if tx_fold == fold {
-                test.push(transcript.clone());
+        for (&tr, &f) in canonical.iter().zip(&folds) {
+            if f == fold {
+                test.push(tr);
             } else {
-                train.push(transcript.clone());
+                train.push(tr);
             }
         }
-        if let Some(model) = SpliceModel::fit(&train, &genome) {
-            predictions.extend(predict_transcripts(
-                |view, span| model.predict_introns(view, span),
-                &test,
-                &genome,
-            ));
+        if let Some(model) = SpliceModel::fit(&genome, &orient_items(&train, &genome)) {
+            preds.extend(model.predict_txs(&test, &genome));
         }
     }
-    evaluate_splicing(&canonical, &predictions)
+    evaluate_splicing(&canonical, &preds)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -545,23 +380,22 @@ pub struct RefineStats {
 }
 
 #[inline]
-fn step_orf_base(state: u8, base: u8, allow_stop: bool) -> Option<u8> {
-    match state {
-        0 => Some(if base == 3 { 2 } else { 1 }),
-        1 => Some(3),
-        2 => Some(if base == 0 {
-            4
-        } else if base == 2 {
-            5
-        } else {
-            3
-        }),
-        3 => Some(0),
-        4 if (base == 0 || base == 2) && !allow_stop => None,
-        5 if base == 0 && !allow_stop => None,
-        4 | 5 => Some(0),
-        _ => None,
+fn step_orf(st: u8, b: u8, allow_stop: bool) -> Option<u8> {
+    match (st, b) {
+        (0, 3) => Some(2),
+        (0, _) => Some(1),
+        (1, _) => Some(3),
+        (2, 0) => Some(4),
+        (2, 2) => Some(5),
+        (2, _) => Some(3),
+        (4, 0 | 2) | (5, 0) if !allow_stop => None,
+        _ => Some(0),
     }
+}
+
+#[inline]
+fn scan_no_stop(seq: &[u8], st: u8, lo: i64, hi: i64) -> Option<u8> {
+    (lo..hi).try_fold(st, |s, p| step_orf(s, seq[(p - 1) as usize], false))
 }
 
 fn orient_cds(cds: &[Span], strand: Strand, seq_len: i64) -> Vec<Span> {
@@ -574,50 +408,29 @@ fn orient_cds(cds: &[Span], strand: Strand, seq_len: i64) -> Vec<Span> {
     out
 }
 
-fn cds_valid_orf(cds: &[Span], seq: &[u8]) -> (bool, bool, bool, i64) {
-    let total_len: i64 = cds.iter().map(|&(a, b)| b - a + 1).sum();
-    if total_len < 6 || total_len % 3 != 0 {
-        return (false, false, false, total_len);
+fn cds_valid_orf(cds: &[Span], seq: &[u8]) -> (bool, bool, bool) {
+    let total: i64 = cds.iter().map(|&(a, b)| b - a + 1).sum();
+    if total < 6 || total % 3 != 0 {
+        return (false, false, false);
     }
-    let (mut head, mut tail, mut hi, mut seen, mut st, mut ok) =
-        ([4u8; 3], [4u8; 3], 0usize, 0i64, 0u8, true);
+    let (mut head, mut tail, mut seen, mut st) = ([4u8; 3], [4u8; 3], 0i64, Some(0u8));
     for &(a, b) in cds {
         for &base in &seq[(a - 1) as usize..b as usize] {
-            if hi < 3 {
-                head[hi] = base;
-                hi += 1;
+            if seen < 3 {
+                head[seen as usize] = base;
             }
-            if seen >= total_len - 3 {
-                tail[(seen - (total_len - 3)) as usize] = base;
+            if seen >= total - 3 {
+                tail[(seen - (total - 3)) as usize] = base;
             }
-            if ok {
-                if let Some(next) = step_orf_base(st, base, seen == total_len - 1) {
-                    st = next;
-                } else {
-                    ok = false;
-                }
-            }
+            st = st.and_then(|s| step_orf(s, base, seen == total - 1));
             seen += 1;
         }
     }
-    let has_atg = head == [0, 3, 2];
-    let has_stop = matches!(tail, [3, 0, 0] | [3, 0, 2] | [3, 2, 0]);
-    (has_atg, has_stop, ok && st == 0, total_len)
-}
-
-impl SpliceModel {
-    #[inline]
-    fn site_score(&self, view: StrandView<'_>, pos: i64, is_donor: bool) -> (f64, f64) {
-        let mut feat = [0.0f64; SITE_FEAT_DIM];
-        view.haar.eval_site_features(pos, &mut feat);
-        let clf = if is_donor {
-            &self.donor_classifier
-        } else {
-            &self.acceptor_classifier
-        };
-        let logit = clf.score(&feat);
-        (logit, logit - clf.prior_logit)
-    }
+    (
+        head == [0, 3, 2],
+        matches!(tail, [3, 0, 0] | [3, 0, 2] | [3, 2, 0]),
+        st == Some(0),
+    )
 }
 
 fn prefix_state(seq: &[u8], cds: &[Span], mut idx: usize, mut hi: i64, frame: usize) -> u8 {
@@ -640,7 +453,7 @@ fn prefix_state(seq: &[u8], cds: &[Span], mut idx: usize, mut hi: i64, frame: us
     bases[..need]
         .iter()
         .rev()
-        .fold(0, |st, &b| step_orf_base(st, b, true).unwrap_or(0))
+        .fold(0, |st, &b| step_orf(st, b, true).unwrap_or(0))
 }
 
 fn no_stop(
@@ -654,14 +467,14 @@ fn no_stop(
     while rem > 0 && idx < cds.len() {
         if pos > cds[idx].1 {
             idx += 1;
-            if idx == cds.len() {
-                break;
-            }
-            pos = cds[idx].0;
+            pos = cds.get(idx).map_or(0, |s| s.0);
             continue;
         }
-        let allow = idx + 1 == cds.len() && pos == cds[idx].1;
-        let Some(next) = step_orf_base(st, seq[(pos - 1) as usize], allow) else {
+        let Some(next) = step_orf(
+            st,
+            seq[(pos - 1) as usize],
+            idx + 1 == cds.len() && pos == cds[idx].1,
+        ) else {
             return false;
         };
         st = next;
@@ -671,111 +484,85 @@ fn no_stop(
     true
 }
 
-fn positive_sites(
-    model: &SpliceModel,
-    view: StrandView<'_>,
-    lo: i64,
-    hi: i64,
-    is_donor: bool,
-) -> Vec<(i64, f64)> {
-    let mask = if is_donor {
-        &model.donor_classifier.motif_mask
-    } else {
-        &model.acceptor_classifier.motif_mask
-    };
-    (lo.max(1)..=hi.min(view.seq.len() as i64 - 1))
-        .filter_map(|pos| {
-            let motif = Motif2::at(view.seq, pos)?;
-            if !mask[motif.index()] {
-                return None;
-            }
-            let logit = model.site_score(view, pos, is_donor).0;
-            (logit > 0.0).then_some((pos, logit))
-        })
-        .collect()
+#[inline]
+fn has_site(sites: &[ScoredSite], pos: i64) -> bool {
+    sites.binary_search_by_key(&pos, |&(p, _)| p).is_ok()
+}
+
+#[inline]
+fn sites_in(sites: &[ScoredSite], lo: i64, hi: i64) -> &[ScoredSite] {
+    if hi < lo {
+        return &[];
+    }
+    &sites[sites.partition_point(|&(p, _)| p < lo)..sites.partition_point(|&(p, _)| p <= hi)]
 }
 
 fn refine_tx_cds(
     model: &SpliceModel,
-    view: StrandView<'_>,
-    orig_cds: &[Span],
+    seq: &[u8],
+    haar: &HaarIndex,
+    orig: &[Span],
 ) -> (Vec<Span>, usize) {
-    let mut out = orig_cds.to_vec();
+    let mut out = orig.to_vec();
+    let (donors, acceptors) = model.predict_scored(seq, haar, (out[0].0, out.last().unwrap().1));
     let (mut shifted, mut k, mut frame) = (0usize, 0usize, 0usize);
     while k + 1 < out.len() {
-        let (d, a) = (out[k].1 + 1, out[k + 1].0 - 2);
+        let (d, e) = (out[k].1 + 1, out[k + 1].0 - 1);
         let d_frame = (frame + (out[k].1 - out[k].0 + 1) as usize) % 3;
-        let ((ld, wd), (la, wa)) = if a >= d + 2 {
-            (
-                model.site_score(view, d, true),
-                model.site_score(view, a, false),
-            )
-        } else {
-            (
-                (f64::NEG_INFINITY, f64::NEG_INFINITY),
-                (f64::NEG_INFINITY, f64::NEG_INFINITY),
-            )
-        };
-        if a >= d + 2 && prob_prod_logit(ld, la) >= 0.0 {
+        let (d_ok, e_ok) = (
+            e >= d + 3 && has_site(&donors, d),
+            e >= d + 3 && has_site(&acceptors, e),
+        );
+        if d_ok && e_ok {
             frame = d_frame;
             k += 1;
             continue;
         }
-        let d_lo = (d - HAAR_HALF_WIDTH).max(out[k].0 + if k == 0 { 3 } else { 1 });
-        let d_hi = (d + HAAR_HALF_WIDTH).min(a - 2);
-        let a_lo = (a - HAAR_HALF_WIDTH).max(d + 2);
-        let a_hi = (a + HAAR_HALF_WIDTH).min(out[k + 1].1 - if k + 2 == out.len() { 5 } else { 2 });
-        let d_cands = positive_sites(model, view, d_lo, d_hi, true);
-        let a_cands = positive_sites(model, view, a_lo, a_hi, false);
-        let d_st = prefix_state(view.seq, &out, k, d, d_frame);
+        let (d_lo, e_hi) = (
+            out[k].0 + if k == 0 { 3 } else { 1 },
+            out[k + 1].1 - if k + 2 == out.len() { 3 } else { 1 },
+        );
+        let d_st = prefix_state(seq, &out, k, d, d_frame);
         let mut best: Option<(f64, i64, i64)> = None;
-        for &(nd, dl) in &d_cands {
-            if (d..nd)
-                .try_fold(d_st, |st, p| {
-                    step_orf_base(st, view.seq[(p - 1) as usize], false)
-                })
-                .is_none()
-            {
+        for &(nd, dl) in sites_in(&donors, d_lo, e - 3) {
+            if scan_no_stop(seq, d_st, d, nd).is_none() {
                 continue;
             }
             let nf = (frame + (nd - out[k].0) as usize) % 3;
-            let j_st = prefix_state(view.seq, &out, k, nd, nf);
-            for &(na, al) in &a_cands {
-                if na < nd + 2 || ((nd - d) - (na - a)).rem_euclid(3) != 0 {
+            let j_st = prefix_state(seq, &out, k, nd, nf);
+            for &(ne, el) in sites_in(&acceptors, d + 3, e_hi) {
+                let score = dl + el;
+                if ne < nd + 3
+                    || ((nd - d) - (ne - e)).rem_euclid(3) != 0
+                    || best.is_some_and(|(cur, _, _)| score <= cur)
+                {
                     continue;
                 }
-                let score = prob_prod_logit(dl, al);
-                if score <= 0.0 || best.is_some_and(|(cur, _, _)| score <= cur) {
-                    continue;
-                }
-                let count = if na < a {
-                    (a - na) + ((3 - d_frame) % 3) as i64
+                let count = if ne < e {
+                    (e - ne) + ((3 - d_frame) % 3) as i64
                 } else {
                     ((3 - nf) % 3) as i64
                 };
-                if no_stop(view.seq, &out, k + 1, na + 2, count, j_st) {
-                    best = Some((score, nd, na));
+                if no_stop(seq, &out, k + 1, ne + 1, count, j_st) {
+                    best = Some((score, nd, ne));
                 }
             }
         }
-        if let Some((_, nd, na)) = best {
+        if let Some((_, nd, ne)) = best {
             out[k].1 = nd - 1;
-            out[k + 1].0 = na + 2;
-            shifted += usize::from(nd != d) + usize::from(na != a);
+            out[k + 1].0 = ne + 1;
+            shifted += usize::from(nd != d) + usize::from(ne != e);
             frame = (frame + (out[k].1 - out[k].0 + 1) as usize) % 3;
             k += 1;
             continue;
         }
         let tail = ((3 - d_frame) % 3) as i64;
-        if a >= d + 2
-            && wd < 0.0
-            && wa < 0.0
-            && (a - d + 2).rem_euclid(3) == 0
-            && (d..=a + 1)
-                .try_fold(d_st, |st, p| {
-                    step_orf_base(st, view.seq[(p - 1) as usize], false)
-                })
-                .is_some_and(|st| no_stop(view.seq, &out, k + 1, a + 2, tail, st))
+        if e >= d + 3
+            && !d_ok
+            && !e_ok
+            && (e - d + 1).rem_euclid(3) == 0
+            && scan_no_stop(seq, d_st, d, e + 1)
+                .is_some_and(|st| no_stop(seq, &out, k + 1, e + 1, tail, st))
         {
             out[k].1 = out[k + 1].1;
             out.remove(k + 1);
@@ -787,40 +574,39 @@ fn refine_tx_cds(
 
     let (mut final_cds, mut seg_frame, total) = (Vec::with_capacity(out.len()), 0usize, out.len());
     for (idx, &(ex_lo, ex_hi)) in out.iter().enumerate() {
-        let lo = ex_lo + if idx == 0 { 3 } else { 1 };
-        let hi = ex_hi - if idx + 1 == total { 5 } else { 2 };
+        let (lo, hi) = (
+            ex_lo + if idx == 0 { 3 } else { 1 },
+            ex_hi - if idx + 1 == total { 3 } else { 1 },
+        );
         let mut pairs = Vec::new();
-        if hi >= lo + 2 {
-            let d_cands = positive_sites(model, view, lo, hi - 2, true);
-            let a_cands = positive_sites(model, view, lo + 2, hi, false);
-            for &(d, dl) in &d_cands {
+        if hi >= lo + 3 {
+            let e_cands = sites_in(&acceptors, lo + 3, hi);
+            for &(d, dl) in sites_in(&donors, lo, hi - 3) {
                 let jf = (seg_frame + (d - ex_lo) as usize) % 3;
-                let j_st = prefix_state(view.seq, &out, idx, d, jf);
+                let j_st = prefix_state(seq, &out, idx, d, jf);
                 let tail = ((3 - jf) % 3) as i64;
-                for &(a, al) in &a_cands {
-                    let score = prob_prod_logit(dl, al);
-                    if a >= d + 2
-                        && (a - d + 2).rem_euclid(3) == 0
-                        && score > 0.0
-                        && no_stop(view.seq, &out, idx, a + 2, tail, j_st)
+                for &(e, el) in e_cands {
+                    if e >= d + 3
+                        && (e - d + 1).rem_euclid(3) == 0
+                        && no_stop(seq, &out, idx, e + 1, tail, j_st)
                     {
-                        pairs.push((score, d, a));
+                        pairs.push((dl + el, d, e));
                     }
                 }
             }
         }
         pairs.sort_unstable_by(|x, y| y.0.total_cmp(&x.0));
-        let mut chosen: Vec<(i64, i64)> = Vec::new();
-        for (_, d, a) in pairs {
-            if chosen.iter().all(|&(pd, pa)| a + 3 <= pd || pa + 3 <= d) {
-                chosen.push((d, a));
+        let mut chosen: Vec<Span> = Vec::new();
+        for (_, d, e) in pairs {
+            if chosen.iter().all(|&(pd, pe)| e + 2 <= pd || pe + 2 <= d) {
+                chosen.push((d, e));
             }
         }
         chosen.sort_unstable();
         let mut cur_lo = ex_lo;
-        for (d, a) in chosen {
+        for (d, e) in chosen {
             final_cds.push((cur_lo, d - 1));
-            cur_lo = a + 2;
+            cur_lo = e + 1;
         }
         final_cds.push((cur_lo, ex_hi));
         seg_frame = (seg_frame + (ex_hi - ex_lo + 1) as usize) % 3;
@@ -828,83 +614,63 @@ fn refine_tx_cds(
     (final_cds, shifted)
 }
 
-pub fn refine_dataset(dataset: &mut Gff3Dataset, strand_seqs: &StrandSeqs<'_>) -> RefineStats {
+pub fn refine_dataset(ds: &mut Gff3, strand_seqs: &StrandSeqs<'_>) -> RefineStats {
     let mut stats = RefineStats {
-        total_tx: dataset.txs.len(),
+        total_tx: ds.txs.iter().filter(|t| !t.cds.is_empty()).count(),
         ..Default::default()
     };
-    let raw_txs: Vec<Transcript> = dataset.txs.iter().map(|t| t.to_transcript()).collect();
-    let canonical = select_canonical_transcripts(&raw_txs);
-    let genome = IndexedGenome::build(&raw_txs, strand_seqs);
-    let tx_by_tid: HashMap<&str, _> = dataset.txs.iter().map(|t| (t.tid.as_str(), t)).collect();
-    let valid_raw: Vec<Transcript> = canonical
+    let genome = IndexedGenome::build(&ds.txs, strand_seqs);
+    let clean: Vec<_> = select_canonical(&ds.txs, true)
         .into_iter()
         .filter_map(|tr| {
-            let strand = tr.strand_enum()?;
-            let view = genome.view(&tr.seqid, strand)?;
-            let cds = orient_cds(
-                &tx_by_tid[tr.tid.as_str()].cds,
-                strand,
-                view.seq.len() as i64,
-            );
-            let (_, _, ok, _) = cds_valid_orf(&cds, view.seq);
-            ok.then_some(tr)
-        })
-        .collect();
-    let valid_oriented: Vec<OrientedTx<'_>> = valid_raw
-        .iter()
-        .filter_map(|tr| orient_transcript(tr, &genome))
-        .collect();
-    let motifs = MotifPairFilter::gt_ag();
-    let clean: Vec<OrientedTx<'_>> = valid_oriented
-        .into_iter()
-        .filter(|otx| {
-            genome.view(otx.seqid, otx.strand).is_some_and(|view| {
-                otx.introns
-                    .iter()
-                    .all(|&(s, e)| e - s + 1 >= MIN_INTRON_LEN && motifs.intron_ok(view.seq, s, e))
-            })
+            let (seq, _) = genome.view(&tr.seqid, tr.strand)?;
+            let len = seq.len() as i64;
+            if !cds_valid_orf(&orient_cds(&tr.cds, tr.strand, len), seq).2 {
+                return None;
+            }
+            let (sp, ivs) = tr.oriented(len, true)?;
+            ivs.iter()
+                .all(|&(s, e)| e - s + 1 >= MIN_INTRON_LEN && is_gt_ag(seq, s, e))
+                .then_some((tr.seqid.as_str(), tr.strand, sp, ivs))
         })
         .collect();
     stats.clean_tx = clean.len();
-    stats.clean_introns = clean.iter().map(|t| t.introns.len()).sum();
-    if stats.clean_introns < SITE_FEAT_DIM {
-        stats.passed_through = true;
-        return stats;
-    }
-    let Some(model) = SpliceModel::fit_oriented(&clean, &genome) else {
+    stats.clean_introns = clean.iter().map(|t| t.3.len()).sum();
+    let Some(model) = (stats.clean_introns >= SITE_FEAT_DIM)
+        .then(|| SpliceModel::fit(&genome, &clean))
+        .flatten()
+    else {
         stats.passed_through = true;
         return stats;
     };
-
-    let edits: Vec<_> = dataset
+    let edits: Vec<_> = ds
         .txs
         .par_iter()
         .map(|tr| {
-            let Some(view) = genome.view(&tr.seqid, tr.strand) else {
-                return (None, 0usize);
-            };
-            let seq_len = view.seq.len() as i64;
-            let orig_cds = orient_cds(&tr.cds, tr.strand, seq_len);
-            let (atg, stop, _, _) = cds_valid_orf(&orig_cds, view.seq);
-            let all_gt_ag = orig_cds.windows(2).all(|w| {
-                w[1].0 <= w[0].1 + 1
-                    || (w[1].0 - w[0].1 > MIN_INTRON_LEN
-                        && model
-                            .motif_pairs
-                            .intron_ok(view.seq, w[0].1 + 1, w[1].0 - 1))
-            });
-            if !atg || !stop || !all_gt_ag {
-                return (None, 0usize);
+            if tr.cds.is_empty() {
+                return (None, 0);
             }
-            let (new_cds, sh) = refine_tx_cds(&model, view, &orig_cds);
-            let changed =
-                Some(orient_cds(&new_cds, tr.strand, seq_len)).filter(|cds| *cds != tr.cds);
-            (changed, sh)
+            let Some((seq, haar)) = genome.view(&tr.seqid, tr.strand) else {
+                return (None, 0);
+            };
+            let len = seq.len() as i64;
+            let orig = orient_cds(&tr.cds, tr.strand, len);
+            let (atg, stop, _) = cds_valid_orf(&orig, seq);
+            let ok_gt_ag = orig.windows(2).all(|w| {
+                w[1].0 <= w[0].1 + 1
+                    || (w[1].0 - w[0].1 > MIN_INTRON_LEN && is_gt_ag(seq, w[0].1 + 1, w[1].0 - 1))
+            });
+            if !atg || !stop || !ok_gt_ag {
+                return (None, 0);
+            }
+            let (new_cds, sh) = refine_tx_cds(&model, seq, haar, &orig);
+            (
+                Some(orient_cds(&new_cds, tr.strand, len)).filter(|c| *c != tr.cds),
+                sh,
+            )
         })
         .collect();
-
-    for (tr, (new_cds, sh)) in dataset.txs.iter_mut().zip(edits) {
+    for (tr, (new_cds, sh)) in ds.txs.iter_mut().zip(edits) {
         if let Some(cds) = new_cds {
             tr.apply_cds(cds);
             stats.repaired_tx += 1;
