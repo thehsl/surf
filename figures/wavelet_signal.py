@@ -16,7 +16,7 @@ from numpy.typing import NDArray
 PathInput: TypeAlias = str | PathLike[str]
 ComplexMapping: TypeAlias = Literal["MK", "WS", "RY"]
 
-DEFAULT_SCALES: tuple[int, ...] = (4, 5, 6, 16, 64)
+DEFAULT_SCALES: tuple[int, ...] = (4, 5, 6, 16, 64, 256)
 DEFAULT_WINDOW_FN: str = "boxcar"
 
 LUT = np.full(256, 4, np.uint8)
