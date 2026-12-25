@@ -46,7 +46,6 @@ fn integration_train_and_predict_pipelines() {
 
     assert_eq!(train_summary.contigs, 2);
     assert_eq!(train_summary.total_bp, 32);
-    assert_eq!(train_summary.plus_sites, 30);
     assert_eq!(train_summary.plus_donors, 1);
     assert_eq!(train_summary.plus_acceptors, 1);
     assert_eq!(train_summary.window, 4);

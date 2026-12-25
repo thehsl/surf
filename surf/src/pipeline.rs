@@ -11,7 +11,6 @@ use crate::wavelet::FeatureExtractor;
 pub struct TrainSummary {
     pub contigs: usize,
     pub total_bp: usize,
-    pub plus_sites: usize,
     pub plus_donors: usize,
     pub plus_acceptors: usize,
     pub window: usize,
@@ -57,7 +56,6 @@ impl<'a> TrainPipeline<'a> {
         seqids.sort_unstable();
         let empty = PlusStrandLabels::default();
         let mut total_bp = 0usize;
-        let mut plus_sites = 0usize;
         let mut plus_donors = 0usize;
         let mut plus_acceptors = 0usize;
         let mut contigs = Vec::with_capacity(seqids.len());
@@ -65,7 +63,6 @@ impl<'a> TrainPipeline<'a> {
             let seq = &genome[*seqid];
             let site_labels = labels.get(*seqid).unwrap_or(&empty);
             total_bp += seq.len();
-            plus_sites += num_site_positions(seq.len());
             plus_donors += site_labels.donors.len();
             plus_acceptors += site_labels.acceptors.len();
             contigs.push(TrainingContig {
@@ -78,7 +75,6 @@ impl<'a> TrainPipeline<'a> {
         let summary = TrainSummary {
             contigs: contigs.len(),
             total_bp,
-            plus_sites,
             plus_donors,
             plus_acceptors,
             window: self.extractor.config().max_window(),

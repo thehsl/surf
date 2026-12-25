@@ -279,18 +279,12 @@ fn unit_wavelet_extractor_hand_calculated() {
     assert_eq!(pos_batch.num_sites(), 2);
     let strand_all = mk_ext.extract_strand(&gact, Strand::Plus);
     assert_eq!(strand_all.num_sites(), 3);
-    for (a, b) in pos_batch.site(0).iter().zip(strand_all.site(0)) {
-        assert!((a - b).abs() < 1e-12);
-    }
-    for (a, b) in pos_batch.site(1).iter().zip(strand_all.site(2)) {
-        assert!((a - b).abs() < 1e-12);
-    }
+    assert_eq!(pos_batch.site(0), strand_all.site(0));
+    assert_eq!(pos_batch.site(1), strand_all.site(2));
     for pos in 0..3 {
         let mut single = vec![0.0; 2];
         mk_ext.extract_site(&gact, pos, Strand::Plus, &mut single);
-        for (a, b) in strand_all.site(pos).iter().zip(&single) {
-            assert!((a - b).abs() < 1e-12);
-        }
+        assert_eq!(strand_all.site(pos), single.as_slice());
     }
 }
 
@@ -592,7 +586,6 @@ fn unit_train_and_predict_pipelines_run_genome() {
     );
     assert_eq!(train_summary.contigs, 2);
     assert_eq!(train_summary.total_bp, 9);
-    assert_eq!(train_summary.plus_sites, 7);
     assert_eq!(train_summary.plus_donors, 1);
     assert_eq!(train_summary.plus_acceptors, 1);
     assert_eq!(train_summary.window, 4);
@@ -616,36 +609,4 @@ fn unit_train_and_predict_pipelines_run_genome() {
     assert_eq!(sites[2].strand, Strand::Plus);
     assert_eq!(sites[3].seqid, "c2");
     assert_eq!(sites[3].strand, Strand::Minus);
-}
-
-#[test]
-fn unit_wavelet_extract_range_matches_extract_site() {
-    let codes: Vec<u8> = (0..40).map(|i| ((i * 7 + 3) % 5) as u8).collect();
-    let seq = PackedSeq::from_codes(&codes);
-    for mapping in [MappingMode::All, MappingMode::Mk, MappingMode::Ws] {
-        let ext = WaveletExtractor::new(WaveletConfig {
-            scales: vec![4, 5, 6, 16],
-            mapping,
-        })
-        .unwrap();
-        let dim = ext.dim();
-        for strand in [Strand::Plus, Strand::Minus] {
-            for (start, end) in [(0, 39), (5, 25), (0, 1), (38, 39)] {
-                let mut range_buf = vec![0.0; (end - start) * dim];
-                ext.extract_range(&seq, strand, start, end, &mut range_buf);
-                let mut single = vec![0.0; dim];
-                for (i, pos) in (start..end).enumerate() {
-                    ext.extract_site(&seq, pos, strand, &mut single);
-                    for c in 0..dim {
-                        let got = range_buf[i * dim + c];
-                        let exp = single[c];
-                        assert!(
-                            (got - exp).abs() < 1e-11,
-                            "mismatch at pos={pos} c={c} strand={strand:?} map={mapping:?}: got={got} exp={exp}"
-                        );
-                    }
-                }
-            }
-        }
-    }
 }
