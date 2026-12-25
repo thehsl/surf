@@ -182,10 +182,9 @@ def extract_centered_windows(
     codes: NDArray[np.uint8],
     targets: Sequence[int] | NDArray[np.int64],
     window_len: int,
-    mask_site: bool = True,
 ) -> NDArray[np.uint8]:
-    if window_len < 2:
-        raise ValueError(f"window_len must be >= 2: {window_len}")
+    if window_len < 3:
+        raise ValueError(f"window_len must be >= 3: {window_len}")
     t = np.atleast_1d(np.asarray(targets, dtype=np.int64))
     if len(t) == 0:
         return np.empty((0, window_len), dtype=np.uint8)
@@ -197,8 +196,7 @@ def extract_centered_windows(
         return np.full((len(t), window_len), 4, dtype=np.uint8)
     clipped = np.clip(pos, 0, len(codes) - 1)
     out = np.where(valid, codes[clipped], np.uint8(4)).astype(np.uint8)
-    if mask_site:
-        out[:, center : center + 2] = np.uint8(4)
+    out[:, center : center + 2] = np.uint8(4)
     return out
 
 
@@ -213,7 +211,7 @@ def wavelet_features(
     if len(t) == 0:
         return np.empty((0, dim), dtype=np.float32)
     max_w = spec.max_window()
-    win = extract_centered_windows(codes, t, max_w, mask_site=True)
+    win = extract_centered_windows(codes, t, max_w)
     if spec.mapping is not None:
         sig = map_table(spec.mapping)[win][:, :, None]
     else:

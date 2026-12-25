@@ -18,15 +18,6 @@ pub enum ComplexMapping {
 }
 
 impl ComplexMapping {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.to_ascii_uppercase().as_str() {
-            "MK" => Some(Self::Mk),
-            "WS" => Some(Self::Ws),
-            "RY" => Some(Self::Ry),
-            _ => None,
-        }
-    }
-
     #[inline]
     pub const fn map_base(self, code: u8) -> Complex64 {
         match (self, code) {
@@ -42,16 +33,6 @@ impl ComplexMapping {
             (Self::Ry, 3) => Complex64::new(0.0, -1.0),
             _ => Complex64::new(0.0, 0.0),
         }
-    }
-}
-
-pub trait BaseMapper: Sync {
-    fn map_slice(&self, codes: &[u8]) -> Vec<Complex64>;
-}
-
-impl BaseMapper for ComplexMapping {
-    fn map_slice(&self, codes: &[u8]) -> Vec<Complex64> {
-        codes.iter().map(|&code| self.map_base(code)).collect()
     }
 }
 

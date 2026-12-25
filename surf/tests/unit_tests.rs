@@ -11,10 +11,10 @@ use surf::annotate::{
 };
 use surf::gff3::{read_plus_splice_sites, read_plus_splice_sites_from, write_gff3, write_gff3_to};
 use surf::io::{CliCommand, TextReader, TextWriter, default_output, parse_cli_from};
-use surf::mapping::{BaseMapper, ComplexMapping, MappingMode, ortho_base};
+use surf::mapping::{ComplexMapping, MappingMode, ortho_base};
 use surf::pipeline::{PredictPipeline, TrainPipeline};
 use surf::seq::{
-    Genome, PackedSeq, Strand, base_code, complement_code, read_fasta, read_fasta_from, revcomp,
+    Genome, PackedSeq, Strand, base_code, complement_code, read_fasta, read_fasta_from,
 };
 use surf::site::{PlusStrandLabels, PredictedSpliceSite, SpliceSiteKind, num_site_positions};
 use surf::wavelet::{
@@ -51,10 +51,7 @@ fn unit_complement_code() {
 }
 
 #[test]
-fn unit_strand_parse_and_as_str() {
-    assert_eq!(Strand::parse("+"), Some(Strand::Plus));
-    assert_eq!(Strand::parse("-"), Some(Strand::Minus));
-    assert_eq!(Strand::parse("."), None);
+fn unit_strand_as_str() {
     assert_eq!(Strand::Plus.as_str(), "+");
     assert_eq!(Strand::Minus.as_str(), "-");
 }
@@ -93,13 +90,6 @@ fn unit_packed_seq_operations() {
 }
 
 #[test]
-fn unit_revcomp() {
-    assert_eq!(revcomp(&[0, 1, 2, 3, 4]), vec![4, 0, 1, 2, 3]);
-    assert_eq!(revcomp(&[0, 0, 1]), vec![2, 3, 3]);
-    assert_eq!(revcomp(&[]), Vec::<u8>::new());
-}
-
-#[test]
 fn unit_read_fasta_from_and_file() {
     let raw = b">c1 desc\nAC\nGT\n>c2\ntn\n";
     let genome = read_fasta_from(&mut Cursor::new(&raw[..]), "mem").unwrap();
@@ -134,12 +124,7 @@ fn unit_splice_site_kind_and_positions() {
 }
 
 #[test]
-fn unit_complex_mapping_parse_and_map_base() {
-    assert_eq!(ComplexMapping::parse("mk"), Some(ComplexMapping::Mk));
-    assert_eq!(ComplexMapping::parse("WS"), Some(ComplexMapping::Ws));
-    assert_eq!(ComplexMapping::parse("Ry"), Some(ComplexMapping::Ry));
-    assert_eq!(ComplexMapping::parse("bad"), None);
-
+fn unit_complex_mapping_map_base() {
     assert_eq!(ComplexMapping::Mk.map_base(0), Complex64::new(1.0, 0.0));
     assert_eq!(ComplexMapping::Mk.map_base(1), Complex64::new(-1.0, 0.0));
     assert_eq!(ComplexMapping::Mk.map_base(2), Complex64::new(0.0, 1.0));
@@ -155,21 +140,6 @@ fn unit_complex_mapping_parse_and_map_base() {
     assert_eq!(ComplexMapping::Ry.map_base(1), Complex64::new(0.0, 1.0));
     assert_eq!(ComplexMapping::Ry.map_base(2), Complex64::new(-1.0, 0.0));
     assert_eq!(ComplexMapping::Ry.map_base(3), Complex64::new(0.0, -1.0));
-}
-
-#[test]
-fn unit_base_mapper_map_slice() {
-    let mapped = ComplexMapping::Mk.map_slice(&[0, 1, 2, 3, 4]);
-    assert_eq!(
-        mapped,
-        vec![
-            Complex64::new(1.0, 0.0),
-            Complex64::new(-1.0, 0.0),
-            Complex64::new(0.0, 1.0),
-            Complex64::new(0.0, -1.0),
-            Complex64::new(0.0, 0.0),
-        ]
-    );
 }
 
 #[test]
@@ -328,7 +298,7 @@ fn unit_wavelet_extractor_hand_calculated_and_non_canonical_masking() {
     }
 
     let gact = PackedSeq::from_codes(&[2, 0, 1, 3]);
-    let rc_gact = PackedSeq::from_codes(&revcomp(&[2, 0, 1, 3]));
+    let rc_gact = PackedSeq::from_codes(&[0, 2, 3, 1]);
     let mut minus_out = vec![0.0; 2];
     let mut plus_rc_out = vec![0.0; 2];
     mk_ext.extract_site(&gact, 1, Strand::Minus, &mut minus_out);

@@ -32,15 +32,6 @@ pub enum Strand {
 
 impl Strand {
     #[inline]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "+" => Some(Self::Plus),
-            "-" => Some(Self::Minus),
-            _ => None,
-        }
-    }
-
-    #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Plus => "+",
@@ -180,12 +171,4 @@ pub fn read_fasta(path: &Path) -> Result<Genome, String> {
     let genome = read_fasta_from(reader.reader(), &label)?;
     reader.finish().map_err(|e| format!("{label}: {e}"))?;
     Ok(genome)
-}
-
-pub fn revcomp(codes: &[u8]) -> Vec<u8> {
-    codes
-        .iter()
-        .rev()
-        .map(|&code| complement_code(code))
-        .collect()
 }

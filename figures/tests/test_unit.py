@@ -102,22 +102,16 @@ class TestWaveletSignalUnit(unittest.TestCase):
 
     def test_extract_centered_windows(self) -> None:
         _, codes = wavelet_signal.encode_dna("AACCGGTT")
-        w_masked = wavelet_signal.extract_centered_windows(
-            codes, [2], window_len=4, mask_site=True
-        )
+        w_masked = wavelet_signal.extract_centered_windows(codes, [2], window_len=4)
         np.testing.assert_array_equal(
             w_masked, np.array([[0, 4, 4, 2]], dtype=np.uint8)
         )
 
-        w_raw = wavelet_signal.extract_centered_windows(
-            codes, [2], window_len=4, mask_site=False
-        )
-        np.testing.assert_array_equal(w_raw, np.array([[0, 1, 1, 2]], dtype=np.uint8))
+        w_edge = wavelet_signal.extract_centered_windows(codes, [0], window_len=4)
+        np.testing.assert_array_equal(w_edge, np.array([[4, 4, 4, 1]], dtype=np.uint8))
 
-        w_edge = wavelet_signal.extract_centered_windows(
-            codes, [0], window_len=4, mask_site=False
-        )
-        np.testing.assert_array_equal(w_edge, np.array([[4, 0, 0, 1]], dtype=np.uint8))
+        with self.assertRaises(ValueError):
+            wavelet_signal.extract_centered_windows(codes, [0], window_len=2)
 
     def test_wavelet_features_hand_calculated_and_non_canonical_masking(self) -> None:
         inv_s2 = 1.0 / math.sqrt(2.0)
