@@ -3,7 +3,7 @@ use std::process::Command;
 
 use surf::annotate::ModelStore;
 use surf::glm::{GlmModelStore, GlmTrainer};
-use surf::mapping::MappingMode;
+use surf::mapping::ComplexMapping;
 use surf::pipeline::{PredictPipeline, TrainPipeline};
 use surf::seq::{base_code, complement_code};
 use surf::wavelet::{WaveletConfig, WaveletExtractor};
@@ -48,7 +48,7 @@ fn integration_train_and_predict_pipelines() {
     let extractor = WaveletExtractor::new(WaveletConfig {
         scales: vec![4, 6, 16],
         cycles: vec![0, 1, 2],
-        mapping: MappingMode::Ortho,
+        mapping: ComplexMapping::Ws,
     })
     .unwrap();
     let store = GlmModelStore;
@@ -63,7 +63,7 @@ fn integration_train_and_predict_pipelines() {
     assert_eq!(train_summary.donors, 2);
     assert_eq!(train_summary.acceptors, 2);
     assert_eq!(train_summary.window, 16);
-    assert_eq!(train_summary.dim, 54);
+    assert_eq!(train_summary.dim, 18);
 
     let model = store.load(&model_path).unwrap();
     let predict_pipeline = PredictPipeline::new(&extractor, model.as_ref());
@@ -108,7 +108,7 @@ fn integration_cli_train_and_predict_modes() {
         .arg("--cycles")
         .arg("0,1,2")
         .arg("-m")
-        .arg("ortho")
+        .arg("WS")
         .output()
         .unwrap();
     assert!(

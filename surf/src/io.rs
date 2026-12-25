@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 
 use clap::Parser;
 
-use crate::mapping::MappingMode;
+use crate::mapping::ComplexMapping;
 use crate::wavelet::WaveletConfig;
 
 const IO_BUF: usize = 1 << 20;
@@ -161,7 +161,7 @@ struct RawCli {
 pub struct WaveletOverrides {
     pub scales: Option<Vec<usize>>,
     pub cycles: Option<Vec<usize>>,
-    pub mapping: Option<MappingMode>,
+    pub mapping: Option<ComplexMapping>,
 }
 
 impl WaveletOverrides {
@@ -258,12 +258,10 @@ fn build_cli_command(raw: RawCli) -> Result<CliCommand, String> {
         None => None,
     };
     let mapping = match raw.mapping {
-        Some(ref m_raw) => Some(MappingMode::parse(m_raw).ok_or_else(|| {
-            format!(
-                "invalid mapping '{}' (expected ortho, MK, WS, or RY)",
-                m_raw
-            )
-        })?),
+        Some(ref m_raw) => Some(
+            ComplexMapping::parse(m_raw)
+                .ok_or_else(|| format!("invalid mapping '{}' (expected MK, WS, or RY)", m_raw))?,
+        ),
         None => None,
     };
     let overrides = WaveletOverrides {

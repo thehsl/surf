@@ -24,11 +24,11 @@ import wavelet_signal
 
 class TestWaveletSignalUnit(unittest.TestCase):
     def test_normalize_mapping(self) -> None:
-        self.assertIsNone(wavelet_signal.normalize_mapping(None))
-        self.assertIsNone(wavelet_signal.normalize_mapping("ortho"))
         self.assertEqual(wavelet_signal.normalize_mapping("mk"), "MK")
         self.assertEqual(wavelet_signal.normalize_mapping("WS"), "WS")
         self.assertEqual(wavelet_signal.normalize_mapping("ry"), "RY")
+        with self.assertRaises(ValueError):
+            wavelet_signal.normalize_mapping("ortho")
         with self.assertRaises(ValueError):
             wavelet_signal.normalize_mapping("invalid")
 
@@ -98,7 +98,7 @@ class TestWaveletSignalUnit(unittest.TestCase):
         self.assertEqual(spec_def.scales, wavelet_signal.DEFAULT_SCALES)
         self.assertEqual(spec_def.cycles, wavelet_signal.DEFAULT_CYCLES)
         self.assertEqual(spec_def.max_window(), max(wavelet_signal.DEFAULT_SCALES))
-        self.assertEqual(spec_def.n_channels(), 3)
+        self.assertEqual(spec_def.mapping, "WS")
         expected_pairs = sum(
             1
             for w in wavelet_signal.DEFAULT_SCALES
@@ -107,14 +107,13 @@ class TestWaveletSignalUnit(unittest.TestCase):
         )
         self.assertEqual(
             spec_def.feature_dim(),
-            expected_pairs * 6,
+            expected_pairs * 2,
         )
 
         spec_mk = wavelet_signal.WaveletSpec(
             scales=(3, 4), cycles=(0, 1, 2), mapping="MK"
         )
         self.assertEqual(spec_mk.max_window(), 4)
-        self.assertEqual(spec_mk.n_channels(), 1)
         self.assertEqual(
             spec_mk.valid_pairs(), ((3, 0), (3, 1), (4, 0), (4, 1), (4, 2))
         )
@@ -184,32 +183,10 @@ class TestWaveletSignalUnit(unittest.TestCase):
         feat_agtc = wavelet_signal.wavelet_features(agtc, [1], spec=spec_mk)
         self.assertFalse(np.allclose(feat[0], feat_agtc[0], atol=1e-6))
 
-        spec_ortho = wavelet_signal.WaveletSpec(
-            scales=(4,),
-            cycles=(1,),
-            mapping=None,
-        )
-        feat_o = wavelet_signal.wavelet_features(acgt, [1], spec=spec_ortho)
-        self.assertEqual(feat_o.shape, (1, 6))
-        expected_o = np.array([0.0, -0.5, 0.0, -0.5, -inv_s2, 0.0], dtype=np.float32)
-        np.testing.assert_allclose(feat_o[0], expected_o, atol=1e-6)
-
         empty = wavelet_signal.wavelet_features(acgt, [], spec=spec_mk)
         self.assertEqual(empty.shape, (0, 2))
 
     def test_component_layout(self) -> None:
-        spec_o = wavelet_signal.WaveletSpec(scales=(4, 8), cycles=(1,), mapping=None)
-        s_idx, c_idx, p_idx = spec_o.component_layout()
-        np.testing.assert_array_equal(
-            s_idx, np.array([0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1])
-        )
-        np.testing.assert_array_equal(
-            c_idx, np.array([0, 0, 1, 1, 2, 2, 0, 0, 1, 1, 2, 2])
-        )
-        np.testing.assert_array_equal(
-            p_idx, np.array([0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1])
-        )
-
         spec_m = wavelet_signal.WaveletSpec(scales=(4, 8), cycles=(0, 1), mapping="MK")
         s_m, c_m, p_m = spec_m.component_layout()
         np.testing.assert_array_equal(s_m, np.array([0, 0, 0, 0, 1, 1, 1, 1]))
@@ -339,7 +316,7 @@ class TestWaveletSignalUnit(unittest.TestCase):
         spec_default = _plot.spec_from_args(ns_default)
         self.assertEqual(spec_default.scales, (4, 8, 16))
         self.assertEqual(spec_default.cycles, wavelet_signal.DEFAULT_CYCLES)
-        self.assertIsNone(spec_default.mapping)
+        self.assertEqual(spec_default.mapping, "WS")
 
         labels = lda_ss_loadings_plots.format_scale_labels((4, 8, 16))
         self.assertEqual(labels, ["4", "8", "16"])

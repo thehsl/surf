@@ -29,16 +29,6 @@ COMPLEX_TABLES: dict[ComplexMapping, NDArray[np.complex128]] = {
     "WS": np.array([1.0, -1.0j, 1.0j, -1.0, 0.0], dtype=np.complex128),
     "RY": np.array([1.0, 1.0j, -1.0, -1.0j, 0.0], dtype=np.complex128),
 }
-ORTHO_BASE = np.array(
-    [
-        [1.0 / math.sqrt(2.0), 0.0, 0.5],
-        [0.0, 1.0 / math.sqrt(2.0), -0.5],
-        [0.0, -1.0 / math.sqrt(2.0), -0.5],
-        [-1.0 / math.sqrt(2.0), 0.0, 0.5],
-        [0.0, 0.0, 0.0],
-    ],
-    dtype=np.float64,
-)
 
 
 def parse_scales(raw: str) -> tuple[int, ...]:
@@ -76,7 +66,7 @@ def cycle_wavelet(w: int, cycles: int = 1) -> NDArray[np.complex128]:
 class WaveletSpec:
     scales: tuple[int, ...] = DEFAULT_SCALES
     cycles: tuple[int, ...] = DEFAULT_CYCLES
-    mapping: ComplexMapping | None = None
+    mapping: ComplexMapping = "WS"
 
     def max_window(self) -> int:
         if not self.scales:
@@ -107,29 +97,24 @@ class WaveletSpec:
         for w, m in pairs:
             cycle_wavelet(w, m)
 
-    def n_channels(self) -> int:
-        return 3 if self.mapping is None else 1
-
     def feature_dim(self) -> int:
         self.validate()
-        return len(self.valid_pairs()) * self.n_channels() * 2
+        return len(self.valid_pairs()) * 2
 
     def component_layout(
         self,
     ) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]:
         self.validate()
-        n_ch = self.n_channels()
         scale_pos = {w: idx for idx, w in enumerate(self.scales)}
         s_list: list[int] = []
         c_list: list[int] = []
         p_list: list[int] = []
         for w, _m in self.valid_pairs():
             si = scale_pos[w]
-            for ch in range(n_ch):
-                for part in (0, 1):
-                    s_list.append(si)
-                    c_list.append(ch)
-                    p_list.append(part)
+            for part in (0, 1):
+                s_list.append(si)
+                c_list.append(0)
+                p_list.append(part)
         return (
             np.asarray(s_list, dtype=np.int64),
             np.asarray(c_list, dtype=np.int64),
@@ -154,9 +139,7 @@ class BinarySiteData:
     acceptor: SplitData
 
 
-def normalize_mapping(mapping: str | None) -> ComplexMapping | None:
-    if mapping is None or mapping.lower() == "ortho":
-        return None
+def normalize_mapping(mapping: str) -> ComplexMapping:
     key = mapping.upper()
     if key == "MK":
         return "MK"
@@ -176,10 +159,7 @@ def open_text(path: PathInput) -> IO[str]:
 
 
 def map_table(mapping: ComplexMapping) -> NDArray[np.complex128]:
-    key = normalize_mapping(mapping)
-    if key is None:
-        raise ValueError(f"Unknown complex mapping: {mapping}")
-    return COMPLEX_TABLES[key]
+    return COMPLEX_TABLES[normalize_mapping(mapping)]
 
 
 def encode_dna(seq: str) -> tuple[str, NDArray[np.uint8]]:
@@ -193,7 +173,7 @@ def encode_dna(seq: str) -> tuple[str, NDArray[np.uint8]]:
 
 
 def map_signal(
-    seq: str, mapping: ComplexMapping = "MK"
+    seq: str, mapping: ComplexMapping = "WS"
 ) -> tuple[str, NDArray[np.complex128]]:
     clean, codes = encode_dna(seq)
     return clean, map_table(mapping)[codes]
@@ -235,20 +215,12 @@ def wavelet_features(
         return np.empty((0, dim), dtype=np.float32)
     max_w = spec.max_window()
     win = extract_centered_windows(codes, t, max_w)
-    if spec.mapping is not None:
-        sig = map_table(spec.mapping)[win][:, :, None]
-    else:
-        sig = ORTHO_BASE[win]
+    sig = map_table(spec.mapping)[win]
     blocks: list[NDArray[np.float64]] = []
-    n_samples = len(t)
-    n_ch = spec.n_channels()
     for w, m in spec.valid_pairs():
         off = (max_w - w) // 2
-        sub = sig[:, off : off + w, :]
-        psi = cycle_wavelet(w, m)
-        coeff = np.tensordot(sub, psi.conj(), axes=([1], [0]))
-        ri = np.stack((coeff.real, coeff.imag), axis=-1).reshape(n_samples, n_ch * 2)
-        blocks.append(ri)
+        coeff = sig[:, off : off + w] @ cycle_wavelet(w, m).conj()
+        blocks.append(np.stack((coeff.real, coeff.imag), axis=-1))
     return np.hstack(blocks).astype(np.float32)
 
 

@@ -78,9 +78,7 @@ def add_wavelet_args(
         "--cycles",
         default=",".join(str(m) for m in default_cycles),
     )
-    parser.add_argument(
-        "-m", "--mapping", choices=("ortho", "MK", "WS", "RY"), default="ortho"
-    )
+    parser.add_argument("-m", "--mapping", choices=("MK", "WS", "RY"), default="WS")
 
 
 def spec_from_args(args: argparse.Namespace) -> wavelet_signal.WaveletSpec:

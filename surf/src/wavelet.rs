@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 use num_complex::Complex64;
 use rayon::prelude::*;
 
-use crate::mapping::{MappingMode, ortho_base};
+use crate::mapping::ComplexMapping;
 use crate::seq::{PackedSeq, Strand};
 use crate::site::num_site_positions;
 
@@ -18,7 +18,7 @@ const CHUNK_SITES: usize = 2048;
 pub struct WaveletConfig {
     pub scales: Vec<usize>,
     pub cycles: Vec<usize>,
-    pub mapping: MappingMode,
+    pub mapping: ComplexMapping,
 }
 
 impl Default for WaveletConfig {
@@ -26,7 +26,7 @@ impl Default for WaveletConfig {
         Self {
             scales: DEFAULT_SCALES.to_vec(),
             cycles: DEFAULT_CYCLES.to_vec(),
-            mapping: MappingMode::Ortho,
+            mapping: ComplexMapping::Ws,
         }
     }
 }
@@ -220,7 +220,7 @@ impl WaveletExtractor {
         cfg.validate()?;
         let max_window = cfg.max_window();
         let center = max_window / 2 - 1;
-        let stride = cfg.mapping.channels() * 2;
+        let stride = 2;
         let pairs = cfg.valid_pairs();
         let n_pairs = pairs.len();
         let mut carrier_map = HashMap::<(usize, usize), usize>::new();
@@ -290,48 +290,35 @@ impl WaveletExtractor {
         })
     }
 
-    fn fill_chunk_channels<const CH: usize>(
-        &self,
-        scratch: &mut WaveletScratch,
-        span: &ChunkSpan,
-        out: &mut [f64],
-        map_code: impl Fn(u8) -> [[f64; 2]; CH],
-    ) {
+    fn fill_chunk(&self, scratch: &mut WaveletScratch, span: &ChunkSpan, out: &mut [f64]) {
         let codes = &scratch.codes;
         let buf_len = codes.len();
         let buf_len_i = buf_len as isize;
-        let step_ch = CH * 2;
         let dim = self.dim;
         let pref = &mut scratch.pref;
-        let pref_len = (buf_len + 1) * step_ch;
+        let pref_len = (buf_len + 1) * 2;
 
         for carrier in &self.carriers {
             pref.clear();
             pref.resize(pref_len, 0.0);
-            let mut acc = [[0.0f64; 2]; CH];
+            let mut acc = [0.0f64; 2];
             let den = carrier.fwd.len();
             let mut phase = 0usize;
             for (u, &code) in codes.iter().enumerate() {
                 if code < 4 {
-                    let vals = map_code(code);
+                    let z = self.cfg.mapping.map_base(code);
                     if carrier.is_dc {
-                        for c in 0..CH {
-                            acc[c][0] += vals[c][0];
-                            acc[c][1] += vals[c][1];
-                        }
+                        acc[0] += z.re;
+                        acc[1] += z.im;
                     } else {
                         let f = carrier.fwd[phase];
-                        for c in 0..CH {
-                            acc[c][0] += vals[c][0] * f[0] - vals[c][1] * f[1];
-                            acc[c][1] += vals[c][0] * f[1] + vals[c][1] * f[0];
-                        }
+                        acc[0] += z.re * f[0] - z.im * f[1];
+                        acc[1] += z.re * f[1] + z.im * f[0];
                     }
                 }
-                let base_off = (u + 1) * step_ch;
-                for c in 0..CH {
-                    pref[base_off + c * 2] = acc[c][0];
-                    pref[base_off + c * 2 + 1] = acc[c][1];
-                }
+                let base_off = (u + 1) * 2;
+                pref[base_off] = acc[0];
+                pref[base_off + 1] = acc[1];
                 if !carrier.is_dc {
                     phase += 1;
                     if phase == den {
@@ -349,20 +336,18 @@ impl WaveletExtractor {
                     local_l.rem_euclid(w_i) as usize
                 };
                 for r in 0..span.len {
-                    let a_off = (local_l.clamp(0, buf_len_i) as usize) * step_ch;
-                    let b_off = ((local_l + w_i).clamp(0, buf_len_i) as usize) * step_ch;
+                    let a_off = (local_l.clamp(0, buf_len_i) as usize) * 2;
+                    let b_off = ((local_l + w_i).clamp(0, buf_len_i) as usize) * 2;
                     let tw = if carrier.is_dc {
                         [kp.inv_sqrt_w, 0.0]
                     } else {
                         kp.twiddle[tw_idx]
                     };
                     let out_off = r * dim + kp.col_off;
-                    for c in 0..CH {
-                        let dr = pref[b_off + c * 2] - pref[a_off + c * 2];
-                        let di = pref[b_off + c * 2 + 1] - pref[a_off + c * 2 + 1];
-                        out[out_off + c * 2] = dr * tw[0] - di * tw[1];
-                        out[out_off + c * 2 + 1] = dr * tw[1] + di * tw[0];
-                    }
+                    let dr = pref[b_off] - pref[a_off];
+                    let di = pref[b_off + 1] - pref[a_off + 1];
+                    out[out_off] = dr * tw[0] - di * tw[1];
+                    out[out_off + 1] = dr * tw[1] + di * tw[0];
                     match span.strand {
                         Strand::Plus => {
                             local_l += 1;
@@ -436,16 +421,7 @@ impl FeatureExtractor for WaveletExtractor {
                 Strand::Plus => seq.unpack_range(buf_lo, buf_hi, &mut scratch.codes),
                 Strand::Minus => seq.unpack_revcomp_range(buf_lo, buf_hi, &mut scratch.codes),
             }
-            match self.cfg.mapping.as_complex() {
-                None => self.fill_chunk_channels::<3>(&mut scratch, &span, out, |code| {
-                    let b = ortho_base(code);
-                    [[b[0], 0.0], [b[1], 0.0], [b[2], 0.0]]
-                }),
-                Some(mapping) => self.fill_chunk_channels::<1>(&mut scratch, &span, out, |code| {
-                    let z = mapping.map_base(code);
-                    [[z.re, z.im]]
-                }),
-            }
+            self.fill_chunk(&mut scratch, &span, out);
         });
     }
 

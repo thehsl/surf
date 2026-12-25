@@ -16,7 +16,7 @@ use surf::glm::{
 use surf::io::{
     CliCommand, TextReader, TextWriter, WaveletOverrides, default_output, parse_cli_from,
 };
-use surf::mapping::{ComplexMapping, MappingMode, ortho_base};
+use surf::mapping::ComplexMapping;
 use surf::pipeline::{PredictPipeline, TrainPipeline};
 use surf::seq::{
     Genome, PackedSeq, Strand, base_code, complement_code, read_fasta, read_fasta_from,
@@ -177,32 +177,22 @@ fn unit_complex_mapping_map_base() {
 }
 
 #[test]
-fn unit_mapping_mode_and_ortho_base() {
-    assert_eq!(MappingMode::parse("mk"), Some(MappingMode::Mk));
-    assert_eq!(MappingMode::parse("ws"), Some(MappingMode::Ws));
-    assert_eq!(MappingMode::parse("ry"), Some(MappingMode::Ry));
-    assert_eq!(MappingMode::parse("ortho"), Some(MappingMode::Ortho));
-    assert_eq!(MappingMode::parse("all"), None);
-    assert_eq!(MappingMode::parse("none"), None);
-
-    assert_eq!(MappingMode::Mk.as_complex(), Some(ComplexMapping::Mk));
-    assert_eq!(MappingMode::Ws.as_complex(), Some(ComplexMapping::Ws));
-    assert_eq!(MappingMode::Ry.as_complex(), Some(ComplexMapping::Ry));
-    assert_eq!(MappingMode::Ortho.as_complex(), None);
-
-    assert_eq!(MappingMode::Mk.channels(), 1);
-    assert_eq!(MappingMode::Ortho.channels(), 3);
-    assert_eq!(MappingMode::Mk.as_str(), "MK");
-    assert_eq!(MappingMode::Ws.as_str(), "WS");
-    assert_eq!(MappingMode::Ry.as_str(), "RY");
-    assert_eq!(MappingMode::Ortho.as_str(), "ortho");
-
-    assert_eq!(ortho_base(0), [FRAC_1_SQRT_2, 0.0, 0.5]);
-    assert_eq!(ortho_base(1), [0.0, FRAC_1_SQRT_2, -0.5]);
-    assert_eq!(ortho_base(2), [0.0, -FRAC_1_SQRT_2, -0.5]);
-    assert_eq!(ortho_base(3), [-FRAC_1_SQRT_2, 0.0, 0.5]);
-    assert_eq!(ortho_base(4), [0.0, 0.0, 0.0]);
-    assert_eq!(ortho_base(9), [0.0, 0.0, 0.0]);
+fn unit_complex_mapping_parse_and_as_str() {
+    assert_eq!(ComplexMapping::parse("mk"), Some(ComplexMapping::Mk));
+    assert_eq!(ComplexMapping::parse("ws"), Some(ComplexMapping::Ws));
+    assert_eq!(ComplexMapping::parse("ry"), Some(ComplexMapping::Ry));
+    assert_eq!(ComplexMapping::parse("ortho"), None);
+    assert_eq!(ComplexMapping::parse("all"), None);
+    assert_eq!(ComplexMapping::parse("none"), None);
+    assert_eq!(ComplexMapping::Mk.as_str(), "MK");
+    assert_eq!(ComplexMapping::Ws.as_str(), "WS");
+    assert_eq!(ComplexMapping::Ry.as_str(), "RY");
+    for c in 0..4u8 {
+        assert_eq!(
+            ComplexMapping::Ws.map_base(complement_code(c)),
+            -ComplexMapping::Ws.map_base(c)
+        );
+    }
 }
 
 #[test]
@@ -211,7 +201,7 @@ fn unit_wavelet_config() {
     assert_eq!(def.scales, DEFAULT_SCALES.to_vec());
     assert_eq!(def.cycles, DEFAULT_CYCLES.to_vec());
     assert_eq!(def.max_window(), *DEFAULT_SCALES.iter().max().unwrap());
-    assert_eq!(def.mapping, MappingMode::Ortho);
+    assert_eq!(def.mapping, ComplexMapping::Ws);
     let expected_pairs = DEFAULT_SCALES
         .iter()
         .flat_map(|&w| DEFAULT_CYCLES.iter().filter(move |&&m| m <= w / 2))
@@ -222,7 +212,7 @@ fn unit_wavelet_config() {
     let mixed = WaveletConfig {
         scales: vec![3, 4],
         cycles: vec![0, 1, 2],
-        mapping: MappingMode::Ortho,
+        mapping: ComplexMapping::Ws,
     };
     assert_eq!(
         mixed.valid_pairs(),
@@ -234,7 +224,7 @@ fn unit_wavelet_config() {
         WaveletConfig {
             scales: vec![],
             cycles: vec![1],
-            mapping: MappingMode::Mk,
+            mapping: ComplexMapping::Mk,
         }
         .validate()
         .is_err()
@@ -243,7 +233,7 @@ fn unit_wavelet_config() {
         WaveletConfig {
             scales: vec![2],
             cycles: vec![1],
-            mapping: MappingMode::Mk,
+            mapping: ComplexMapping::Mk,
         }
         .validate()
         .is_err()
@@ -252,7 +242,7 @@ fn unit_wavelet_config() {
         WaveletConfig {
             scales: vec![4],
             cycles: vec![],
-            mapping: MappingMode::Mk,
+            mapping: ComplexMapping::Mk,
         }
         .validate()
         .is_err()
@@ -261,7 +251,7 @@ fn unit_wavelet_config() {
         WaveletConfig {
             scales: vec![4],
             cycles: vec![3],
-            mapping: MappingMode::Mk,
+            mapping: ComplexMapping::Mk,
         }
         .validate()
         .is_err()
@@ -334,14 +324,14 @@ fn unit_site_features_accessors() {
 #[test]
 fn unit_wavelet_extractor_hand_calculated() {
     let def_cfg = WaveletConfig::default();
-    let expected_def_dim = def_cfg.valid_pairs().len() * 6;
+    let expected_def_dim = def_cfg.valid_pairs().len() * 2;
     let def_ext = WaveletExtractor::new(def_cfg).unwrap();
     assert_eq!(def_ext.dim(), expected_def_dim);
 
     let mk_ext = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
         cycles: vec![1],
-        mapping: MappingMode::Mk,
+        mapping: ComplexMapping::Mk,
     })
     .unwrap();
     assert_eq!(mk_ext.dim(), 2);
@@ -356,7 +346,7 @@ fn unit_wavelet_extractor_hand_calculated() {
     let mk_multi = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
         cycles: vec![0, 1, 2],
-        mapping: MappingMode::Mk,
+        mapping: ComplexMapping::Mk,
     })
     .unwrap();
     assert_eq!(mk_multi.dim(), 6);
@@ -373,7 +363,7 @@ fn unit_wavelet_extractor_hand_calculated() {
     let mk_dc = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
         cycles: vec![0],
-        mapping: MappingMode::Mk,
+        mapping: ComplexMapping::Mk,
     })
     .unwrap();
     let mut dc_out = vec![0.0; 2];
@@ -386,33 +376,6 @@ fn unit_wavelet_extractor_hand_calculated() {
     let mut out_agtc = vec![0.0; 2];
     mk_ext.extract_site(&agtc, 1, Strand::Plus, &mut out_agtc);
     assert!((out[0] - out_agtc[0]).abs() > 1e-6 || (out[1] - out_agtc[1]).abs() > 1e-6);
-
-    let ortho_ext = WaveletExtractor::new(WaveletConfig {
-        scales: vec![4],
-        cycles: vec![1],
-        mapping: MappingMode::Ortho,
-    })
-    .unwrap();
-    assert_eq!(ortho_ext.dim(), 6);
-    let mut ortho_out = vec![0.0; 6];
-    ortho_ext.extract_site(&acgt, 1, Strand::Plus, &mut ortho_out);
-    let expected_ortho = [0.0, -0.5, 0.0, -0.5, -FRAC_1_SQRT_2, 0.0];
-    for (a, b) in ortho_out.iter().zip(expected_ortho) {
-        assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
-    }
-
-    let ortho_dc = WaveletExtractor::new(WaveletConfig {
-        scales: vec![4],
-        cycles: vec![0],
-        mapping: MappingMode::Ortho,
-    })
-    .unwrap();
-    let mut ortho_dc_out = vec![0.0; 6];
-    ortho_dc.extract_site(&aacg, 1, Strand::Plus, &mut ortho_dc_out);
-    let expected_ortho_dc = [FRAC_1_SQRT_2, 0.0, 0.0, 0.0, 0.0, 0.0];
-    for (a, b) in ortho_dc_out.iter().zip(expected_ortho_dc) {
-        assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
-    }
 
     let gact = PackedSeq::from_codes(&[2, 0, 1, 3]);
     let rc_gact = PackedSeq::from_codes(&[0, 2, 3, 1]);
@@ -457,35 +420,17 @@ fn unit_wavelet_extract_chunk_matches_direct() {
         for (w, m) in cfg.valid_pairs() {
             let psi = cycle_wavelet(w, m).unwrap();
             let offset = (max_w - w) / 2;
-            match cfg.mapping.as_complex() {
-                None => {
-                    let mut acc = [Complex64::new(0.0, 0.0); 3];
-                    for (k, p) in psi.iter().enumerate() {
-                        let base =
-                            ortho_base(seq.site_window_code(site_pos, center, offset + k, strand));
-                        for ch in 0..3 {
-                            acc[ch] += p.conj() * base[ch];
-                        }
-                    }
-                    for z in acc {
-                        out.push(z.re);
-                        out.push(z.im);
-                    }
-                }
-                Some(mapping) => {
-                    let mut acc = Complex64::new(0.0, 0.0);
-                    for (k, p) in psi.iter().enumerate() {
-                        acc += mapping.map_base(seq.site_window_code(
-                            site_pos,
-                            center,
-                            offset + k,
-                            strand,
-                        )) * p.conj();
-                    }
-                    out.push(acc.re);
-                    out.push(acc.im);
-                }
+            let mut acc = Complex64::new(0.0, 0.0);
+            for (k, p) in psi.iter().enumerate() {
+                acc += cfg.mapping.map_base(seq.site_window_code(
+                    site_pos,
+                    center,
+                    offset + k,
+                    strand,
+                )) * p.conj();
             }
+            out.push(acc.re);
+            out.push(acc.im);
         }
         out
     }
@@ -494,12 +439,7 @@ fn unit_wavelet_extract_chunk_matches_direct() {
     let codes: Vec<u8> = dna.iter().map(|&b| base_code(b)).collect();
     let seq = PackedSeq::from_codes(&codes);
     let n_sites = num_site_positions(seq.len());
-    for mapping in [
-        MappingMode::Ortho,
-        MappingMode::Mk,
-        MappingMode::Ws,
-        MappingMode::Ry,
-    ] {
+    for mapping in [ComplexMapping::Mk, ComplexMapping::Ws, ComplexMapping::Ry] {
         let cfg = WaveletConfig {
             scales: vec![3, 4, 5, 6, 16],
             cycles: vec![0, 1, 2],
@@ -765,7 +705,7 @@ fn unit_glm_trainer_model_and_store() {
     let cfg = WaveletConfig {
         scales: vec![4, 6],
         cycles: vec![0, 1, 2],
-        mapping: MappingMode::Ortho,
+        mapping: ComplexMapping::Ws,
     };
     let ext = WaveletExtractor::new(cfg.clone()).unwrap();
     let dna = b"CCGCCGGTAAGTTTTTTTTTTTCAGCCGCCG";
@@ -942,7 +882,7 @@ fn unit_parse_cli_from_and_default_output() {
             assert_eq!(args.output, Some(PathBuf::from("out.model")));
             assert_eq!(args.wavelet.scales, vec![3, 4, 16]);
             assert_eq!(args.wavelet.cycles, vec![0, 1, 2]);
-            assert_eq!(args.wavelet.mapping, MappingMode::Mk);
+            assert_eq!(args.wavelet.mapping, ComplexMapping::Mk);
         }
         CliCommand::Predict(_) => panic!("expected train command"),
     }
@@ -952,7 +892,7 @@ fn unit_parse_cli_from_and_default_output() {
         CliCommand::Train(args) => {
             assert_eq!(args.wavelet.scales, DEFAULT_SCALES.to_vec());
             assert_eq!(args.wavelet.cycles, DEFAULT_CYCLES.to_vec());
-            assert_eq!(args.wavelet.mapping, MappingMode::Ortho);
+            assert_eq!(args.wavelet.mapping, ComplexMapping::Ws);
         }
         CliCommand::Predict(_) => panic!("expected train command"),
     }
@@ -982,7 +922,7 @@ fn unit_parse_cli_from_and_default_output() {
     let model_cfg = WaveletConfig {
         scales: vec![4, 8],
         cycles: vec![0, 1],
-        mapping: MappingMode::Mk,
+        mapping: ComplexMapping::Mk,
     };
     assert_eq!(
         WaveletOverrides::default()
@@ -1003,7 +943,7 @@ fn unit_parse_cli_from_and_default_output() {
         WaveletOverrides {
             scales: None,
             cycles: None,
-            mapping: Some(MappingMode::Ortho),
+            mapping: Some(ComplexMapping::Ws),
         }
         .resolve_for_model(Some(&model_cfg))
         .is_err()
@@ -1024,6 +964,7 @@ fn unit_parse_cli_from_and_default_output() {
     assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "--cycles", ""]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "-w", "4", "--cycles", "3"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "--window-fn", "hann"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "-m", "ortho"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "-m", "all"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "-m", "BAD"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "-v"]).is_err());
@@ -1105,7 +1046,7 @@ fn unit_train_and_predict_pipelines_run_genome() {
     let extractor = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
         cycles: vec![1],
-        mapping: MappingMode::Mk,
+        mapping: ComplexMapping::Mk,
     })
     .unwrap();
     let trainer = RecordingTrainer {

@@ -8,7 +8,7 @@ use rayon::prelude::*;
 
 use crate::annotate::{ModelStore, SpliceModel, SpliceTrainer, TrainingContig};
 use crate::io::{TextReader, TextWriter};
-use crate::mapping::MappingMode;
+use crate::mapping::ComplexMapping;
 use crate::seq::{PackedSeq, Strand};
 use crate::site::{PredictedSpliceSite, SpliceSiteKind, num_site_positions};
 use crate::wavelet::{FeatureExtractor, WaveletConfig};
@@ -1150,7 +1150,7 @@ impl GlmModel {
         acceptor: GlmHead,
     ) -> Result<Self, String> {
         config.validate()?;
-        let expected_dim = config.valid_pairs().len() * config.mapping.channels() * 2;
+        let expected_dim = config.valid_pairs().len() * 2;
         if standardizer.input_dim() != expected_dim {
             return Err(format!(
                 "standardizer input_dim {} != wavelet dim {expected_dim}",
@@ -1533,7 +1533,7 @@ impl GlmModelStore {
         };
         let scales = parse_csv(get("scales")?, false, "scales", |s| p_usize(s, "scales"))?;
         let cycles = parse_csv(get("cycles")?, false, "cycles", |s| p_usize(s, "cycles"))?;
-        let mapping = MappingMode::parse(get("mapping")?)
+        let mapping = ComplexMapping::parse(get("mapping")?)
             .ok_or_else(|| format!("{label}: invalid mapping"))?;
         let input_dim = p_usize(get("input_dim")?, "input_dim")?;
         let active_cols = parse_csv(get("active_cols")?, true, "active_cols", |s| {

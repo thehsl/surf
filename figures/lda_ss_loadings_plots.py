@@ -13,7 +13,6 @@ from _plot import SPECIES_4, add_wavelet_args, save_fig, spec_from_args
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.preprocessing import StandardScaler
 
-ORTHO_AXES: tuple[str, ...] = ("A-T", "C-G", "AT-CG")
 PHASE_AXES: tuple[str, ...] = ("Re", "Im")
 
 
@@ -28,9 +27,8 @@ def compute_loading_rows(
     seed: int = 0,
 ) -> list[dict[str, str | float]]:
     scale_labels = format_scale_labels(spec.scales)
-    axis_names = PHASE_AXES if spec.mapping is not None else ORTHO_AXES
-    scale_idx, channel_idx, part_idx = spec.component_layout()
-    axis_idx = part_idx if spec.mapping is not None else channel_idx
+    axis_names = PHASE_AXES
+    scale_idx, _channel_idx, axis_idx = spec.component_layout()
     rows: list[dict[str, str | float]] = []
 
     for key, code, fasta, gff, _color in datasets:
@@ -92,7 +90,7 @@ def plot_loadings(
     out_path: Path,
 ) -> None:
     scale_cats = format_scale_labels(spec.scales)
-    axis_names = PHASE_AXES if spec.mapping is not None else ORTHO_AXES
+    axis_names = PHASE_AXES
     lookup = {
         (str(r["species"]), str(r["pc"]), str(r["group"]), str(r["category"])): float(
             r["weight"]
