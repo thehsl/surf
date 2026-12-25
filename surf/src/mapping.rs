@@ -41,7 +41,7 @@ pub enum MappingMode {
     Mk,
     Ws,
     Ry,
-    All,
+    Ortho,
 }
 
 impl MappingMode {
@@ -50,7 +50,7 @@ impl MappingMode {
             "MK" => Some(Self::Mk),
             "WS" => Some(Self::Ws),
             "RY" => Some(Self::Ry),
-            "ALL" => Some(Self::All),
+            "ORTHO" => Some(Self::Ortho),
             _ => None,
         }
     }
@@ -61,14 +61,14 @@ impl MappingMode {
             Self::Mk => Some(ComplexMapping::Mk),
             Self::Ws => Some(ComplexMapping::Ws),
             Self::Ry => Some(ComplexMapping::Ry),
-            Self::All => None,
+            Self::Ortho => None,
         }
     }
 
     #[inline]
     pub const fn channels(self) -> usize {
         match self {
-            Self::All => 3,
+            Self::Ortho => 3,
             Self::Mk | Self::Ws | Self::Ry => 1,
         }
     }

@@ -68,10 +68,15 @@ CLASS_STYLES: tuple[tuple[int, str, str, str, float, float, int], ...] = (
 def add_wavelet_args(
     parser: argparse.ArgumentParser,
     default_scales: Sequence[int] = wavelet_signal.DEFAULT_SCALES,
+    default_cycles: Sequence[int] = wavelet_signal.DEFAULT_CYCLES,
 ) -> None:
     parser.add_argument(
         "--scales",
         default=",".join(str(w) for w in default_scales),
+    )
+    parser.add_argument(
+        "--cycles",
+        default=",".join(str(m) for m in default_cycles),
     )
     parser.add_argument(
         "-m", "--mapping", choices=("ortho", "MK", "WS", "RY"), default="ortho"
@@ -81,6 +86,7 @@ def add_wavelet_args(
 def spec_from_args(args: argparse.Namespace) -> wavelet_signal.WaveletSpec:
     spec = wavelet_signal.WaveletSpec(
         scales=wavelet_signal.parse_scales(args.scales),
+        cycles=wavelet_signal.parse_cycles(args.cycles),
         mapping=wavelet_signal.normalize_mapping(args.mapping),
     )
     spec.validate()

@@ -7,11 +7,13 @@ use crate::mapping::{MappingMode, ortho_base};
 use crate::seq::{PackedSeq, Strand};
 use crate::site::num_site_positions;
 
-pub const DEFAULT_SCALES: [usize; 6] = [4, 5, 6, 16, 64, 256];
+pub const DEFAULT_SCALES: [usize; 6] = [3, 4, 5, 6, 16, 64];
+pub const DEFAULT_CYCLES: [usize; 3] = [0, 1, 2];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaveletConfig {
     pub scales: Vec<usize>,
+    pub cycles: Vec<usize>,
     pub mapping: MappingMode,
 }
 
@@ -19,7 +21,8 @@ impl Default for WaveletConfig {
     fn default() -> Self {
         Self {
             scales: DEFAULT_SCALES.to_vec(),
-            mapping: MappingMode::All,
+            cycles: DEFAULT_CYCLES.to_vec(),
+            mapping: MappingMode::Ortho,
         }
     }
 }
@@ -28,6 +31,19 @@ impl WaveletConfig {
     #[inline]
     pub fn max_window(&self) -> usize {
         self.scales.iter().copied().max().unwrap_or(0)
+    }
+
+    pub fn valid_pairs(&self) -> Vec<(usize, usize)> {
+        let mut pairs = Vec::new();
+        for &w in &self.scales {
+            let max_m = w / 2;
+            for &m in &self.cycles {
+                if m <= max_m {
+                    pairs.push((w, m));
+                }
+            }
+        }
+        pairs
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -39,21 +55,38 @@ impl WaveletConfig {
                 return Err(format!("scale must be >= 3: {w}"));
             }
         }
+        if self.cycles.is_empty() {
+            return Err("cycles must be non-empty".into());
+        }
+        if self.valid_pairs().is_empty() {
+            return Err("no valid (scale, cycle) pair satisfies cycle <= scale / 2".into());
+        }
         Ok(())
     }
 }
 
-pub fn one_cycle_wavelet(w: usize) -> Result<Vec<Complex64>, String> {
+pub fn cycle_wavelet(w: usize, cycles: usize) -> Result<Vec<Complex64>, String> {
     if w < 2 {
         return Err(format!("scale must be >= 2: {w}"));
     }
+    if cycles > w / 2 {
+        return Err(format!(
+            "cycle {cycles} out of range 0..={} for scale {w}",
+            w / 2
+        ));
+    }
     let wf = w as f64;
+    if cycles == 0 {
+        let val = Complex64::new(1.0 / wf.sqrt(), 0.0);
+        return Ok(vec![val; w]);
+    }
+    let mf = cycles as f64;
     let center = (wf - 1.0) / 2.0;
     let mut carrier = Vec::with_capacity(w);
     let mut sum = Complex64::new(0.0, 0.0);
     for k in 0..w {
         let n = k as f64 - center;
-        let angle = -2.0 * PI * n / wf;
+        let angle = -2.0 * PI * mf * n / wf;
         let phi = Complex64::new(angle.cos(), angle.sin());
         carrier.push(phi);
         sum += phi;
@@ -68,7 +101,9 @@ pub fn one_cycle_wavelet(w: usize) -> Result<Vec<Complex64>, String> {
     }
     let norm = norm_sq.sqrt();
     if norm <= 0.0 {
-        return Err(format!("wavelet has zero norm at scale {w}"));
+        return Err(format!(
+            "wavelet has zero norm at scale {w}, cycle {cycles}"
+        ));
     }
     for v in &mut psi {
         *v /= norm;
@@ -125,14 +160,15 @@ impl WaveletExtractor {
         cfg.validate()?;
         let max_window = cfg.max_window();
         let center = max_window / 2 - 1;
-        let mut kernels = Vec::with_capacity(cfg.scales.len());
-        for &w in &cfg.scales {
-            let psi = one_cycle_wavelet(w)?;
+        let pairs = cfg.valid_pairs();
+        let mut kernels = Vec::with_capacity(pairs.len());
+        for (w, m) in pairs {
+            let psi = cycle_wavelet(w, m)?;
             let psi_conj = psi.into_iter().map(|z| z.conj()).collect();
             let offset = (max_window - w) / 2;
             kernels.push(ScaleKernel { offset, psi_conj });
         }
-        let dim = cfg.scales.len() * cfg.mapping.channels() * 2;
+        let dim = kernels.len() * cfg.mapping.channels() * 2;
         Ok(Self {
             cfg,
             center,

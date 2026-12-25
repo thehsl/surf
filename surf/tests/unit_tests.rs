@@ -18,8 +18,8 @@ use surf::seq::{
 };
 use surf::site::{PlusStrandLabels, PredictedSpliceSite, SpliceSiteKind, num_site_positions};
 use surf::wavelet::{
-    DEFAULT_SCALES, FeatureExtractor, SiteFeatures, WaveletConfig, WaveletExtractor,
-    one_cycle_wavelet,
+    DEFAULT_CYCLES, DEFAULT_SCALES, FeatureExtractor, SiteFeatures, WaveletConfig,
+    WaveletExtractor, cycle_wavelet,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -147,16 +147,17 @@ fn unit_mapping_mode_and_ortho_base() {
     assert_eq!(MappingMode::parse("mk"), Some(MappingMode::Mk));
     assert_eq!(MappingMode::parse("ws"), Some(MappingMode::Ws));
     assert_eq!(MappingMode::parse("ry"), Some(MappingMode::Ry));
-    assert_eq!(MappingMode::parse("all"), Some(MappingMode::All));
+    assert_eq!(MappingMode::parse("ortho"), Some(MappingMode::Ortho));
+    assert_eq!(MappingMode::parse("all"), None);
     assert_eq!(MappingMode::parse("none"), None);
 
     assert_eq!(MappingMode::Mk.as_complex(), Some(ComplexMapping::Mk));
     assert_eq!(MappingMode::Ws.as_complex(), Some(ComplexMapping::Ws));
     assert_eq!(MappingMode::Ry.as_complex(), Some(ComplexMapping::Ry));
-    assert_eq!(MappingMode::All.as_complex(), None);
+    assert_eq!(MappingMode::Ortho.as_complex(), None);
 
     assert_eq!(MappingMode::Mk.channels(), 1);
-    assert_eq!(MappingMode::All.channels(), 3);
+    assert_eq!(MappingMode::Ortho.channels(), 3);
 
     assert_eq!(ortho_base(0), [FRAC_1_SQRT_2, 0.0, 0.5]);
     assert_eq!(ortho_base(1), [0.0, FRAC_1_SQRT_2, -0.5]);
@@ -170,13 +171,30 @@ fn unit_mapping_mode_and_ortho_base() {
 fn unit_wavelet_config() {
     let def = WaveletConfig::default();
     assert_eq!(def.scales, DEFAULT_SCALES.to_vec());
+    assert_eq!(def.cycles, DEFAULT_CYCLES.to_vec());
     assert_eq!(def.max_window(), *DEFAULT_SCALES.iter().max().unwrap());
-    assert_eq!(def.mapping, MappingMode::All);
+    assert_eq!(def.mapping, MappingMode::Ortho);
+    assert_eq!(
+        def.valid_pairs().len(),
+        DEFAULT_SCALES.len() * DEFAULT_CYCLES.len()
+    );
     assert!(def.validate().is_ok());
+
+    let mixed = WaveletConfig {
+        scales: vec![3, 4],
+        cycles: vec![0, 1, 2],
+        mapping: MappingMode::Ortho,
+    };
+    assert_eq!(
+        mixed.valid_pairs(),
+        vec![(3, 0), (3, 1), (4, 0), (4, 1), (4, 2)]
+    );
+    assert!(mixed.validate().is_ok());
 
     assert!(
         WaveletConfig {
             scales: vec![],
+            cycles: vec![1],
             mapping: MappingMode::Mk,
         }
         .validate()
@@ -185,6 +203,25 @@ fn unit_wavelet_config() {
     assert!(
         WaveletConfig {
             scales: vec![2],
+            cycles: vec![1],
+            mapping: MappingMode::Mk,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        WaveletConfig {
+            scales: vec![4],
+            cycles: vec![],
+            mapping: MappingMode::Mk,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        WaveletConfig {
+            scales: vec![4],
+            cycles: vec![3],
             mapping: MappingMode::Mk,
         }
         .validate()
@@ -193,25 +230,49 @@ fn unit_wavelet_config() {
 }
 
 #[test]
-fn unit_one_cycle_wavelet_hand_calculated() {
-    let w4 = one_cycle_wavelet(4).unwrap();
-    assert_eq!(w4.len(), 4);
+fn unit_cycle_wavelet_hand_calculated() {
+    let w4_0 = cycle_wavelet(4, 0).unwrap();
+    assert_eq!(w4_0.len(), 4);
+    for a in &w4_0 {
+        assert!((*a - Complex64::new(0.5, 0.0)).norm() < 1e-12);
+    }
+    let norm_sq0: f64 = w4_0.iter().map(|z| z.norm_sqr()).sum();
+    assert!((norm_sq0 - 1.0).abs() < 1e-12);
+
+    let w4_1 = cycle_wavelet(4, 1).unwrap();
+    assert_eq!(w4_1.len(), 4);
     let q = FRAC_1_SQRT_2 / 2.0;
-    let expected = [
+    let expected1 = [
         Complex64::new(-q, q),
         Complex64::new(q, q),
         Complex64::new(q, -q),
         Complex64::new(-q, -q),
     ];
-    for (a, b) in w4.iter().zip(expected) {
+    for (a, b) in w4_1.iter().zip(expected1) {
         assert!((a - b).norm() < 1e-12, "got {a}, expected {b}");
     }
-    let sum: Complex64 = w4.iter().copied().sum();
-    assert!(sum.norm() < 1e-12);
-    let norm_sq: f64 = w4.iter().map(|z| z.norm_sqr()).sum();
-    assert!((norm_sq - 1.0).abs() < 1e-12);
+    let sum1: Complex64 = w4_1.iter().copied().sum();
+    assert!(sum1.norm() < 1e-12);
+    let norm_sq1: f64 = w4_1.iter().map(|z| z.norm_sqr()).sum();
+    assert!((norm_sq1 - 1.0).abs() < 1e-12);
 
-    assert!(one_cycle_wavelet(1).is_err());
+    let w4_2 = cycle_wavelet(4, 2).unwrap();
+    let expected2 = [
+        Complex64::new(0.0, -0.5),
+        Complex64::new(0.0, 0.5),
+        Complex64::new(0.0, -0.5),
+        Complex64::new(0.0, 0.5),
+    ];
+    for (a, b) in w4_2.iter().zip(expected2) {
+        assert!((a - b).norm() < 1e-12, "got {a}, expected {b}");
+    }
+    let sum2: Complex64 = w4_2.iter().copied().sum();
+    assert!(sum2.norm() < 1e-12);
+    let norm_sq2: f64 = w4_2.iter().map(|z| z.norm_sqr()).sum();
+    assert!((norm_sq2 - 1.0).abs() < 1e-12);
+
+    assert!(cycle_wavelet(1, 1).is_err());
+    assert!(cycle_wavelet(4, 3).is_err());
 }
 
 #[test]
@@ -233,8 +294,15 @@ fn unit_site_features_accessors() {
 
 #[test]
 fn unit_wavelet_extractor_hand_calculated() {
+    let def_ext = WaveletExtractor::new(WaveletConfig::default()).unwrap();
+    assert_eq!(
+        def_ext.dim(),
+        DEFAULT_SCALES.len() * DEFAULT_CYCLES.len() * 6
+    );
+
     let mk_ext = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
+        cycles: vec![1],
         mapping: MappingMode::Mk,
     })
     .unwrap();
@@ -247,21 +315,64 @@ fn unit_wavelet_extractor_hand_calculated() {
         assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
     }
 
+    let mk_multi = WaveletExtractor::new(WaveletConfig {
+        scales: vec![4],
+        cycles: vec![0, 1, 2],
+        mapping: MappingMode::Mk,
+    })
+    .unwrap();
+    assert_eq!(mk_multi.dim(), 6);
+    let mut multi_out = vec![0.0; 6];
+    mk_multi.extract_site(&acgt, 1, Strand::Plus, &mut multi_out);
+    for (a, b) in multi_out
+        .iter()
+        .zip([0.0, 0.0, -FRAC_1_SQRT_2, FRAC_1_SQRT_2, -1.0, 1.0])
+    {
+        assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
+    }
+
+    let aacg = PackedSeq::from_codes(&[0, 0, 1, 2]);
+    let mk_dc = WaveletExtractor::new(WaveletConfig {
+        scales: vec![4],
+        cycles: vec![0],
+        mapping: MappingMode::Mk,
+    })
+    .unwrap();
+    let mut dc_out = vec![0.0; 2];
+    mk_dc.extract_site(&aacg, 1, Strand::Plus, &mut dc_out);
+    for (a, b) in dc_out.iter().zip([0.5, 0.5]) {
+        assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
+    }
+
     let agtc = PackedSeq::from_codes(&[0, 2, 3, 1]);
     let mut out_agtc = vec![0.0; 2];
     mk_ext.extract_site(&agtc, 1, Strand::Plus, &mut out_agtc);
     assert!((out[0] - out_agtc[0]).abs() > 1e-6 || (out[1] - out_agtc[1]).abs() > 1e-6);
 
-    let all_ext = WaveletExtractor::new(WaveletConfig {
+    let ortho_ext = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
-        mapping: MappingMode::All,
+        cycles: vec![1],
+        mapping: MappingMode::Ortho,
     })
     .unwrap();
-    assert_eq!(all_ext.dim(), 6);
-    let mut all_out = vec![0.0; 6];
-    all_ext.extract_site(&acgt, 1, Strand::Plus, &mut all_out);
-    let expected_all = [0.0, -0.5, 0.0, -0.5, -FRAC_1_SQRT_2, 0.0];
-    for (a, b) in all_out.iter().zip(expected_all) {
+    assert_eq!(ortho_ext.dim(), 6);
+    let mut ortho_out = vec![0.0; 6];
+    ortho_ext.extract_site(&acgt, 1, Strand::Plus, &mut ortho_out);
+    let expected_ortho = [0.0, -0.5, 0.0, -0.5, -FRAC_1_SQRT_2, 0.0];
+    for (a, b) in ortho_out.iter().zip(expected_ortho) {
+        assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
+    }
+
+    let ortho_dc = WaveletExtractor::new(WaveletConfig {
+        scales: vec![4],
+        cycles: vec![0],
+        mapping: MappingMode::Ortho,
+    })
+    .unwrap();
+    let mut ortho_dc_out = vec![0.0; 6];
+    ortho_dc.extract_site(&aacg, 1, Strand::Plus, &mut ortho_dc_out);
+    let expected_ortho_dc = [FRAC_1_SQRT_2, 0.0, 0.0, 0.0, 0.0, 0.0];
+    for (a, b) in ortho_dc_out.iter().zip(expected_ortho_dc) {
         assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
     }
 
@@ -325,6 +436,7 @@ fn unit_read_plus_splice_sites_from_and_file() {
 fn unit_placeholder_trainer_model_and_store() {
     let ext = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
+        cycles: vec![1],
         mapping: MappingMode::Mk,
     })
     .unwrap();
@@ -436,6 +548,8 @@ fn unit_parse_cli_from_and_default_output() {
         "out.model",
         "--scales",
         "3,4,16",
+        "--cycles",
+        "0,1,2",
         "-m",
         "MK",
     ])
@@ -446,6 +560,7 @@ fn unit_parse_cli_from_and_default_output() {
             assert_eq!(args.gff, PathBuf::from("truth.gff3"));
             assert_eq!(args.output, Some(PathBuf::from("out.model")));
             assert_eq!(args.wavelet.scales, vec![3, 4, 16]);
+            assert_eq!(args.wavelet.cycles, vec![0, 1, 2]);
             assert_eq!(args.wavelet.mapping, MappingMode::Mk);
         }
         CliCommand::Predict(_) => panic!("expected train command"),
@@ -467,7 +582,8 @@ fn unit_parse_cli_from_and_default_output() {
             assert_eq!(args.model, Some(PathBuf::from("out.model")));
             assert_eq!(args.output, Some(PathBuf::from("out.gff3")));
             assert_eq!(args.wavelet.scales, vec![8]);
-            assert_eq!(args.wavelet.mapping, MappingMode::All);
+            assert_eq!(args.wavelet.cycles, DEFAULT_CYCLES.to_vec());
+            assert_eq!(args.wavelet.mapping, MappingMode::Ortho);
         }
         CliCommand::Train(_) => panic!("expected predict command"),
     }
@@ -479,6 +595,8 @@ fn unit_parse_cli_from_and_default_output() {
             assert_eq!(args.model, None);
             assert_eq!(args.output, None);
             assert_eq!(args.wavelet.scales, DEFAULT_SCALES.to_vec());
+            assert_eq!(args.wavelet.cycles, DEFAULT_CYCLES.to_vec());
+            assert_eq!(args.wavelet.mapping, MappingMode::Ortho);
         }
         CliCommand::Train(_) => panic!("expected predict command"),
     }
@@ -491,7 +609,10 @@ fn unit_parse_cli_from_and_default_output() {
     assert!(parse_cli_from(["surf", "a.fa", "-w", "2"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--scales", "2,4"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--scales", ""]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--cycles", ""]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "-w", "4", "--cycles", "3"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--window-fn", "hann"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "-m", "all"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "-m", "BAD"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "-v"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--unknown"]).is_err());
@@ -558,6 +679,7 @@ fn unit_train_and_predict_pipelines_run_genome() {
 
     let extractor = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
+        cycles: vec![1],
         mapping: MappingMode::Mk,
     })
     .unwrap();

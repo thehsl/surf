@@ -16,7 +16,8 @@ from numpy.typing import NDArray
 PathInput: TypeAlias = str | PathLike[str]
 ComplexMapping: TypeAlias = Literal["MK", "WS", "RY"]
 
-DEFAULT_SCALES: tuple[int, ...] = (4, 5, 6, 16, 64, 256)
+DEFAULT_SCALES: tuple[int, ...] = (3, 4, 5, 6, 16, 64)
+DEFAULT_CYCLES: tuple[int, ...] = (0, 1, 2)
 
 LUT = np.full(256, 4, np.uint8)
 for _code, _val in zip(b"ACGTacgt", (0, 1, 2, 3, 0, 1, 2, 3), strict=True):
@@ -47,22 +48,34 @@ def parse_scales(raw: str) -> tuple[int, ...]:
     return tuple(int(p) for p in parts)
 
 
-def one_cycle_wavelet(w: int) -> NDArray[np.complex128]:
+def parse_cycles(raw: str) -> tuple[int, ...]:
+    parts = [item.strip() for item in raw.split(",")]
+    if not parts or any(not p for p in parts):
+        raise ValueError(f"Invalid cycles: {raw}")
+    return tuple(int(p) for p in parts)
+
+
+def cycle_wavelet(w: int, cycles: int = 1) -> NDArray[np.complex128]:
     if w < 2:
         raise ValueError(f"scale must be >= 2: {w}")
+    if cycles < 0 or cycles > w // 2:
+        raise ValueError(f"cycle {cycles} out of range 0..{w // 2} for scale {w}")
+    if cycles == 0:
+        return np.full(w, 1.0 / math.sqrt(float(w)), dtype=np.complex128)
     n = np.arange(w, dtype=np.float64) - (w - 1) / 2.0
-    carrier = np.exp(-1j * 2.0 * np.pi * n / float(w))
+    carrier = np.exp(-1j * 2.0 * np.pi * float(cycles) * n / float(w))
     mean = complex(np.mean(carrier))
     psi = carrier - mean
     norm = float(np.linalg.norm(psi))
     if norm <= 0.0:
-        raise ValueError(f"wavelet has zero norm at scale {w}")
+        raise ValueError(f"wavelet has zero norm at scale {w}, cycle {cycles}")
     return (psi / norm).astype(np.complex128)
 
 
 @dataclass(frozen=True)
 class WaveletSpec:
     scales: tuple[int, ...] = DEFAULT_SCALES
+    cycles: tuple[int, ...] = DEFAULT_CYCLES
     mapping: ComplexMapping | None = None
 
     def max_window(self) -> int:
@@ -70,32 +83,56 @@ class WaveletSpec:
             return 0
         return max(self.scales)
 
+    def valid_pairs(self) -> tuple[tuple[int, int], ...]:
+        return tuple(
+            (w, m) for w in self.scales for m in self.cycles if 0 <= m <= w // 2
+        )
+
     def validate(self) -> None:
         if not self.scales:
             raise ValueError("scales must be non-empty")
         for w in self.scales:
             if w < 3:
                 raise ValueError(f"scale must be >= 3: {w}")
-            one_cycle_wavelet(w)
+        if not self.cycles:
+            raise ValueError("cycles must be non-empty")
+        for m in self.cycles:
+            if m < 0:
+                raise ValueError(f"cycle must be >= 0: {m}")
+        pairs = self.valid_pairs()
+        if not pairs:
+            raise ValueError("no valid (scale, cycle) pair satisfies cycle <= scale // 2")
+        for w, m in pairs:
+            cycle_wavelet(w, m)
 
     def n_channels(self) -> int:
         return 3 if self.mapping is None else 1
 
     def feature_dim(self) -> int:
         self.validate()
-        return len(self.scales) * self.n_channels() * 2
+        return len(self.valid_pairs()) * self.n_channels() * 2
 
     def component_layout(
         self,
     ) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]:
         self.validate()
-        s_grid, c_grid, p_grid = np.meshgrid(
-            np.arange(len(self.scales), dtype=np.int64),
-            np.arange(self.n_channels(), dtype=np.int64),
-            np.arange(2, dtype=np.int64),
-            indexing="ij",
+        n_ch = self.n_channels()
+        scale_pos = {w: idx for idx, w in enumerate(self.scales)}
+        s_list: list[int] = []
+        c_list: list[int] = []
+        p_list: list[int] = []
+        for w, _m in self.valid_pairs():
+            si = scale_pos[w]
+            for ch in range(n_ch):
+                for part in (0, 1):
+                    s_list.append(si)
+                    c_list.append(ch)
+                    p_list.append(part)
+        return (
+            np.asarray(s_list, dtype=np.int64),
+            np.asarray(c_list, dtype=np.int64),
+            np.asarray(p_list, dtype=np.int64),
         )
-        return s_grid.ravel(), c_grid.ravel(), p_grid.ravel()
 
 
 DEFAULT_WAVELET_SPEC = WaveletSpec()
@@ -203,10 +240,10 @@ def wavelet_features(
     blocks: list[NDArray[np.float64]] = []
     n_samples = len(t)
     n_ch = spec.n_channels()
-    for w in spec.scales:
+    for w, m in spec.valid_pairs():
         off = (max_w - w) // 2
         sub = sig[:, off : off + w, :]
-        psi = one_cycle_wavelet(w)
+        psi = cycle_wavelet(w, m)
         coeff = np.tensordot(sub, psi.conj(), axes=([1], [0]))
         ri = np.stack((coeff.real, coeff.imag), axis=-1).reshape(n_samples, n_ch * 2)
         blocks.append(ri)

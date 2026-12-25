@@ -125,7 +125,10 @@ struct RawCli {
     #[arg(short = 'w', long = "window", conflicts_with = "scales")]
     window: Option<usize>,
 
-    #[arg(short = 'm', long = "mapping", default_value = "all")]
+    #[arg(long = "cycles")]
+    cycles: Option<String>,
+
+    #[arg(short = 'm', long = "mapping", default_value = "ortho")]
     mapping: String,
 }
 
@@ -151,31 +154,34 @@ pub enum CliCommand {
     Predict(PredictArgs),
 }
 
-fn parse_scales(raw: &str) -> Result<Vec<usize>, String> {
-    let mut scales = Vec::new();
+fn parse_usize_list(raw: &str, name: &str) -> Result<Vec<usize>, String> {
+    let mut vals = Vec::new();
     for item in raw.split(',') {
         let trimmed = item.trim();
         if trimmed.is_empty() {
-            return Err(format!("invalid scales: '{raw}'"));
+            return Err(format!("invalid {name}: '{raw}'"));
         }
         let val = trimmed
             .parse::<usize>()
-            .map_err(|_| format!("invalid scale size: '{trimmed}'"))?;
-        scales.push(val);
+            .map_err(|_| format!("invalid {name} value: '{trimmed}'"))?;
+        vals.push(val);
     }
-    Ok(scales)
+    Ok(vals)
 }
 
 fn build_cli_command(raw: RawCli) -> Result<CliCommand, String> {
     let mut wavelet = WaveletConfig::default();
     if let Some(scales_raw) = raw.scales {
-        wavelet.scales = parse_scales(&scales_raw)?;
+        wavelet.scales = parse_usize_list(&scales_raw, "scales")?;
     } else if let Some(w) = raw.window {
         wavelet.scales = vec![w];
     }
+    if let Some(cycles_raw) = raw.cycles {
+        wavelet.cycles = parse_usize_list(&cycles_raw, "cycles")?;
+    }
     wavelet.mapping = MappingMode::parse(&raw.mapping).ok_or_else(|| {
         format!(
-            "invalid mapping '{}' (expected MK, WS, RY, or all)",
+            "invalid mapping '{}' (expected ortho, MK, WS, or RY)",
             raw.mapping
         )
     })?;

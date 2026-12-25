@@ -34,7 +34,8 @@ fn integration_train_and_predict_pipelines() {
 
     let extractor = WaveletExtractor::new(WaveletConfig {
         scales: vec![3, 4],
-        mapping: MappingMode::All,
+        cycles: vec![0, 1, 2],
+        mapping: MappingMode::Ortho,
     })
     .unwrap();
     let trainer = PlaceholderTrainer;
@@ -49,7 +50,7 @@ fn integration_train_and_predict_pipelines() {
     assert_eq!(train_summary.plus_donors, 1);
     assert_eq!(train_summary.plus_acceptors, 1);
     assert_eq!(train_summary.window, 4);
-    assert_eq!(train_summary.dim, 12);
+    assert_eq!(train_summary.dim, 30);
 
     let model = store.load(&model_path).unwrap();
     let predict_pipeline = PredictPipeline::new(&extractor, model.as_ref());
@@ -65,7 +66,7 @@ fn integration_train_and_predict_pipelines() {
     assert_eq!(predict_summary.total_bp, 32);
     assert_eq!(predict_summary.scanned_sites, (23 + 7) * 2);
     assert_eq!(predict_summary.window, 4);
-    assert_eq!(predict_summary.dim, 12);
+    assert_eq!(predict_summary.dim, 30);
     assert_eq!(predict_summary.predicted_donors, 0);
     assert_eq!(predict_summary.predicted_acceptors, 0);
     assert_eq!(gff_text, "##gff-version 3\n");
@@ -98,6 +99,8 @@ fn integration_cli_train_and_predict_modes() {
         .arg(&model_path)
         .arg("--scales")
         .arg("3,4")
+        .arg("--cycles")
+        .arg("0,1,2")
         .arg("-m")
         .arg("MK")
         .output()
@@ -117,6 +120,8 @@ fn integration_cli_train_and_predict_modes() {
         .arg(&out_path)
         .arg("--scales")
         .arg("3,4")
+        .arg("--cycles")
+        .arg("0,1,2")
         .arg("-m")
         .arg("MK")
         .output()
