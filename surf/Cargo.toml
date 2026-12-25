@@ -2,7 +2,7 @@
 name = "surf"
 version = "0.1.0"
 edition = "2024"
-default-run = "surf"
 
 [dependencies]
+num-complex = "0.4"
 rayon = "1"

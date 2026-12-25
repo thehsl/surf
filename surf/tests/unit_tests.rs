@@ -1,489 +1,512 @@
-use std::collections::HashMap;
+use std::f64::consts::FRAC_1_SQRT_2;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use surf::gff3::{ModTx, merge, parse_attributes, rewrite_gff3_from, scan_cds_gff3_from};
-use surf::haar::{ComplexMapping, WaveletBank, WaveletConfig, wavelet_kernel};
-use surf::io::{TextWriter, compute_cds_phases};
+use num_complex::Complex64;
+use surf::annotate::{CoarseAnnotation, CompressedAnnotator, PlaceholderAnnotator};
+use surf::gff3::{compute_cds_phases, write_gff3, write_gff3_to};
+use surf::io::{TextReader, TextWriter, default_output, parse_cli_from};
+use surf::mapping::{BaseMapper, ComplexMapping, MappingMode, ortho_base};
+use surf::pipeline::AnnotationPipeline;
+use surf::restore::{AnnotationRestorer, PlaceholderRestorer, PredictedGene};
 use surf::seq::{
-    Genome, PackedSeq, Strand, base_code, orient_interval, read_fasta, read_fasta_from, revcomp,
+    Genome, PackedSeq, Strand, base_code, complement_code, read_fasta, read_fasta_from, revcomp,
 };
-use surf::splice::{mlm_debug_check, refine_gff3, refine_txs};
+use surf::wavelet::{
+    CompressedSequence, DEFAULT_SCALES, GenomeCompressor, WaveletCompressor, WaveletConfig,
+    WindowFn, one_cycle_wavelet,
+};
 
 fn temp_path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("surf_test_{}_{}", std::process::id(), name))
+    std::env::temp_dir().join(format!("surf_unit_{}_{}", std::process::id(), name))
 }
 
 #[test]
-fn test_seq_packed_window_and_intervals() {
-    let raw: Vec<u8> = b"ACGTNacgtTTGGCCAAaacg"
-        .iter()
-        .map(|&b| base_code(b))
-        .collect();
-    assert_eq!(
-        raw,
-        vec![
-            0, 1, 2, 3, 4, 0, 1, 2, 3, 3, 3, 2, 2, 1, 1, 0, 0, 0, 0, 1, 2
-        ]
-    );
-    let packed = PackedSeq::from_codes(&raw);
-    assert_eq!(packed.len(), raw.len());
-    for (i, &expected) in raw.iter().enumerate() {
-        assert_eq!(packed.get(i), expected);
-    }
-    let full_rev = revcomp(&raw);
-    assert_eq!(revcomp(&[0, 1, 2, 3, 4]), vec![4, 0, 1, 2, 3]);
+fn unit_base_code() {
+    assert_eq!(base_code(b'A'), 0);
+    assert_eq!(base_code(b'a'), 0);
+    assert_eq!(base_code(b'C'), 1);
+    assert_eq!(base_code(b'c'), 1);
+    assert_eq!(base_code(b'G'), 2);
+    assert_eq!(base_code(b'g'), 2);
+    assert_eq!(base_code(b'T'), 3);
+    assert_eq!(base_code(b't'), 3);
+    assert_eq!(base_code(b'N'), 4);
+    assert_eq!(base_code(b'X'), 4);
+}
+
+#[test]
+fn unit_complement_code() {
+    assert_eq!(complement_code(0), 3);
+    assert_eq!(complement_code(1), 2);
+    assert_eq!(complement_code(2), 1);
+    assert_eq!(complement_code(3), 0);
+    assert_eq!(complement_code(4), 4);
+    assert_eq!(complement_code(9), 4);
+}
+
+#[test]
+fn unit_strand_parse_and_as_str() {
     assert_eq!(Strand::parse("+"), Some(Strand::Plus));
     assert_eq!(Strand::parse("-"), Some(Strand::Minus));
     assert_eq!(Strand::parse("."), None);
-    let len = raw.len() as i64;
-    let mut buf = Vec::new();
-    for strand in [Strand::Plus, Strand::Minus] {
-        for &(s, e) in &[(1, 5), (4, 12), (16, len)] {
-            let (ts, te) = orient_interval(s, e, strand, len);
-            assert_eq!(orient_interval(ts, te, strand, len), (s, e));
-            let (ls, le) = packed.extract_window(s, e, strand, 4, &mut buf);
-            let src = if strand == Strand::Plus {
-                &raw
-            } else {
-                &full_rev
-            };
-            assert_eq!(
-                &buf[(ls - 1) as usize..le as usize],
-                &src[(s - 1) as usize..e as usize]
-            );
-            let left_avail = (s - 1).min(4) as usize;
-            let right_avail = (len - e).min(4) as usize;
-            assert_eq!(
-                &buf[(ls - 1) as usize - left_avail..(ls - 1) as usize],
-                &src[(s - 1) as usize - left_avail..(s - 1) as usize]
-            );
-            assert_eq!(
-                &buf[le as usize..le as usize + right_avail],
-                &src[e as usize..e as usize + right_avail]
-            );
-        }
-    }
+    assert_eq!(Strand::Plus.as_str(), "+");
+    assert_eq!(Strand::Minus.as_str(), "-");
 }
 
 #[test]
-fn test_fasta_stream_and_gzip_roundtrip() {
-    let mut mem = Cursor::new(&b">s1\nACGT\n"[..]);
-    assert_eq!(read_fasta_from(&mut mem, "mem").unwrap()["s1"].len(), 4);
-    let gz_path = temp_path("sample.fa.gz");
-    {
-        let mut tw = TextWriter::create(&gz_path).unwrap();
-        writeln!(tw.writer(), ">chr2 second\nACGT ACGT\n>chr1 first\nttaaNN").unwrap();
-        tw.finish().unwrap();
+fn unit_packed_seq_operations() {
+    let mut seq = PackedSeq::default();
+    assert!(seq.is_empty());
+    assert_eq!(seq.len(), 0);
+    for code in [0u8, 1, 2, 3, 4, 9] {
+        seq.push(code);
     }
-    let genome = read_fasta(&gz_path).unwrap();
-    let _ = std::fs::remove_file(&gz_path);
-    assert_eq!(
-        genome["chr2"],
-        PackedSeq::from_codes(&[0, 1, 2, 3, 0, 1, 2, 3])
-    );
-    assert_eq!(genome["chr1"], PackedSeq::from_codes(&[3, 3, 0, 0, 4, 4]));
+    seq.shrink_to_fit();
+    assert!(!seq.is_empty());
+    assert_eq!(seq.len(), 6);
+    assert_eq!(seq, PackedSeq::from_codes(&[0, 1, 2, 3, 4, 4]));
+    assert_eq!(seq.get(0), 0);
+    assert_eq!(seq.get(1), 1);
+    assert_eq!(seq.get(2), 2);
+    assert_eq!(seq.get(3), 3);
+    assert_eq!(seq.get(4), 4);
+    assert_eq!(seq.get(5), 4);
+    assert_eq!(seq.window_code(1, 3, 0, false), 1);
+    assert_eq!(seq.window_code(1, 3, 2, false), 3);
+    assert_eq!(seq.window_code(1, 3, 0, true), 0);
+    assert_eq!(seq.window_code(1, 3, 2, true), 2);
 }
 
 #[test]
-fn test_one_cycle_wavelet_and_complex_mappings() {
-    for n in [2usize, 3, 4, 5, 8, 16] {
-        let k = wavelet_kernel(n);
-        assert_eq!(k.len(), n);
-        let sum_re: f64 = k.iter().map(|v| v[0]).sum();
-        let sum_im: f64 = k.iter().map(|v| v[1]).sum();
-        let norm2: f64 = k.iter().map(|v| v[0] * v[0] + v[1] * v[1]).sum();
-        assert!(sum_re.abs() < 1e-12 && sum_im.abs() < 1e-12);
-        assert!((norm2 - 1.0).abs() < 1e-12);
-    }
+fn unit_revcomp() {
+    assert_eq!(revcomp(&[0, 1, 2, 3, 4]), vec![4, 0, 1, 2, 3]);
+    assert_eq!(revcomp(&[0, 0, 1]), vec![2, 3, 3]);
+    assert_eq!(revcomp(&[]), Vec::<u8>::new());
+}
+
+#[test]
+fn unit_read_fasta_from_and_file() {
+    let raw = b">c1 desc\nAC\nGT\n>c2\ntn\n";
+    let genome = read_fasta_from(&mut Cursor::new(&raw[..]), "mem").unwrap();
+    assert_eq!(genome.len(), 2);
+    assert_eq!(genome["c1"], PackedSeq::from_codes(&[0, 1, 2, 3]));
+    assert_eq!(genome["c2"], PackedSeq::from_codes(&[3, 4]));
+    assert!(read_fasta_from(&mut Cursor::new(&b"ACGT\n"[..]), "mem").is_err());
+    assert!(read_fasta_from(&mut Cursor::new(&b">c1\n"[..]), "mem").is_err());
+    assert!(read_fasta_from(&mut Cursor::new(&b""[..]), "mem").is_err());
+
+    let path = temp_path("unit_read.fa");
+    std::fs::write(&path, raw).unwrap();
+    let from_file = read_fasta(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(from_file, genome);
+}
+
+#[test]
+fn unit_complex_mapping_parse_and_map_base() {
     assert_eq!(ComplexMapping::parse("mk"), Some(ComplexMapping::Mk));
     assert_eq!(ComplexMapping::parse("WS"), Some(ComplexMapping::Ws));
-    assert_eq!(ComplexMapping::parse("ry"), Some(ComplexMapping::Ry));
+    assert_eq!(ComplexMapping::parse("Ry"), Some(ComplexMapping::Ry));
     assert_eq!(ComplexMapping::parse("bad"), None);
 
-    let seq: Vec<u8> = b"ACGTACGTTTGGCCAA".iter().map(|&b| base_code(b)).collect();
-    for (m, pair_a, pair_b) in [
-        (ComplexMapping::Mk, (0, 1), (2, 3)),
-        (ComplexMapping::Ws, (0, 3), (1, 2)),
-        (ComplexMapping::Ry, (0, 2), (1, 3)),
-    ] {
-        let a = m.map_base(pair_a.0);
-        let b = m.map_base(pair_a.1);
-        let c = m.map_base(pair_b.0);
-        let d = m.map_base(pair_b.1);
-        assert!((a[0] + b[0]).abs() < 1e-12 && (a[1] + b[1]).abs() < 1e-12);
-        assert!((c[0] + d[0]).abs() < 1e-12 && (c[1] + d[1]).abs() < 1e-12);
-        let bank = WaveletBank::new(&WaveletConfig {
-            sizes: vec![4],
-            mapping: Some(m),
-        });
-        let mut z = [0.0; 2];
-        bank.eval_at(&seq, 6, true, &mut z);
-        let z_direct_re = (-m.map_base(seq[4])[0] - m.map_base(seq[5])[1]
-            + m.map_base(seq[8])[0]
-            + m.map_base(seq[9])[1])
-            * 0.5;
-        assert!((z[0] - z_direct_re).abs() < 1e-12);
-    }
-    let ortho_bank = WaveletBank::new(&WaveletConfig {
-        sizes: vec![4],
-        mapping: None,
-    });
-    let (mut o, mut o_unex) = ([0.0; 6], [0.0; 6]);
-    ortho_bank.eval_at(&seq, 6, true, &mut o);
-    ortho_bank.eval_at(&seq, 6, false, &mut o_unex);
-    assert!(o.iter().all(|v| v.is_finite()));
-    assert!((o[0] - o_unex[0]).abs() > 1e-6 || (o[1] - o_unex[1]).abs() > 1e-6);
+    assert_eq!(ComplexMapping::Mk.map_base(0), Complex64::new(1.0, 0.0));
+    assert_eq!(ComplexMapping::Mk.map_base(1), Complex64::new(-1.0, 0.0));
+    assert_eq!(ComplexMapping::Mk.map_base(2), Complex64::new(0.0, 1.0));
+    assert_eq!(ComplexMapping::Mk.map_base(3), Complex64::new(0.0, -1.0));
+    assert_eq!(ComplexMapping::Mk.map_base(4), Complex64::new(0.0, 0.0));
 
-    let mut masked = [1.0; 6];
-    ortho_bank.eval_at(&[4u8; 32], 16, true, &mut masked);
-    assert!(masked.iter().all(|&v| v == 0.0));
+    assert_eq!(ComplexMapping::Ws.map_base(0), Complex64::new(1.0, 0.0));
+    assert_eq!(ComplexMapping::Ws.map_base(1), Complex64::new(0.0, -1.0));
+    assert_eq!(ComplexMapping::Ws.map_base(2), Complex64::new(0.0, 1.0));
+    assert_eq!(ComplexMapping::Ws.map_base(3), Complex64::new(-1.0, 0.0));
+
+    assert_eq!(ComplexMapping::Ry.map_base(0), Complex64::new(1.0, 0.0));
+    assert_eq!(ComplexMapping::Ry.map_base(1), Complex64::new(0.0, 1.0));
+    assert_eq!(ComplexMapping::Ry.map_base(2), Complex64::new(-1.0, 0.0));
+    assert_eq!(ComplexMapping::Ry.map_base(3), Complex64::new(0.0, -1.0));
 }
 
 #[test]
-fn test_gff3_streaming_rewrite_shared_parent_and_passthrough() {
+fn unit_base_mapper_map_slice() {
+    let mapped = ComplexMapping::Mk.map_slice(&[0, 1, 2, 3, 4]);
     assert_eq!(
-        merge(&[(10, 20), (1, 5), (6, 9), (25, 30)]),
-        vec![(1, 20), (25, 30)]
+        mapped,
+        vec![
+            Complex64::new(1.0, 0.0),
+            Complex64::new(-1.0, 0.0),
+            Complex64::new(0.0, 1.0),
+            Complex64::new(0.0, -1.0),
+            Complex64::new(0.0, 0.0),
+        ]
     );
-    let attrs = parse_attributes("123ID=tx%201;Parent=gene%3A1;Note=hello%2Bworld");
-    assert_eq!(attrs.get("ID").map(String::as_str), Some("tx 1"));
-    assert_eq!(attrs.get("Parent").map(String::as_str), Some("gene:1"));
+}
+
+#[test]
+fn unit_mapping_mode_and_ortho_base() {
+    assert_eq!(MappingMode::parse("mk"), Some(MappingMode::Mk));
+    assert_eq!(MappingMode::parse("ws"), Some(MappingMode::Ws));
+    assert_eq!(MappingMode::parse("ry"), Some(MappingMode::Ry));
+    assert_eq!(MappingMode::parse("all"), Some(MappingMode::All));
+    assert_eq!(MappingMode::parse("none"), None);
+
+    assert_eq!(MappingMode::Mk.as_complex(), Some(ComplexMapping::Mk));
+    assert_eq!(MappingMode::Ws.as_complex(), Some(ComplexMapping::Ws));
+    assert_eq!(MappingMode::Ry.as_complex(), Some(ComplexMapping::Ry));
+    assert_eq!(MappingMode::All.as_complex(), None);
+
+    assert_eq!(MappingMode::Mk.channels(), 1);
+    assert_eq!(MappingMode::All.channels(), 3);
+
+    assert_eq!(ortho_base(0), [FRAC_1_SQRT_2, 0.0, 0.5]);
+    assert_eq!(ortho_base(1), [0.0, FRAC_1_SQRT_2, -0.5]);
+    assert_eq!(ortho_base(2), [0.0, -FRAC_1_SQRT_2, -0.5]);
+    assert_eq!(ortho_base(3), [-FRAC_1_SQRT_2, 0.0, 0.5]);
+    assert_eq!(ortho_base(4), [0.0, 0.0, 0.0]);
+    assert_eq!(ortho_base(9), [0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn unit_wavelet_config_and_window_fn() {
+    assert_eq!(WindowFn::parse("boxcar"), Some(WindowFn::Boxcar));
+    assert_eq!(WindowFn::parse("HANN"), Some(WindowFn::Hann));
+    assert_eq!(WindowFn::parse("bad"), None);
+    assert_eq!(WindowFn::Boxcar.as_str(), "boxcar");
+    assert_eq!(WindowFn::Hann.as_str(), "hann");
+
+    let def = WaveletConfig::default();
+    assert_eq!(def.scales, DEFAULT_SCALES.to_vec());
+    assert_eq!(def.max_window(), 128);
+    assert_eq!(def.hop, 64);
+    assert_eq!(def.window_fn, WindowFn::Boxcar);
+    assert_eq!(def.mapping, MappingMode::All);
+    assert!(def.validate().is_ok());
+
+    assert!(
+        WaveletConfig {
+            scales: vec![],
+            hop: 1,
+            window_fn: WindowFn::Boxcar,
+            mapping: MappingMode::Mk,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        WaveletConfig {
+            scales: vec![1],
+            hop: 1,
+            window_fn: WindowFn::Boxcar,
+            mapping: MappingMode::Mk,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        WaveletConfig {
+            scales: vec![2],
+            hop: 1,
+            window_fn: WindowFn::Hann,
+            mapping: MappingMode::Mk,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        WaveletConfig {
+            scales: vec![4],
+            hop: 0,
+            window_fn: WindowFn::Boxcar,
+            mapping: MappingMode::Mk,
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn unit_one_cycle_wavelet_hand_calculated() {
+    let w4 = one_cycle_wavelet(4, WindowFn::Boxcar).unwrap();
+    assert_eq!(w4.len(), 4);
+    let q = FRAC_1_SQRT_2 / 2.0;
+    let expected = [
+        Complex64::new(-q, q),
+        Complex64::new(q, q),
+        Complex64::new(q, -q),
+        Complex64::new(-q, -q),
+    ];
+    for (a, b) in w4.iter().zip(expected) {
+        assert!((a - b).norm() < 1e-12, "got {a}, expected {b}");
+    }
+    let sum: Complex64 = w4.iter().copied().sum();
+    assert!(sum.norm() < 1e-12);
+    let norm_sq: f64 = w4.iter().map(|z| z.norm_sqr()).sum();
+    assert!((norm_sq - 1.0).abs() < 1e-12);
+
+    let w4_hann = one_cycle_wavelet(4, WindowFn::Hann).unwrap();
+    let sum_h: Complex64 = w4_hann.iter().copied().sum();
+    assert!(sum_h.norm() < 1e-12);
+    let norm_h: f64 = w4_hann.iter().map(|z| z.norm_sqr()).sum();
+    assert!((norm_h - 1.0).abs() < 1e-12);
+
+    assert!(one_cycle_wavelet(1, WindowFn::Boxcar).is_err());
+    assert!(one_cycle_wavelet(2, WindowFn::Hann).is_err());
+}
+
+#[test]
+fn unit_compressed_sequence_accessors() {
+    let cs = CompressedSequence {
+        seqid: "c1".into(),
+        bp_len: 8,
+        window: 4,
+        hop: 4,
+        dim: 2,
+        frames: vec![1.0, 2.0, 3.0, 4.0],
+    };
+    assert_eq!(cs.num_frames(), 2);
+    assert_eq!(cs.frame(0), &[1.0, 2.0]);
+    assert_eq!(cs.frame(1), &[3.0, 4.0]);
+    assert!((cs.compression_ratio() - 4.0).abs() < 1e-12);
+
+    let empty = CompressedSequence {
+        seqid: "c2".into(),
+        bp_len: 2,
+        window: 4,
+        hop: 4,
+        dim: 2,
+        frames: Vec::new(),
+    };
+    assert_eq!(empty.num_frames(), 0);
+    assert_eq!(empty.compression_ratio(), 0.0);
+}
+
+#[test]
+fn unit_wavelet_compressor_hand_calculated() {
+    let seq = PackedSeq::from_codes(&[0, 1, 2, 3]);
+    let mk_comp = WaveletCompressor::new(WaveletConfig {
+        scales: vec![4],
+        hop: 4,
+        window_fn: WindowFn::Boxcar,
+        mapping: MappingMode::Mk,
+    })
+    .unwrap();
+    assert_eq!(mk_comp.dim(), 2);
+    assert_eq!(mk_comp.frame_count(3), 0);
+    assert_eq!(mk_comp.frame_count(4), 1);
+    assert_eq!(mk_comp.frame_count(9), 2);
+    let mut out = vec![0.0; 2];
+    mk_comp.transform_window(&seq, 0, false, &mut out);
+    for (a, b) in out.iter().zip([-FRAC_1_SQRT_2, FRAC_1_SQRT_2]) {
+        assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
+    }
+
+    let ac = PackedSeq::from_codes(&[0, 1]);
+    let all_comp = WaveletCompressor::new(WaveletConfig {
+        scales: vec![2],
+        hop: 2,
+        window_fn: WindowFn::Boxcar,
+        mapping: MappingMode::All,
+    })
+    .unwrap();
+    assert_eq!(all_comp.dim(), 6);
+    let mut all_out = vec![0.0; 6];
+    all_comp.transform_window(&ac, 0, false, &mut all_out);
+    let expected_all = [0.0, -0.5, 0.0, 0.5, 0.0, -FRAC_1_SQRT_2];
+    for (a, b) in all_out.iter().zip(expected_all) {
+        assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
+    }
+
+    let multi = WaveletCompressor::new(WaveletConfig {
+        scales: vec![2, 4],
+        hop: 1,
+        window_fn: WindowFn::Boxcar,
+        mapping: MappingMode::Mk,
+    })
+    .unwrap();
+    assert_eq!(multi.dim(), 4);
+    let compressed = multi.compress_contig("c1", &seq, false);
+    assert_eq!(compressed.num_frames(), 1);
+    let expected_s2 = [-FRAC_1_SQRT_2, FRAC_1_SQRT_2];
+    for (a, b) in compressed.frame(0)[..2].iter().zip(expected_s2) {
+        assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
+    }
+    for (a, b) in compressed.frame(0)[2..]
+        .iter()
+        .zip([-FRAC_1_SQRT_2, FRAC_1_SQRT_2])
+    {
+        assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
+    }
+
+    let rc_seq = PackedSeq::from_codes(&revcomp(&[0, 1, 2, 3]));
+    let mut rev_out = vec![0.0; 2];
+    let mut exp_rev = vec![0.0; 2];
+    mk_comp.transform_window(&seq, 0, true, &mut rev_out);
+    mk_comp.transform_window(&rc_seq, 0, false, &mut exp_rev);
+    for (a, b) in rev_out.iter().zip(exp_rev) {
+        assert!((a - b).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn unit_placeholder_annotator_and_restorer() {
+    let cs = CompressedSequence {
+        seqid: "chr1".into(),
+        bp_len: 16,
+        window: 4,
+        hop: 4,
+        dim: 12,
+        frames: vec![0.0; 48],
+    };
+    let coarse = PlaceholderAnnotator.annotate(&cs);
     assert_eq!(
-        compute_cds_phases(&[(51, 97), (150, 180)], Strand::Plus),
-        vec![0, 1]
+        coarse,
+        CoarseAnnotation {
+            seqid: "chr1".into(),
+            bp_len: 16,
+            window: 4,
+            hop: 4,
+            frame_count: 4,
+        }
+    );
+    let seq = PackedSeq::from_codes(&[0; 16]);
+    let genes = PlaceholderRestorer.restore(&seq, &coarse);
+    assert!(genes.is_empty());
+}
+
+#[test]
+fn unit_compute_cds_phases_and_write_gff3() {
+    assert_eq!(
+        compute_cds_phases(&[(1, 4), (10, 14)], Strand::Plus),
+        vec![0, 2]
     );
     assert_eq!(
-        compute_cds_phases(&[(51, 97), (150, 180)], Strand::Minus),
-        vec![2, 0]
+        compute_cds_phases(&[(1, 4), (10, 14)], Strand::Minus),
+        vec![1, 0]
     );
 
-    let raw = "##gff-version 3\n\
-        c1\tsrc\tgene\t1\t200\t.\t+\t.\tID=g1\n\
-        c1\tsrc\tmRNA\t1\t200\t.\t+\t.\tID=t1;Parent=g1\n\
-        c1\tsrc\texon\t1\t20\t.\t+\t.\tParent=t1\n\
-        c1\tsrc\tfive_prime_UTR\t1\t20\t.\t+\t.\tParent=t1\n\
-        c1\tsrc\texon\t40\t100\t.\t+\t.\tParent=t1,t2\n\
-        c1\tsrc\tfive_prime_UTR\t40\t50\t.\t+\t.\tParent=t1\n\
-        c1\tsrc\tCDS\t51\t100\t.\t+\t0\tParent=t1\n\
-        c1\tsrc\texon\t150\t200\t.\t+\t.\tParent=t1\n\
-        c1\tsrc\tCDS\t150\t180\t.\t+\t1\tParent=t1\n\
-        c1\tsrc\tthree_prime_UTR\t181\t200\t.\t+\t.\tParent=t1\n\
-        c1\tsrc\tmRNA\t40\t200\t.\t+\t.\tID=t2;Parent=g1\n\
-        c1\tsrc\tCDS\t51\t100\t.\t+\t0\tParent=t2\n\
-        c1\tsrc\tCDS\t150\t180\t.\t+\t1\tParent=t2\n\
-        ###\n\
-        c1\tsrc\tlnc_RNA\t300\t400\t.\t+\t.\tID=nc1\n";
+    let genes = vec![PredictedGene {
+        seqid: "c1".into(),
+        strand: Strand::Plus,
+        cds: vec![(1, 4), (10, 14)],
+    }];
+    let mut buf = Vec::new();
+    write_gff3_to(&mut buf, "surf", &genes, "mem").unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(text.starts_with("##gff-version 3\n"));
+    assert!(text.contains("c1\tsurf\tgene\t1\t14\t.\t+\t.\tID=g1\n"));
+    assert!(text.contains("c1\tsurf\tCDS\t1\t4\t.\t+\t0\tID=t1.CDS.1;Parent=t1\n"));
+    assert!(text.contains("c1\tsurf\tCDS\t10\t14\t.\t+\t2\tID=t1.CDS.2;Parent=t1\n"));
 
-    let txs = scan_cds_gff3_from(&mut Cursor::new(raw.as_bytes()), "mem").unwrap();
-    assert_eq!(txs.len(), 2);
-    assert_eq!(txs[0].tid, "t1");
-    assert_eq!(txs[1].tid, "t2");
+    let path = temp_path("unit_out.gff3");
+    write_gff3(&path, "surf", &genes).unwrap();
+    let disk = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(disk, text);
+}
 
-    let mut modified = HashMap::new();
-    modified.insert(
-        "t1".to_owned(),
-        ModTx {
-            old_lo: 51,
-            old_hi: 180,
-            new_cds: vec![(51, 97), (150, 180)],
-            old_exons: Vec::new(),
-            meta: None,
-        },
-    );
-    let mut out = Vec::new();
-    rewrite_gff3_from(
-        &mut Cursor::new(raw.as_bytes()),
-        &mut out,
-        modified,
-        "mem",
-        "out",
+#[test]
+fn unit_text_reader_writer_plain_and_gzip() {
+    for suffix in ["plain.txt", "compressed.txt.gz"] {
+        let path = temp_path(suffix);
+        {
+            let mut w = TextWriter::create(&path).unwrap();
+            writeln!(w.writer(), "hello\nworld").unwrap();
+            w.finish().unwrap();
+        }
+        let mut r = TextReader::open(&path).unwrap();
+        let mut content = String::new();
+        r.reader().read_to_string(&mut content).unwrap();
+        r.finish().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(content, "hello\nworld\n");
+    }
+}
+
+#[test]
+fn unit_parse_cli_from_and_default_output() {
+    let args = parse_cli_from(
+        [
+            "genome.fa",
+            "--scales",
+            "4,8,16",
+            "-m",
+            "MK",
+            "--window-fn",
+            "hann",
+            "-v",
+        ],
+        "usage",
     )
     .unwrap();
-    let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("exon\t40\t100\t.\t+\t.\tParent=t2"));
-    assert!(text.contains("exon\t40\t97\t.\t+\t.\tID=t1.exon.2;Parent=t1"));
-    assert!(text.contains("exon\t150\t200\t.\t+\t.\tID=t1.exon.3;Parent=t1"));
-    assert!(text.contains("CDS\t51\t97\t.\t+\t0\tID=t1.CDS.1;Parent=t1"));
-    assert!(text.contains("CDS\t150\t180\t.\t+\t1\tID=t1.CDS.2;Parent=t1"));
-    assert!(text.contains("five_prime_UTR\t1\t20\t.\t+\t.\tParent=t1"));
-    assert!(text.contains("lnc_RNA\t300\t400"));
+    assert_eq!(args.fasta, PathBuf::from("genome.fa"));
+    assert_eq!(args.output, None);
+    assert_eq!(args.wavelet.scales, vec![4, 8, 16]);
+    assert_eq!(args.wavelet.hop, 8);
+    assert_eq!(args.wavelet.window_fn, WindowFn::Hann);
+    assert_eq!(args.wavelet.mapping, MappingMode::Mk);
+    assert!(args.verbose);
+
+    let with_hop =
+        parse_cli_from(["genome.fa", "-w=8", "--hop=4", "-o", "out.gff3"], "usage").unwrap();
+    assert_eq!(with_hop.wavelet.scales, vec![8]);
+    assert_eq!(with_hop.wavelet.hop, 4);
+    assert_eq!(with_hop.wavelet.window_fn, WindowFn::Boxcar);
+    assert_eq!(with_hop.output, Some(PathBuf::from("out.gff3")));
+
+    assert!(parse_cli_from(Vec::<String>::new(), "usage").is_err());
+    assert!(parse_cli_from(["a.fa", "b.fa"], "usage").is_err());
+    assert!(parse_cli_from(["a.fa", "-w", "1"], "usage").is_err());
+    assert!(parse_cli_from(["a.fa", "--scales", ""], "usage").is_err());
+    assert!(parse_cli_from(["a.fa", "--hop", "0"], "usage").is_err());
+    assert!(parse_cli_from(["a.fa", "--window-fn", "bad"], "usage").is_err());
+    assert!(parse_cli_from(["a.fa", "-m", "BAD"], "usage").is_err());
+    assert!(parse_cli_from(["a.fa", "--unknown"], "usage").is_err());
+
+    assert_eq!(
+        default_output(Path::new("/tmp/test.fasta.gz"), ".surf.gff3"),
+        PathBuf::from("/tmp/test.surf.gff3")
+    );
+    assert_eq!(
+        default_output(Path::new("chr1.fa"), ".surf.gff3"),
+        PathBuf::from("chr1.surf.gff3")
+    );
+}
+
+#[test]
+fn unit_annotation_pipeline_run_genome() {
+    struct StubRestorer;
+    impl AnnotationRestorer for StubRestorer {
+        fn restore(&self, _seq: &PackedSeq, coarse: &CoarseAnnotation) -> Vec<PredictedGene> {
+            vec![PredictedGene {
+                seqid: coarse.seqid.clone(),
+                strand: Strand::Plus,
+                cds: vec![(1, coarse.bp_len as i64)],
+            }]
+        }
+    }
+
+    let compressor = WaveletCompressor::new(WaveletConfig {
+        scales: vec![4],
+        hop: 4,
+        window_fn: WindowFn::Boxcar,
+        mapping: MappingMode::Mk,
+    })
+    .unwrap();
+    let annotator = PlaceholderAnnotator;
+    let restorer = StubRestorer;
+    let pipeline = AnnotationPipeline::new(&compressor, &annotator, &restorer);
 
     let mut genome = Genome::new();
-    genome.insert("c1".into(), PackedSeq::from_codes(&vec![0u8; 300]));
-    let (empty_mods, stats) = refine_txs(&txs, &genome, &WaveletConfig::default(), 0.0);
-    assert!(stats.passed_through && stats.repaired_tx == 0 && empty_mods.is_empty());
-}
-
-#[test]
-fn test_refine_gt_ag_only_multistrand_and_whole_genome_file() {
-    let mut seq1 = Vec::new();
-    let mut gff = String::from("##gff-version 3\n");
-    let exon_pre = b"GCCGCCGCCGCCGCCGCCGCCGCCGCCGTGCCGGCCGCCGCCGCCGCCGCCGCCGCCGCC";
-    let exon_post = b"GCCGCCGCCGCCGCCGCCGCCGCCGCCCAGGCCGCCGCCGCCGCCGCCGCCGCCGCC";
-    let intron_body = b"ATATATATATATATATATATATGTATATATATATATATATAGATATATATATATATATAT";
-    let flank = vec![b'A'; 80];
-
-    for g in 0..120 {
-        seq1.extend_from_slice(&flank);
-        let c1_start = seq1.len() as i64 + 1;
-        seq1.extend_from_slice(if g < 5 { b"ATG" } else { b"CTG" });
-        seq1.extend_from_slice(exon_pre);
-        seq1.extend_from_slice(b"CAG");
-        let c1_end = seq1.len() as i64;
-        seq1.extend_from_slice(b"GTAAGT");
-        seq1.extend_from_slice(intron_body);
-        seq1.extend_from_slice(b"TTTTTTTCAG");
-        let c2_start = seq1.len() as i64 + 1;
-        seq1.extend_from_slice(exon_post);
-        seq1.extend_from_slice(if g < 5 { b"TAA" } else { b"CCC" });
-        let c2_end = seq1.len() as i64;
-        seq1.extend_from_slice(&flank);
-        gff.push_str(&format!(
-            "c1\tsrc\tgene\t{c1_start}\t{c2_end}\t.\t+\t.\tID=g{g}\n\
-             c1\tsrc\tmRNA\t{c1_start}\t{c2_end}\t.\t+\t.\tID=t{g};Parent=g{g}\n\
-             c1\tsrc\tCDS\t{c1_start}\t{c1_end}\t.\t+\t0\tParent=t{g}\n\
-             c1\tsrc\tCDS\t{c2_start}\t{c2_end}\t.\t+\t0\tParent=t{g}\n###\n"
-        ));
-    }
-
-    for g in 0..40 {
-        seq1.extend_from_slice(&flank);
-        let s = seq1.len() as i64 + 1;
-        seq1.extend_from_slice(b"CTG");
-        seq1.extend_from_slice(exon_pre);
-        seq1.extend_from_slice(exon_post);
-        seq1.extend_from_slice(b"CCC");
-        let e = seq1.len() as i64;
-        seq1.extend_from_slice(&flank);
-        gff.push_str(&format!(
-            "c1\tsrc\tgene\t{s}\t{e}\t.\t+\t.\tID=g_se{g}\n\
-             c1\tsrc\tmRNA\t{s}\t{e}\t.\t+\t.\tID=t_se{g};Parent=g_se{g}\n\
-             c1\tsrc\tCDS\t{s}\t{e}\t.\t+\t0\tParent=t_se{g}\n###\n"
-        ));
-    }
-
-    let add_bad = |seq: &mut Vec<u8>,
-                   gff: &mut String,
-                   name: &str,
-                   start: &[u8],
-                   stop: &[u8],
-                   d: &[u8],
-                   a: &[u8]| {
-        seq.extend_from_slice(&flank);
-        let c1_s = seq.len() as i64 + 1;
-        seq.extend_from_slice(start);
-        seq.extend_from_slice(intron_body);
-        let c1_e = seq.len() as i64;
-        seq.extend_from_slice(d);
-        seq.extend_from_slice(exon_pre);
-        seq.extend_from_slice(a);
-        let c2_s = seq.len() as i64 + 1;
-        seq.extend_from_slice(intron_body);
-        seq.extend_from_slice(stop);
-        let c2_e = seq.len() as i64;
-        seq.extend_from_slice(&flank);
-        gff.push_str(&format!(
-            "c1\tsrc\tgene\t{c1_s}\t{c2_e}\t.\t+\t.\tID=g_{name}\n\
-             c1\tsrc\tmRNA\t{c1_s}\t{c2_e}\t.\t+\t.\tID=t_{name};Parent=g_{name}\n\
-             c1\tsrc\tCDS\t{c1_s}\t{c1_e}\t.\t+\t0\tParent=t_{name}\n\
-             c1\tsrc\tCDS\t{c2_s}\t{c2_e}\t.\t+\t0\tParent=t_{name}\n###\n"
-        ));
-        ((c1_s, c1_e), (c2_s, c2_e))
-    };
-
-    let (gc_c1, gc_c2) = add_bad(
-        &mut seq1, &mut gff, "gcag", b"ATG", b"TAA", b"GCAAGT", b"AG",
+    genome.insert(
+        "c1".into(),
+        PackedSeq::from_codes(&[0, 1, 2, 3, 0, 1, 2, 3]),
     );
-    let _ = add_bad(
-        &mut seq1, &mut gff, "noatg", b"CTG", b"TAA", b"GCAAGT", b"AG",
-    );
-    let _ = add_bad(
-        &mut seq1, &mut gff, "nostop", b"ATG", b"CCC", b"GCAAGT", b"AG",
-    );
-
-    seq1.extend_from_slice(&flank);
-    let sh_c1_start = seq1.len() as i64 + 1;
-    seq1.extend_from_slice(b"ATG");
-    seq1.extend_from_slice(&exon_pre[..27]);
-    let sh_c1_end = seq1.len() as i64;
-    seq1.extend_from_slice(b"GTGCCGGCCGCCGCCGCCGCCGCCGCCGCCGCCCAG");
-    let sh_true_d = seq1.len() as i64 + 1;
-    seq1.extend_from_slice(b"GTAAGT");
-    seq1.extend_from_slice(intron_body);
-    seq1.extend_from_slice(b"TTTTTTTCAG");
-    let sh_c2_start = seq1.len() as i64 + 1;
-    seq1.extend_from_slice(exon_post);
-    seq1.extend_from_slice(b"TAA");
-    let sh_c2_end = seq1.len() as i64;
-    seq1.extend_from_slice(&flank);
-    gff.push_str(&format!(
-        "c1\tsrc\tgene\t{sh_c1_start}\t{sh_c2_end}\t.\t+\t.\tID=g_shift\n\
-         c1\tsrc\tmRNA\t{sh_c1_start}\t{sh_c2_end}\t.\t+\t.\tID=t_shift;Parent=g_shift\n\
-         c1\tsrc\tCDS\t{sh_c1_start}\t{sh_c1_end}\t.\t+\t0\tParent=t_shift\n\
-         c1\tsrc\tCDS\t{sh_c2_start}\t{sh_c2_end}\t.\t+\t0\tParent=t_shift\n###\n"
-    ));
-
-    seq1.extend_from_slice(&flank);
-    let del_c1_start = seq1.len() as i64 + 1;
-    seq1.extend_from_slice(b"ATG");
-    seq1.extend_from_slice(b"ATATATATATATATATATATATAT");
-    let del_c1_end = seq1.len() as i64;
-    seq1.extend_from_slice(b"GTATATATATATATATATATATATATACAG");
-    let del_c2_start = seq1.len() as i64 + 1;
-    seq1.extend_from_slice(b"ATATATATATATATATATATATAT");
-    seq1.extend_from_slice(b"TAA");
-    let del_c2_end = seq1.len() as i64;
-    seq1.extend_from_slice(&flank);
-    gff.push_str(&format!(
-        "c1\tsrc\tmRNA\t{del_c1_start}\t{del_c2_end}\t.\t+\t.\tID=t_del;Parent=g0\n\
-         c1\tsrc\tCDS\t{del_c1_start}\t{del_c1_end}\t.\t+\t0\tParent=t_del\n\
-         c1\tsrc\tCDS\t{del_c2_start}\t{del_c2_end}\t.\t+\t0\tParent=t_del\n###\n"
-    ));
-
-    seq1.extend_from_slice(&flank);
-    let ins_start = seq1.len() as i64 + 1;
-    seq1.extend_from_slice(b"ATG");
-    seq1.extend_from_slice(exon_pre);
-    seq1.extend_from_slice(b"CAG");
-    let ins_c1_end = seq1.len() as i64;
-    seq1.extend_from_slice(b"GTAAGT");
-    seq1.extend_from_slice(intron_body);
-    seq1.extend_from_slice(b"ATTTTTTTTCAG");
-    let _ins_c2_start = seq1.len() as i64 + 1;
-    seq1.extend_from_slice(exon_post);
-    seq1.extend_from_slice(b"TAA");
-    let ins_end = seq1.len() as i64;
-    seq1.extend_from_slice(&flank);
-    gff.push_str(&format!(
-        "c1\tsrc\tgene\t{ins_start}\t{ins_end}\t.\t+\t.\tID=g_ins\n\
-         c1\tsrc\tmRNA\t{ins_start}\t{ins_end}\t.\t+\t.\tID=t_ins;Parent=g_ins\n\
-         c1\tsrc\tCDS\t{ins_start}\t{ins_end}\t.\t+\t0\tParent=t_ins\n###\n"
-    ));
-
-    let mut ins_fwd = Vec::new();
-    ins_fwd.extend_from_slice(&flank);
-    let ms = ins_fwd.len() as i64 + 1;
-    ins_fwd.extend_from_slice(b"ATG");
-    ins_fwd.extend_from_slice(exon_pre);
-    ins_fwd.extend_from_slice(b"CAG");
-    let _mc1_e = ins_fwd.len() as i64;
-    ins_fwd.extend_from_slice(b"GTAAGT");
-    ins_fwd.extend_from_slice(intron_body);
-    ins_fwd.extend_from_slice(b"ATTTTTTTTCAG");
-    let _mc2_s = ins_fwd.len() as i64 + 1;
-    ins_fwd.extend_from_slice(exon_post);
-    ins_fwd.extend_from_slice(b"TAA");
-    let me = ins_fwd.len() as i64;
-    ins_fwd.extend_from_slice(&flank);
-    let seq2_len = ins_fwd.len() as i64;
-    let seq2_codes = revcomp(&ins_fwd.iter().map(|&b| base_code(b)).collect::<Vec<_>>());
-    let (m_lo, m_hi) = orient_interval(ms, me, Strand::Minus, seq2_len);
-    gff.push_str(&format!(
-        "c2\tsrc\tgene\t{m_lo}\t{m_hi}\t.\t-\t.\tID=g_minus\n\
-         c2\tsrc\tmRNA\t{m_lo}\t{m_hi}\t.\t-\t.\tID=t_minus;Parent=g_minus\n\
-         c2\tsrc\tCDS\t{m_lo}\t{m_hi}\t.\t-\t0\tParent=t_minus\n###\n"
-    ));
-
-    let fa_path = temp_path("wg.fa");
-    let gf_path = temp_path("wg.gff3");
-    let out_path = temp_path("wg.out.gff3");
-    {
-        let mut fw = TextWriter::create(&fa_path).unwrap();
-        writeln!(fw.writer(), ">c1\n{}", String::from_utf8(seq1).unwrap()).unwrap();
-        let s2_str: String = seq2_codes
-            .iter()
-            .map(|&c| b"ACGTN"[c as usize] as char)
-            .collect();
-        writeln!(fw.writer(), ">c2\n{s2_str}\n>unused\nACGTACGT").unwrap();
-        fw.finish().unwrap();
-        let mut gw = TextWriter::create(&gf_path).unwrap();
-        gw.writer().write_all(gff.as_bytes()).unwrap();
-        gw.finish().unwrap();
-    }
-
-    let stats = refine_gff3(
-        &fa_path,
-        &gf_path,
-        &out_path,
-        &WaveletConfig::default(),
-        0.0,
-    )
-    .unwrap();
-    assert!(!stats.passed_through);
-    assert_eq!(stats.repaired_tx, 4);
-    assert!(stats.boundaries_shifted >= 1);
-
-    let out_txs = scan_cds_gff3_from(
-        &mut std::io::BufReader::new(std::fs::File::open(&out_path).unwrap()),
-        "out",
-    )
-    .unwrap();
-    let keep_out = temp_path("wg.keep.gff3");
-    let keep_stats = refine_gff3(
-        &fa_path,
-        &gf_path,
-        &keep_out,
-        &WaveletConfig::default(),
-        100.0,
-    )
-    .unwrap();
-    assert!(!keep_stats.passed_through);
-    let keep_txs = scan_cds_gff3_from(
-        &mut std::io::BufReader::new(std::fs::File::open(&keep_out).unwrap()),
-        "keep",
-    )
-    .unwrap();
-    let _ = std::fs::remove_file(&fa_path);
-    let _ = std::fs::remove_file(&gf_path);
-    let _ = std::fs::remove_file(&out_path);
-    let _ = std::fs::remove_file(&keep_out);
-    let by_tid = |tid: &str| out_txs.iter().find(|t| t.tid == tid).unwrap();
-    let keep_by_tid = |tid: &str| keep_txs.iter().find(|t| t.tid == tid).unwrap();
-    assert_eq!(by_tid("t_gcag").cds, vec![gc_c1, gc_c2]);
-    assert_eq!(
-        by_tid("t_shift").cds,
-        vec![(sh_c1_start, sh_true_d - 1), (sh_c2_start, sh_c2_end)]
-    );
-    assert_eq!(
-        keep_by_tid("t_shift").cds,
-        vec![(sh_c1_start, sh_c1_end), (sh_c2_start, sh_c2_end)]
-    );
-    assert_eq!(by_tid("t_del").cds, vec![(del_c1_start, del_c2_end)]);
-    assert_eq!(
-        keep_by_tid("t_del").cds,
-        vec![(del_c1_start, del_c1_end), (del_c2_start, del_c2_end)]
-    );
-    let t_ins_cds = &by_tid("t_ins").cds;
-    assert_eq!(t_ins_cds.len(), 2);
-    assert_eq!(t_ins_cds[0], (ins_start, ins_c1_end));
-    assert_eq!(t_ins_cds[1].1, ins_end);
-    let t_minus_cds = &by_tid("t_minus").cds;
-    assert_eq!(t_minus_cds.len(), 2);
-    let mut expected_minus: Vec<(i64, i64)> = t_ins_cds
-        .iter()
-        .map(|&(a, b)| {
-            orient_interval(
-                a - ins_start + ms,
-                b - ins_start + ms,
-                Strand::Minus,
-                seq2_len,
-            )
-        })
-        .collect();
-    expected_minus.sort_unstable();
-    assert_eq!(*t_minus_cds, expected_minus);
-}
-
-#[test]
-fn test_mlm_gradient_and_hessian_exactness() {
-    let gt_pos = vec![10i64, 20];
-    let ag_end = vec![30i64, 45, 60];
-    let d_feat = vec![0.5f32, -0.3, -0.2, 0.7];
-    let a_feat = vec![-0.1f32, 0.6, 0.4, -0.2, 0.9, -0.4];
-    let (g_err, h_err, _) = mlm_debug_check(gt_pos, ag_end, d_feat, a_feat, 2);
-    let max_g = g_err.into_iter().fold(0.0f64, f64::max);
-    let max_h = h_err.into_iter().fold(0.0f64, f64::max);
-    assert!(max_g < 1e-6, "max_g={max_g}");
-    assert!(max_h < 1e-5, "max_h={max_h}");
+    let (genes, summary) = pipeline.run_genome(&genome);
+    assert_eq!(summary.contigs, 1);
+    assert_eq!(summary.total_bp, 8);
+    assert_eq!(summary.total_frames, 2);
+    assert_eq!(summary.dim, 2);
+    assert_eq!(summary.genes, 1);
+    assert_eq!(genes.len(), 1);
+    assert_eq!(genes[0].cds, vec![(1, 8)]);
 }

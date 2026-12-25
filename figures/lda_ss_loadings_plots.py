@@ -6,10 +6,10 @@ import csv
 from collections.abc import Sequence
 from pathlib import Path
 
-import haar
 import matplotlib.pyplot as plt
 import numpy as np
-from _plot import SPECIES_4, save_fig
+import wavelet_signal
+from _plot import SPECIES_4, add_wavelet_args, save_fig, spec_from_args
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.preprocessing import StandardScaler
 
@@ -17,31 +17,30 @@ ORTHO_AXES: tuple[str, ...] = ("A-T", "C-G", "AT-CG")
 PHASE_AXES: tuple[str, ...] = ("Re", "Im")
 
 
+def format_scale_labels(scales: Sequence[int]) -> list[str]:
+    return [str(w) for w in scales]
+
+
 def compute_loading_rows(
     datasets: Sequence[tuple[str, str, str, str, str]],
-    sizes: Sequence[int],
-    mapping: haar.ComplexMapping | None,
+    spec: wavelet_signal.WaveletSpec,
     fit_samples: int = 2000,
     seed: int = 0,
 ) -> list[dict[str, str | float]]:
-    axis_names = PHASE_AXES if mapping is not None else ORTHO_AXES
-    stride = 2 if mapping is not None else 6
-    scale_idx = np.repeat(np.asarray(sizes, dtype=np.int64), stride)
-    axis_idx = np.tile(
-        np.arange(2) if mapping is not None else np.repeat(np.arange(3), 2),
-        len(sizes),
-    )
+    scale_labels = format_scale_labels(spec.scales)
+    axis_names = PHASE_AXES if spec.mapping is not None else ORTHO_AXES
+    scale_idx, channel_idx, part_idx = spec.component_layout()
+    axis_idx = part_idx if spec.mapping is not None else channel_idx
     rows: list[dict[str, str | float]] = []
 
     for key, code, fasta, gff, _color in datasets:
-        split = haar.load_ss_4class(
+        split = wavelet_signal.load_ss_4class(
             fasta,
             gff,
             fit_samples=fit_samples,
             eval_samples=0,
             seed=seed,
-            sizes=sizes,
-            mapping=mapping,
+            spec=spec,
         )
         x_fit, y_fit = split.x_fit, split.y_fit
         x_fit_s = StandardScaler().fit_transform(x_fit)
@@ -59,15 +58,15 @@ def compute_loading_rows(
             w2 = corr**2
             w2 /= max(float(np.sum(w2)), 1e-12)
             ld_label = f"LD{ld_idx + 1}"
-            for n in sizes:
+            for si, slabel in enumerate(scale_labels):
                 rows.append(
                     {
                         "species": key,
                         "code": code,
                         "pc": ld_label,
-                        "group": "size",
-                        "category": str(n),
-                        "weight": float(w2[scale_idx == n].sum()),
+                        "group": "scale",
+                        "category": slabel,
+                        "weight": float(w2[scale_idx == si].sum()),
                         "evr": float(evr[ld_idx]),
                     }
                 )
@@ -89,18 +88,17 @@ def compute_loading_rows(
 def plot_loadings(
     rows: Sequence[dict[str, str | float]],
     datasets: Sequence[tuple[str, str, str, str, str]],
-    sizes: Sequence[int],
-    mapping: haar.ComplexMapping | None,
+    spec: wavelet_signal.WaveletSpec,
     out_path: Path,
 ) -> None:
-    axis_names = PHASE_AXES if mapping is not None else ORTHO_AXES
+    scale_cats = format_scale_labels(spec.scales)
+    axis_names = PHASE_AXES if spec.mapping is not None else ORTHO_AXES
     lookup = {
         (str(r["species"]), str(r["pc"]), str(r["group"]), str(r["category"])): float(
             r["weight"]
         )
         for r in rows
     }
-    size_cats = [str(n) for n in sizes]
     fig, axes = plt.subplots(
         2, 2, figsize=(7.6, 5.2), gridspec_kw={"width_ratios": [2.2, 1.0]}
     )
@@ -108,7 +106,7 @@ def plot_loadings(
 
     for row_idx, pc in enumerate(("LD1", "LD2")):
         for col_idx, (grp, cats) in enumerate(
-            (("size", size_cats), ("axis", list(axis_names)))
+            (("scale", scale_cats), ("axis", list(axis_names)))
         ):
             ax = axes[row_idx, col_idx]
             xs = np.arange(len(cats), dtype=float)
@@ -124,10 +122,10 @@ def plot_loadings(
                     label=code if row_idx == 0 and col_idx == 0 else None,
                 )
             ax.set_xticks(xs)
-            ax.set_xticklabels(cats, fontsize=8.5)
+            ax.set_xticklabels(cats, fontsize=8.0)
             ax.set_ylabel(f"{pc} weight (%)" if col_idx == 0 else "", fontsize=8.5)
             ax.set_xlabel(
-                "Wavelet size (bp)" if row_idx == 1 and col_idx == 0 else "",
+                "Scale (bp)" if row_idx == 1 and col_idx == 0 else "",
                 fontsize=8.5,
             )
             ax.tick_params(labelsize=8)
@@ -150,23 +148,15 @@ def plot_loadings(
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument(
-        "-o", "--out", type=Path, default=Path("plots/figure3/lda_ss_loadings.svg")
-    )
+    p.add_argument("-o", "--out", type=Path, default=Path("plots/lda_ss_loadings.svg"))
     p.add_argument("--csv", type=Path, default=None)
     p.add_argument("--fit-samples", type=int, default=2000)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument(
-        "-w", "--sizes", default=",".join(map(str, haar.DEFAULT_WAVELET_SIZES))
-    )
-    p.add_argument(
-        "-m", "--mapping", choices=("ortho", "MK", "WS", "RY"), default="ortho"
-    )
+    add_wavelet_args(p)
     args = p.parse_args()
-    sizes = haar.parse_sizes(args.sizes)
-    mapping = haar.normalize_mapping(args.mapping)
+    spec = spec_from_args(args)
     rows = compute_loading_rows(
-        SPECIES_4, sizes, mapping, fit_samples=args.fit_samples, seed=args.seed
+        SPECIES_4, spec, fit_samples=args.fit_samples, seed=args.seed
     )
     if args.csv is not None:
         args.csv.parent.mkdir(parents=True, exist_ok=True)
@@ -185,7 +175,7 @@ def main() -> None:
             )
             writer.writeheader()
             writer.writerows(rows)
-    plot_loadings(rows, SPECIES_4, sizes, mapping, args.out)
+    plot_loadings(rows, SPECIES_4, spec, args.out)
 
 
 if __name__ == "__main__":

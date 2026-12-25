@@ -5,10 +5,10 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 
-import haar
 import matplotlib.pyplot as plt
 import numpy as np
-from _plot import SPECIES_4, save_fig
+import wavelet_signal
+from _plot import SPECIES_4, add_wavelet_args, save_fig, spec_from_args
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.preprocessing import StandardScaler
@@ -16,30 +16,38 @@ from sklearn.preprocessing import StandardScaler
 SITE_KEYS: tuple[str, str] = ("GT", "AG")
 
 
+def ablation_column_groups(
+    spec: wavelet_signal.WaveletSpec,
+) -> tuple[tuple[str, list[int]], ...]:
+    _, _, part_idx = spec.component_layout()
+    re_cols = [i for i, p in enumerate(part_idx) if int(p) == 0]
+    im_cols = [i for i, p in enumerate(part_idx) if int(p) == 1]
+    all_cols = list(range(len(part_idx)))
+    return (
+        ("-Re", im_cols),
+        ("-Im", re_cols),
+        ("+", all_cols),
+    )
+
+
 def plot_ablation(
     out_path: Path,
-    sizes: Sequence[int] = haar.DEFAULT_WAVELET_SIZES,
-    mapping: haar.ComplexMapping | None = None,
+    datasets: Sequence[tuple[str, str, str, str, str]] = SPECIES_4,
+    spec: wavelet_signal.WaveletSpec = wavelet_signal.DEFAULT_WAVELET_SPEC,
     fit_samples: int = 5000,
     eval_samples: int = 5000,
     seed: int = 0,
 ) -> None:
-    dim = len(sizes) * (2 if mapping is not None else 6)
-    ablation_groups: tuple[tuple[str, list[int]], ...] = (
-        ("-Re", [c for c in range(dim) if c % 2 == 1]),
-        ("-Im", [c for c in range(dim) if c % 2 == 0]),
-        ("+", list(range(dim))),
-    )
+    ablation_groups = ablation_column_groups(spec)
     scores: dict[tuple[str, str, str], float] = {}
-    for key, _code, fasta, gff, _color in SPECIES_4:
-        data = haar.load_ss_binary(
+    for key, _code, fasta, gff, _color in datasets:
+        data = wavelet_signal.load_ss_binary(
             fasta,
             gff,
             fit_samples=fit_samples,
             eval_samples=eval_samples,
             seed=seed,
-            sizes=sizes,
-            mapping=mapping,
+            spec=spec,
         )
         for split, site_key in zip((data.donor, data.acceptor), SITE_KEYS, strict=True):
             x_fit, y_fit, x_eval, y_eval = (
@@ -50,6 +58,9 @@ def plot_ablation(
             )
             y_target = y_eval if len(y_eval) else y_fit
             for grp_name, cols in ablation_groups:
+                if not cols:
+                    scores[(key, site_key, grp_name)] = 0.5
+                    continue
                 scaler = StandardScaler()
                 xf = scaler.fit_transform(x_fit[:, cols])
                 xe = scaler.transform(x_eval[:, cols]) if len(x_eval) else xf
@@ -61,11 +72,11 @@ def plot_ablation(
 
     fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.2), sharey=True)
     xs = np.arange(len(ablation_groups), dtype=float)
-    bar_w = 0.8 / len(SPECIES_4)
+    bar_w = 0.8 / max(1, len(datasets))
 
     for ax, site_key in zip(axes, SITE_KEYS, strict=True):
-        for sp_idx, (key, code, _f, _g, color) in enumerate(SPECIES_4):
-            off = (sp_idx - (len(SPECIES_4) - 1) / 2.0) * bar_w
+        for sp_idx, (key, code, _f, _g, color) in enumerate(datasets):
+            off = (sp_idx - (len(datasets) - 1) / 2.0) * bar_w
             vals = [scores[(key, site_key, g)] for g, _ in ablation_groups]
             ax.bar(
                 xs + off,
@@ -89,7 +100,7 @@ def plot_ablation(
         labels,
         loc="upper center",
         bbox_to_anchor=(0.5, 1.03),
-        ncol=len(SPECIES_4),
+        ncol=len(datasets),
         frameon=False,
         fontsize=8.5,
     )
@@ -99,23 +110,15 @@ def plot_ablation(
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument(
-        "-o", "--out", type=Path, default=Path("plots/figure3/ablation_ss.svg")
-    )
+    p.add_argument("-o", "--out", type=Path, default=Path("plots/ablation_ss.svg"))
     p.add_argument("--fit-samples", type=int, default=5000)
     p.add_argument("--eval-samples", type=int, default=5000)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument(
-        "-w", "--sizes", default=",".join(map(str, haar.DEFAULT_WAVELET_SIZES))
-    )
-    p.add_argument(
-        "-m", "--mapping", choices=("ortho", "MK", "WS", "RY"), default="ortho"
-    )
+    add_wavelet_args(p)
     args = p.parse_args()
     plot_ablation(
         args.out,
-        sizes=haar.parse_sizes(args.sizes),
-        mapping=haar.normalize_mapping(args.mapping),
+        spec=spec_from_args(args),
         fit_samples=args.fit_samples,
         eval_samples=args.eval_samples,
         seed=args.seed,

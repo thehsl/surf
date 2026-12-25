@@ -19,6 +19,11 @@ pub fn base_code(base: u8) -> u8 {
     }
 }
 
+#[inline]
+pub fn complement_code(code: u8) -> u8 {
+    COMP[usize::from(code.min(4))]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Strand {
     Plus = 0,
@@ -32,6 +37,14 @@ impl Strand {
             "+" => Some(Self::Plus),
             "-" => Some(Self::Minus),
             _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plus => "+",
+            Self::Minus => "-",
         }
     }
 }
@@ -56,7 +69,7 @@ impl PackedSeq {
 
     #[inline]
     pub fn push(&mut self, code: u8) {
-        let c = if code <= 4 { code } else { 4 };
+        let c = code.min(4);
         if self.len.is_multiple_of(2) {
             self.data.push(c);
         } else {
@@ -85,36 +98,17 @@ impl PackedSeq {
         }
     }
 
-    pub fn shrink_to_fit(&mut self) {
-        self.data.shrink_to_fit();
+    #[inline]
+    pub fn window_code(&self, start: usize, window: usize, offset: usize, rev: bool) -> u8 {
+        if rev {
+            complement_code(self.get(start + window - 1 - offset))
+        } else {
+            self.get(start + offset)
+        }
     }
 
-    pub fn extract_window(
-        &self,
-        sp0: i64,
-        sp1: i64,
-        strand: Strand,
-        pad: i64,
-        buf: &mut Vec<u8>,
-    ) -> (i64, i64) {
-        let seq_len = self.len as i64;
-        let (f0, f1) = orient_interval(sp0, sp1, strand, seq_len);
-        let w_lo = (f0 - 1 - pad).max(0) as usize;
-        let w_hi = (f1 + pad).min(seq_len) as usize;
-        buf.clear();
-        buf.reserve(w_hi - w_lo);
-        if strand == Strand::Plus {
-            for i in w_lo..w_hi {
-                buf.push(self.get(i));
-            }
-            (f0 - w_lo as i64, f1 - w_lo as i64)
-        } else {
-            for i in (w_lo..w_hi).rev() {
-                buf.push(COMP[self.get(i) as usize]);
-            }
-            let local_s = (w_hi as i64 - f1) + 1;
-            (local_s, local_s + (sp1 - sp0))
-        }
+    pub fn shrink_to_fit(&mut self) {
+        self.data.shrink_to_fit();
     }
 }
 
@@ -178,15 +172,6 @@ pub fn revcomp(codes: &[u8]) -> Vec<u8> {
     codes
         .iter()
         .rev()
-        .map(|&code| COMP[code as usize])
+        .map(|&code| complement_code(code))
         .collect()
-}
-
-#[inline]
-pub fn orient_interval(start: i64, end: i64, strand: Strand, seq_len: i64) -> (i64, i64) {
-    if strand == Strand::Plus {
-        (start, end)
-    } else {
-        (seq_len - end + 1, seq_len - start + 1)
-    }
 }

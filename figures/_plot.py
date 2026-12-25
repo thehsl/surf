@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -8,9 +9,9 @@ import matplotlib
 
 matplotlib.use("Agg")
 
-import haar
 import matplotlib.pyplot as plt
 import numpy as np
+import wavelet_signal
 from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
@@ -63,6 +64,30 @@ CLASS_STYLES: tuple[tuple[int, str, str, str, float, float, int], ...] = (
     (0, "5'SS", "#de600f", "o", 11.0, 0.65, 3),
     (1, "3'SS", "#169243", "o", 11.0, 0.65, 4),
 )
+
+
+def add_wavelet_args(
+    parser: argparse.ArgumentParser,
+    default_scales: Sequence[int] = wavelet_signal.DEFAULT_SCALES,
+) -> None:
+    parser.add_argument(
+        "--scales",
+        default=",".join(str(w) for w in default_scales),
+    )
+    parser.add_argument("--window-fn", default=wavelet_signal.DEFAULT_WINDOW_FN)
+    parser.add_argument(
+        "-m", "--mapping", choices=("ortho", "MK", "WS", "RY"), default="ortho"
+    )
+
+
+def spec_from_args(args: argparse.Namespace) -> wavelet_signal.WaveletSpec:
+    spec = wavelet_signal.WaveletSpec(
+        scales=wavelet_signal.parse_scales(args.scales),
+        window_fn=args.window_fn,
+        mapping=wavelet_signal.normalize_mapping(args.mapping),
+    )
+    spec.validate()
+    return spec
 
 
 def save_fig(fig: plt.Figure, out_path: Path, dpi: int = 300) -> None:
@@ -157,8 +182,7 @@ def plot_4class_lda(
     fit_samples: int = 2000,
     eval_samples: int = 2000,
     seed: int = 0,
-    sizes: Sequence[int] = haar.DEFAULT_WAVELET_SIZES,
-    mapping: haar.ComplexMapping | None = None,
+    spec: wavelet_signal.WaveletSpec = wavelet_signal.DEFAULT_WAVELET_SPEC,
     shuffle_introns: bool = False,
 ) -> None:
     fig, axes = plt.subplots(
@@ -168,14 +192,13 @@ def plot_4class_lda(
         squeeze=False,
     )
     for ax, (key, _code, fasta, gff, _color) in zip(axes[0], datasets, strict=True):
-        split = haar.load_ss_4class(
+        split = wavelet_signal.load_ss_4class(
             fasta,
             gff,
             fit_samples=fit_samples,
             eval_samples=eval_samples,
             seed=seed,
-            sizes=sizes,
-            mapping=mapping,
+            spec=spec,
             shuffle_introns=shuffle_introns,
         )
         x_fit, y_fit, x_eval, y_eval = (

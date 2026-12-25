@@ -5,9 +5,9 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 
-import haar
 import matplotlib.pyplot as plt
-from _plot import SPECIES_4, save_fig
+import wavelet_signal
+from _plot import SPECIES_4, add_wavelet_args, save_fig, spec_from_args
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score, roc_curve
 from sklearn.preprocessing import StandardScaler
@@ -17,8 +17,8 @@ SITE_KEYS: tuple[str, str] = ("GT", "AG")
 
 def plot_roc(
     out_path: Path,
-    sizes: Sequence[int] = haar.DEFAULT_WAVELET_SIZES,
-    mapping: haar.ComplexMapping | None = None,
+    datasets: Sequence[tuple[str, str, str, str, str]] = SPECIES_4,
+    spec: wavelet_signal.WaveletSpec = wavelet_signal.DEFAULT_WAVELET_SPEC,
     fit_samples: int = 5000,
     eval_samples: int = 5000,
     seed: int = 0,
@@ -27,15 +27,14 @@ def plot_roc(
     for ax in axes:
         ax.plot([0.0, 1.0], [0.0, 1.0], color="#888888", lw=0.9, ls="--", zorder=1)
 
-    for key, code, fasta, gff, color in SPECIES_4:
-        data = haar.load_ss_binary(
+    for key, code, fasta, gff, color in datasets:
+        data = wavelet_signal.load_ss_binary(
             fasta,
             gff,
             fit_samples=fit_samples,
             eval_samples=eval_samples,
             seed=seed,
-            sizes=sizes,
-            mapping=mapping,
+            spec=spec,
         )
         for ax, split, site_key in zip(
             axes, (data.donor, data.acceptor), SITE_KEYS, strict=True
@@ -76,21 +75,15 @@ def plot_roc(
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("-o", "--out", type=Path, default=Path("plots/figure3/roc_ss.svg"))
+    p.add_argument("-o", "--out", type=Path, default=Path("plots/roc_ss.svg"))
     p.add_argument("--fit-samples", type=int, default=5000)
     p.add_argument("--eval-samples", type=int, default=5000)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument(
-        "-w", "--sizes", default=",".join(map(str, haar.DEFAULT_WAVELET_SIZES))
-    )
-    p.add_argument(
-        "-m", "--mapping", choices=("ortho", "MK", "WS", "RY"), default="ortho"
-    )
+    add_wavelet_args(p)
     args = p.parse_args()
     plot_roc(
         args.out,
-        sizes=haar.parse_sizes(args.sizes),
-        mapping=haar.normalize_mapping(args.mapping),
+        spec=spec_from_args(args),
         fit_samples=args.fit_samples,
         eval_samples=args.eval_samples,
         seed=args.seed,

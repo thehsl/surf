@@ -4,9 +4,8 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use crate::gff3::Span;
-use crate::haar::{ComplexMapping, WaveletConfig};
-use crate::seq::Strand;
+use crate::mapping::MappingMode;
+use crate::wavelet::{WaveletConfig, WindowFn};
 
 const IO_BUF: usize = 1 << 20;
 
@@ -96,49 +95,46 @@ impl TextWriter {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CliArgs {
     pub fasta: PathBuf,
-    pub gff3: PathBuf,
     pub output: Option<PathBuf>,
-    pub flag: bool,
     pub wavelet: WaveletConfig,
-    pub seed_bonus: f64,
+    pub verbose: bool,
 }
 
-fn parse_wavelet_sizes(raw: &str) -> Result<Vec<usize>, String> {
-    let sizes = raw
-        .split(',')
-        .map(|part| {
-            let n = part
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| format!("invalid wavelet size: '{part}'"))?;
-            if n < 2 {
-                return Err(format!("wavelet size must be >= 2: {n}"));
-            }
-            Ok(n)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if sizes.is_empty() {
-        return Err("wavelet size list must not be empty".into());
+fn parse_scales(raw: &str) -> Result<Vec<usize>, String> {
+    let mut scales = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            return Err(format!("invalid scales: '{raw}'"));
+        }
+        let val = trimmed
+            .parse::<usize>()
+            .map_err(|_| format!("invalid scale size: '{trimmed}'"))?;
+        scales.push(val);
     }
-    Ok(sizes)
+    Ok(scales)
 }
 
-pub fn parse_cli(short: &str, long: &str, usage: &str) -> Result<CliArgs, String> {
-    let (mut pos, mut output, mut flag_on, mut sizes, mut mapping, mut seed_bonus, mut args) = (
-        Vec::new(),
-        None,
-        false,
-        None,
-        None,
-        0.0,
-        env::args().skip(1),
-    );
-    let need_val = |args: &mut std::iter::Skip<env::Args>, flag: &str, val: Option<String>| {
+pub fn parse_cli_from<I, S>(iter: I, usage: &str) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut args = iter.into_iter().map(Into::into);
+    let mut pos = Vec::new();
+    let mut output = None;
+    let mut wavelet = WaveletConfig::default();
+    let mut hop_override: Option<usize> = None;
+    let mut verbose = false;
+
+    let need_val = |args: &mut dyn Iterator<Item = String>, flag: &str, val: Option<String>| {
         val.or_else(|| args.next())
             .ok_or_else(|| format!("argument {flag}: expected one argument"))
     };
+
     while let Some(arg) = args.next() {
         let (flag, val) = match arg.split_once('=') {
             Some((k, v)) if k.starts_with('-') => (k, Some(v.to_owned())),
@@ -146,77 +142,71 @@ pub fn parse_cli(short: &str, long: &str, usage: &str) -> Result<CliArgs, String
         };
         match flag {
             "-o" | "--output" => output = Some(PathBuf::from(need_val(&mut args, flag, val)?)),
-            "-w" | "--wavelet" => {
-                sizes = Some(parse_wavelet_sizes(&need_val(&mut args, flag, val)?)?)
+            "-w" | "--window" => {
+                let raw = need_val(&mut args, flag, val)?;
+                let w = raw
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid window size: '{raw}'"))?;
+                wavelet.scales = vec![w];
+            }
+            "--scales" => {
+                let raw = need_val(&mut args, flag, val)?;
+                wavelet.scales = parse_scales(&raw)?;
+            }
+            "--hop" => {
+                let raw = need_val(&mut args, flag, val)?;
+                hop_override = Some(
+                    raw.trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid hop size: '{raw}'"))?,
+                );
+            }
+            "--window-fn" => {
+                let raw = need_val(&mut args, flag, val)?;
+                wavelet.window_fn = WindowFn::parse(&raw).ok_or_else(|| {
+                    format!("invalid window function '{raw}' (expected boxcar or hann)")
+                })?;
             }
             "-m" | "--mapping" => {
                 let raw = need_val(&mut args, flag, val)?;
-                mapping = Some(if raw.eq_ignore_ascii_case("ortho") {
-                    None
-                } else {
-                    Some(ComplexMapping::parse(&raw).ok_or_else(|| {
-                        format!("invalid mapping '{raw}' (expected MK, WS, RY, or ortho)")
-                    })?)
-                });
+                wavelet.mapping = MappingMode::parse(&raw).ok_or_else(|| {
+                    format!("invalid mapping '{raw}' (expected MK, WS, RY, or all)")
+                })?;
             }
-            "-b" | "--seed-bonus" => {
-                let raw = need_val(&mut args, flag, val)?;
-                let v = raw
-                    .trim()
-                    .parse::<f64>()
-                    .map_err(|_| format!("invalid seed bonus: '{raw}'"))?;
-                if !v.is_finite() {
-                    return Err(format!("invalid seed bonus: '{raw}'"));
-                }
-                seed_bonus = v;
-            }
-            f if (f == short || f == long) && val.is_none() => flag_on = true,
-            f if f == short || f == long => {
-                return Err(format!("argument {f}: does not take a value"));
+            "-v" | "--verbose" if val.is_none() => verbose = true,
+            "-v" | "--verbose" => {
+                return Err(format!("argument {flag}: does not take a value"));
             }
             _ if arg.starts_with('-') => return Err(format!("unrecognized arguments: {arg}")),
             _ => pos.push(PathBuf::from(arg)),
         }
     }
-    if pos.len() != 2 {
+    if pos.len() != 1 {
         return Err(usage.into());
     }
-    let wavelet = WaveletConfig {
-        sizes: sizes.unwrap_or_else(|| WaveletConfig::default().sizes),
-        mapping: mapping.flatten(),
-    };
+    wavelet.hop = hop_override.unwrap_or(wavelet.max_window() / 2);
+    wavelet.validate()?;
     Ok(CliArgs {
         fasta: pos.remove(0),
-        gff3: pos.remove(0),
         output,
-        flag: flag_on,
         wavelet,
-        seed_bonus,
+        verbose,
     })
 }
 
-pub fn default_output(gff3_path: &Path, suffix: &str) -> PathBuf {
-    let name = gff3_path
+pub fn parse_cli(usage: &str) -> Result<CliArgs, String> {
+    parse_cli_from(env::args().skip(1), usage)
+}
+
+pub fn default_output(fasta_path: &Path, suffix: &str) -> PathBuf {
+    let name = fasta_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    let stem = [".gff3.gz", ".gff3", ".gff.gz", ".gff"]
+    let stem = [".fasta.gz", ".fna.gz", ".fa.gz", ".fasta", ".fna", ".fa"]
         .iter()
         .find_map(|s| name.strip_suffix(s))
         .unwrap_or(name);
-    gff3_path.with_file_name(format!("{stem}{suffix}"))
-}
-
-pub fn compute_cds_phases(cds: &[Span], strand: Strand) -> Vec<u8> {
-    let (mut phases, mut cum) = (vec![0u8; cds.len()], 0i64);
-    let mut step = |i: usize| {
-        phases[i] = ((3 - (cum % 3)) % 3) as u8;
-        cum += (cds[i].1 - cds[i].0 + 1).max(0);
-    };
-    if strand == Strand::Plus {
-        (0..cds.len()).for_each(&mut step);
-    } else {
-        (0..cds.len()).rev().for_each(&mut step);
-    }
-    phases
+    fasta_path.with_file_name(format!("{stem}{suffix}"))
 }
