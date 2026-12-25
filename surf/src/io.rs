@@ -127,7 +127,6 @@ where
     let mut pos = Vec::new();
     let mut output = None;
     let mut wavelet = WaveletConfig::default();
-    let mut hop_override: Option<usize> = None;
     let mut verbose = false;
 
     let need_val = |args: &mut dyn Iterator<Item = String>, flag: &str, val: Option<String>| {
@@ -154,14 +153,6 @@ where
                 let raw = need_val(&mut args, flag, val)?;
                 wavelet.scales = parse_scales(&raw)?;
             }
-            "--hop" => {
-                let raw = need_val(&mut args, flag, val)?;
-                hop_override = Some(
-                    raw.trim()
-                        .parse::<usize>()
-                        .map_err(|_| format!("invalid hop size: '{raw}'"))?,
-                );
-            }
             "--window-fn" => {
                 let raw = need_val(&mut args, flag, val)?;
                 wavelet.window_fn = WindowFn::parse(&raw).ok_or_else(|| {
@@ -185,7 +176,6 @@ where
     if pos.len() != 1 {
         return Err(usage.into());
     }
-    wavelet.hop = hop_override.unwrap_or(wavelet.max_window() / 2);
     wavelet.validate()?;
     Ok(CliArgs {
         fasta: pos.remove(0),

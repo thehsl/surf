@@ -1,29 +1,49 @@
-use crate::wavelet::CompressedSequence;
+use crate::seq::{PackedSeq, Strand};
+use crate::site::PredictedSpliceSite;
+use crate::wavelet::FeatureExtractor;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoarseAnnotation {
-    pub seqid: String,
-    pub bp_len: usize,
-    pub window: usize,
-    pub hop: usize,
-    pub frame_count: usize,
+pub trait SpliceModel: Sync {
+    fn predict_strand(
+        &self,
+        seqid: &str,
+        seq: &PackedSeq,
+        strand: Strand,
+        extractor: &dyn FeatureExtractor,
+    ) -> Vec<PredictedSpliceSite>;
 }
 
-pub trait CompressedAnnotator: Sync {
-    fn annotate(&self, compressed: &CompressedSequence) -> CoarseAnnotation;
+pub trait SpliceTrainer: Sync {
+    fn fit(
+        &self,
+        plus_contigs: &[(&str, &PackedSeq)],
+        extractor: &dyn FeatureExtractor,
+    ) -> Box<dyn SpliceModel>;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct PlaceholderAnnotator;
+pub struct PlaceholderModel;
 
-impl CompressedAnnotator for PlaceholderAnnotator {
-    fn annotate(&self, compressed: &CompressedSequence) -> CoarseAnnotation {
-        CoarseAnnotation {
-            seqid: compressed.seqid.clone(),
-            bp_len: compressed.bp_len,
-            window: compressed.window,
-            hop: compressed.hop,
-            frame_count: compressed.num_frames(),
-        }
+impl SpliceModel for PlaceholderModel {
+    fn predict_strand(
+        &self,
+        _seqid: &str,
+        _seq: &PackedSeq,
+        _strand: Strand,
+        _extractor: &dyn FeatureExtractor,
+    ) -> Vec<PredictedSpliceSite> {
+        Vec::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlaceholderTrainer;
+
+impl SpliceTrainer for PlaceholderTrainer {
+    fn fit(
+        &self,
+        _plus_contigs: &[(&str, &PackedSeq)],
+        _extractor: &dyn FeatureExtractor,
+    ) -> Box<dyn SpliceModel> {
+        Box::new(PlaceholderModel)
     }
 }

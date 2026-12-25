@@ -4,9 +4,10 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 
 use crate::mapping::{MappingMode, ortho_base};
-use crate::seq::PackedSeq;
+use crate::seq::{PackedSeq, Strand};
+use crate::site::num_site_positions;
 
-pub const DEFAULT_SCALES: [usize; 5] = [2, 3, 4, 16, 64];
+pub const DEFAULT_SCALES: [usize; 4] = [3, 4, 16, 64];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WindowFn {
@@ -35,18 +36,14 @@ impl WindowFn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaveletConfig {
     pub scales: Vec<usize>,
-    pub hop: usize,
     pub window_fn: WindowFn,
     pub mapping: MappingMode,
 }
 
 impl Default for WaveletConfig {
     fn default() -> Self {
-        let scales = DEFAULT_SCALES.to_vec();
-        let hop = scales.iter().copied().max().unwrap_or(2) / 2;
         Self {
-            scales,
-            hop,
+            scales: DEFAULT_SCALES.to_vec(),
             window_fn: WindowFn::Boxcar,
             mapping: MappingMode::All,
         }
@@ -64,15 +61,9 @@ impl WaveletConfig {
             return Err("scales must be non-empty".into());
         }
         for &w in &self.scales {
-            if w < 2 {
-                return Err(format!("scale must be >= 2: {w}"));
+            if w < 3 {
+                return Err(format!("scale must be >= 3: {w}"));
             }
-            if matches!(self.window_fn, WindowFn::Hann) && w < 3 {
-                return Err(format!("hann window requires scale >= 3: {w}"));
-            }
-        }
-        if self.hop == 0 {
-            return Err("hop size must be >= 1".into());
         }
         Ok(())
     }
@@ -129,42 +120,35 @@ pub fn one_cycle_wavelet(w: usize, window_fn: WindowFn) -> Result<Vec<Complex64>
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct CompressedSequence {
-    pub seqid: String,
-    pub bp_len: usize,
-    pub window: usize,
-    pub hop: usize,
+pub struct SiteFeatures {
     pub dim: usize,
-    pub frames: Vec<f64>,
+    pub values: Vec<f64>,
 }
 
-impl CompressedSequence {
+impl SiteFeatures {
     #[inline]
-    pub fn num_frames(&self) -> usize {
-        self.frames.len().checked_div(self.dim).unwrap_or(0)
+    pub fn num_sites(&self) -> usize {
+        self.values.len().checked_div(self.dim).unwrap_or(0)
     }
 
     #[inline]
-    pub fn frame(&self, index: usize) -> &[f64] {
+    pub fn site(&self, index: usize) -> &[f64] {
         let start = index * self.dim;
-        &self.frames[start..start + self.dim]
-    }
-
-    #[inline]
-    pub fn compression_ratio(&self) -> f64 {
-        let n = self.num_frames();
-        if n == 0 {
-            0.0
-        } else {
-            self.bp_len as f64 / n as f64
-        }
+        &self.values[start..start + self.dim]
     }
 }
 
-pub trait GenomeCompressor: Sync {
+pub trait FeatureExtractor: Sync {
     fn config(&self) -> &WaveletConfig;
     fn dim(&self) -> usize;
-    fn compress_contig(&self, seqid: &str, seq: &PackedSeq, rev: bool) -> CompressedSequence;
+    fn extract_site(&self, seq: &PackedSeq, site_pos: usize, strand: Strand, out: &mut [f64]);
+    fn extract_positions(
+        &self,
+        seq: &PackedSeq,
+        strand: Strand,
+        positions: &[usize],
+    ) -> SiteFeatures;
+    fn extract_strand(&self, seq: &PackedSeq, strand: Strand) -> SiteFeatures;
 }
 
 struct ScaleKernel {
@@ -172,17 +156,18 @@ struct ScaleKernel {
     psi_conj: Vec<Complex64>,
 }
 
-pub struct WaveletCompressor {
+pub struct WaveletExtractor {
     cfg: WaveletConfig,
-    max_window: usize,
+    center: usize,
     dim: usize,
     kernels: Vec<ScaleKernel>,
 }
 
-impl WaveletCompressor {
+impl WaveletExtractor {
     pub fn new(cfg: WaveletConfig) -> Result<Self, String> {
         cfg.validate()?;
         let max_window = cfg.max_window();
+        let center = max_window / 2 - 1;
         let mut kernels = Vec::with_capacity(cfg.scales.len());
         for &w in &cfg.scales {
             let psi = one_cycle_wavelet(w, cfg.window_fn)?;
@@ -193,22 +178,30 @@ impl WaveletCompressor {
         let dim = cfg.scales.len() * cfg.mapping.channels() * 2;
         Ok(Self {
             cfg,
-            max_window,
+            center,
             dim,
             kernels,
         })
     }
 
     #[inline]
-    pub fn frame_count(&self, bp_len: usize) -> usize {
-        if bp_len < self.max_window {
-            0
-        } else {
-            (bp_len - self.max_window) / self.cfg.hop + 1
-        }
+    fn is_masked(&self, win_idx: usize) -> bool {
+        win_idx == self.center || win_idx == self.center + 1
+    }
+}
+
+impl FeatureExtractor for WaveletExtractor {
+    #[inline]
+    fn config(&self) -> &WaveletConfig {
+        &self.cfg
     }
 
-    pub fn transform_window(&self, seq: &PackedSeq, start_bp: usize, rev: bool, out: &mut [f64]) {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn extract_site(&self, seq: &PackedSeq, site_pos: usize, strand: Strand, out: &mut [f64]) {
         assert_eq!(out.len(), self.dim);
         let mut off = 0usize;
         match self.cfg.mapping.as_complex() {
@@ -216,8 +209,11 @@ impl WaveletCompressor {
                 for kernel in &self.kernels {
                     let mut acc = [Complex64::new(0.0, 0.0); 3];
                     for (k, &w_conj) in kernel.psi_conj.iter().enumerate() {
-                        let code =
-                            seq.window_code(start_bp, self.max_window, kernel.offset + k, rev);
+                        let win_idx = kernel.offset + k;
+                        if self.is_masked(win_idx) {
+                            continue;
+                        }
+                        let code = seq.site_window_code(site_pos, self.center, win_idx, strand);
                         let base = ortho_base(code);
                         for ch in 0..3 {
                             acc[ch] += w_conj * base[ch];
@@ -234,8 +230,11 @@ impl WaveletCompressor {
                 for kernel in &self.kernels {
                     let mut acc = Complex64::new(0.0, 0.0);
                     for (k, &w_conj) in kernel.psi_conj.iter().enumerate() {
-                        let code =
-                            seq.window_code(start_bp, self.max_window, kernel.offset + k, rev);
+                        let win_idx = kernel.offset + k;
+                        if self.is_masked(win_idx) {
+                            continue;
+                        }
+                        let code = seq.site_window_code(site_pos, self.center, win_idx, strand);
                         acc += mapping.map_base(code) * w_conj;
                     }
                     out[off] = acc.re;
@@ -245,36 +244,38 @@ impl WaveletCompressor {
             }
         }
     }
-}
 
-impl GenomeCompressor for WaveletCompressor {
-    #[inline]
-    fn config(&self) -> &WaveletConfig {
-        &self.cfg
+    fn extract_positions(
+        &self,
+        seq: &PackedSeq,
+        strand: Strand,
+        positions: &[usize],
+    ) -> SiteFeatures {
+        let mut values = vec![0.0f64; positions.len() * self.dim];
+        values
+            .par_chunks_mut(self.dim)
+            .zip(positions.par_iter())
+            .for_each(|(dst, &pos)| {
+                self.extract_site(seq, pos, strand, dst);
+            });
+        SiteFeatures {
+            dim: self.dim,
+            values,
+        }
     }
 
-    #[inline]
-    fn dim(&self) -> usize {
-        self.dim
-    }
-
-    fn compress_contig(&self, seqid: &str, seq: &PackedSeq, rev: bool) -> CompressedSequence {
-        let n_frames = self.frame_count(seq.len());
-        let mut frames = vec![0.0f64; n_frames * self.dim];
-        let hop = self.cfg.hop;
-        frames
+    fn extract_strand(&self, seq: &PackedSeq, strand: Strand) -> SiteFeatures {
+        let n_sites = num_site_positions(seq.len());
+        let mut values = vec![0.0f64; n_sites * self.dim];
+        values
             .par_chunks_mut(self.dim)
             .enumerate()
-            .for_each(|(idx, dst)| {
-                self.transform_window(seq, idx * hop, rev, dst);
+            .for_each(|(pos, dst)| {
+                self.extract_site(seq, pos, strand, dst);
             });
-        CompressedSequence {
-            seqid: seqid.to_owned(),
-            bp_len: seq.len(),
-            window: self.max_window,
-            hop,
+        SiteFeatures {
             dim: self.dim,
-            frames,
+            values,
         }
     }
 }

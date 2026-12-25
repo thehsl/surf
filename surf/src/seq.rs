@@ -99,11 +99,25 @@ impl PackedSeq {
     }
 
     #[inline]
-    pub fn window_code(&self, start: usize, window: usize, offset: usize, rev: bool) -> u8 {
-        if rev {
-            complement_code(self.get(start + window - 1 - offset))
-        } else {
-            self.get(start + offset)
+    pub fn site_window_code(
+        &self,
+        site_pos: usize,
+        center: usize,
+        win_idx: usize,
+        strand: Strand,
+    ) -> u8 {
+        let rel = win_idx as isize - center as isize;
+        let idx = match strand {
+            Strand::Plus => site_pos as isize + rel,
+            Strand::Minus => site_pos as isize + 1 - rel,
+        };
+        if idx < 0 || (idx as usize) >= self.len {
+            return 4;
+        }
+        let code = self.get(idx as usize);
+        match strand {
+            Strand::Plus => code,
+            Strand::Minus => complement_code(code),
         }
     }
 
