@@ -1,12 +1,9 @@
 use std::any::Any;
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::sync::Mutex;
 
-use argmin::core::{CostFunction, Error as ArgminError, Executor, Gradient, State};
-use argmin::solver::linesearch::MoreThuenteLineSearch;
-use argmin::solver::quasinewton::LBFGS;
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use rayon::prelude::*;
 
 use crate::annotate::{ModelStore, SpliceModel, SpliceTrainer, TrainingContig};
@@ -17,12 +14,16 @@ use crate::site::{PredictedSpliceSite, SpliceSiteKind, num_site_positions};
 use crate::wavelet::{FeatureExtractor, WaveletConfig};
 
 const MODEL_MAGIC: &str = "surf-glm-v1";
-const CHUNK_SITES: usize = 4096;
+const CHUNK_SITES: usize = 2048;
 const MIN_STD: f64 = 1e-12;
-const LBFGS_HISTORY: usize = 10;
-const DEFAULT_MAX_ITERS: u64 = 150;
-const GRAD_TOL: f64 = 1e-6;
+const DEFAULT_MAX_ITERS: usize = 50;
+const GRAD_TOL: f64 = 1e-7;
+const ARMIJO_C1: f64 = 1e-4;
+const MIN_ALPHA: f64 = 1e-12;
 const DEGENERATE_LOGIT: f64 = 30.0;
+const F1_BINS: usize = 4096;
+const F1_REFINE_LIMIT: usize = 262_144;
+const EPS: f64 = 1e-12;
 
 #[inline]
 pub fn sigmoid(x: f64) -> f64 {
@@ -36,8 +37,123 @@ pub fn sigmoid(x: f64) -> f64 {
 
 #[inline]
 pub fn binary_cross_entropy(logit: f64, label: bool) -> f64 {
-    let y = if label { 1.0 } else { 0.0 };
-    logit.max(0.0) - logit * y + (-logit.abs()).exp().ln_1p()
+    logit.max(0.0) - logit * f64::from(u8::from(label)) + (-logit.abs()).exp().ln_1p()
+}
+
+pub fn cholesky_solve(
+    a: ArrayView2<'_, f64>,
+    b: ArrayView1<'_, f64>,
+) -> Result<Array1<f64>, String> {
+    let n = a.nrows();
+    if n == 0 || a.ncols() != n || b.len() != n {
+        return Err("invalid linear system dimensions".into());
+    }
+    let mut l = Array2::<f64>::zeros((n, n));
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = a[(i, j)];
+            for k in 0..j {
+                sum -= l[(i, k)] * l[(j, k)];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 0.0 {
+                    return Err("matrix is not positive definite".into());
+                }
+                l[(i, j)] = sum.sqrt();
+            } else {
+                l[(i, j)] = sum / l[(j, j)];
+            }
+        }
+    }
+    let mut y = Array1::<f64>::zeros(n);
+    for i in 0..n {
+        y[i] = (b[i] - (0..i).map(|k| l[(i, k)] * y[k]).sum::<f64>()) / l[(i, i)];
+    }
+    let mut x = Array1::<f64>::zeros(n);
+    for i in (0..n).rev() {
+        let val = (y[i] - ((i + 1)..n).map(|k| l[(k, i)] * x[k]).sum::<f64>()) / l[(i, i)];
+        if !val.is_finite() {
+            return Err("non-finite solution in Cholesky solve".into());
+        }
+        x[i] = val;
+    }
+    Ok(x)
+}
+
+fn sweep_f1_group(
+    items: &mut [(f64, bool)],
+    total_pos: usize,
+    tp: &mut usize,
+    fp: &mut usize,
+    best_f1: &mut f64,
+    best_val: &mut f64,
+) {
+    items.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let mut i = 0;
+    while i < items.len() {
+        let v = items[i].0;
+        while i < items.len() && items[i].0.to_bits() == v.to_bits() {
+            if items[i].1 {
+                *tp += 1;
+            } else {
+                *fp += 1;
+            }
+            i += 1;
+        }
+        let f1 = (2 * *tp) as f64 / (total_pos + *tp + *fp) as f64;
+        if f1 > *best_f1 {
+            (*best_f1, *best_val) = (f1, v);
+        }
+    }
+}
+
+fn should_refine_hist(plan: &(Vec<bool>, usize, f64, f64), lo: f64, hi: f64) -> bool {
+    plan.1 > F1_REFINE_LIMIT && (plan.3 - plan.2) < (hi - lo) * 0.5
+}
+
+fn merge_opt_pair<T>(
+    mut a: [Option<T>; 2],
+    mut b: [Option<T>; 2],
+    merge: impl Fn(T, T) -> T,
+) -> [Option<T>; 2] {
+    for h in 0..2 {
+        a[h] = match (a[h].take(), b[h].take()) {
+            (Some(x), Some(y)) => Some(merge(x, y)),
+            (x, y) => x.or(y),
+        };
+    }
+    a
+}
+
+fn par_stream_chunks<Acc: Send>(
+    contigs: &[TrainingContig<'_>],
+    extractor: &dyn FeatureExtractor,
+    tasks: &[ContigTask],
+    init: impl Fn() -> Acc + Sync + Send,
+    step: impl Fn(&mut Acc, &ContigTask, &[f64]) + Sync,
+    merge: impl Fn(Acc, Acc) -> Acc + Sync + Send,
+) -> Acc {
+    let dim = extractor.dim();
+    let init_ref = &init;
+    tasks
+        .par_iter()
+        .fold(
+            || (vec![0.0f64; CHUNK_SITES * dim], init_ref()),
+            |(mut raw, mut acc), task| {
+                let needed = task.len * dim;
+                extractor.extract_chunk(
+                    contigs[task.contig_idx].seq,
+                    task.start,
+                    task.len,
+                    Strand::Plus,
+                    &mut raw[..needed],
+                );
+                step(&mut acc, task, &raw[..needed]);
+                (raw, acc)
+            },
+        )
+        .map(|(_, acc)| acc)
+        .reduce(init_ref, merge)
 }
 
 pub fn f1_optimal_threshold(probs: &[f64], labels: &[bool]) -> f64 {
@@ -46,44 +162,199 @@ pub fn f1_optimal_threshold(probs: &[f64], labels: &[bool]) -> f64 {
     if total_pos == 0 {
         return 0.5;
     }
-    let min_pos_prob = probs
+    let min_pos = probs
         .iter()
-        .zip(labels.iter())
-        .filter_map(|(&p, &y)| if y { Some(p) } else { None })
+        .zip(labels)
+        .filter_map(|(&p, &y)| y.then_some(p))
         .fold(f64::INFINITY, f64::min);
     let mut pairs: Vec<(f64, bool)> = probs
         .iter()
         .copied()
         .zip(labels.iter().copied())
-        .filter(|&(p, _)| p >= min_pos_prob)
+        .filter(|&(p, _)| p >= min_pos)
         .collect();
     if pairs.is_empty() {
         return 0.5;
     }
-    pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-    let mut tp = 0usize;
-    let mut fp = 0usize;
-    let mut best_f1 = -1.0f64;
-    let mut best_thresh = pairs[0].0;
-    let mut idx = 0usize;
-    while idx < pairs.len() {
-        let p = pairs[idx].0;
-        while idx < pairs.len() && pairs[idx].0.to_bits() == p.to_bits() {
-            if pairs[idx].1 {
-                tp += 1;
+    let (mut tp, mut fp, mut best_f1, mut best_t) = (0usize, 0usize, -1.0f64, pairs[0].0);
+    sweep_f1_group(
+        &mut pairs,
+        total_pos,
+        &mut tp,
+        &mut fp,
+        &mut best_f1,
+        &mut best_t,
+    );
+    best_t
+}
+
+#[derive(Clone)]
+struct F1Histogram {
+    total_pos: usize,
+    lo: f64,
+    hi: f64,
+    inv_width: f64,
+    pos: Vec<usize>,
+    neg: Vec<usize>,
+    tp_above: usize,
+    fp_above: usize,
+}
+
+impl F1Histogram {
+    fn new(total_pos: usize, lo: f64, hi: f64) -> Self {
+        let width = hi - lo;
+        Self {
+            total_pos,
+            lo,
+            hi,
+            inv_width: if width > 0.0 {
+                F1_BINS as f64 / width
             } else {
-                fp += 1;
-            }
-            idx += 1;
-        }
-        let denom = (total_pos + tp + fp) as f64;
-        let f1 = (2 * tp) as f64 / denom;
-        if f1 > best_f1 {
-            best_f1 = f1;
-            best_thresh = p;
+                0.0
+            },
+            pos: vec![0; F1_BINS],
+            neg: vec![0; F1_BINS],
+            tp_above: 0,
+            fp_above: 0,
         }
     }
-    best_thresh
+
+    #[inline]
+    fn bin_of(&self, val: f64) -> Option<usize> {
+        if val < self.lo || val > self.hi {
+            None
+        } else if val >= self.hi {
+            Some(F1_BINS - 1)
+        } else {
+            Some((((val - self.lo) * self.inv_width) as usize).min(F1_BINS - 1))
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, val: f64, is_pos: bool) {
+        if val > self.hi {
+            if is_pos {
+                self.tp_above += 1;
+            } else {
+                self.fp_above += 1;
+            }
+        } else if let Some(b) = self.bin_of(val) {
+            if is_pos {
+                self.pos[b] += 1;
+            } else {
+                self.neg[b] += 1;
+            }
+        }
+    }
+
+    fn merge(mut self, other: Self) -> Self {
+        for b in 0..F1_BINS {
+            self.pos[b] += other.pos[b];
+            self.neg[b] += other.neg[b];
+        }
+        self.tp_above += other.tp_above;
+        self.fp_above += other.fp_above;
+        self
+    }
+
+    fn active_plan(&self) -> (Vec<bool>, usize, f64, f64) {
+        let (mut best_lower, mut tp_hi, mut fp_hi) = (-1.0f64, self.tp_above, self.fp_above);
+        for b in (0..F1_BINS).rev() {
+            tp_hi += self.pos[b];
+            fp_hi += self.neg[b];
+            if tp_hi > 0 {
+                best_lower =
+                    best_lower.max((2 * tp_hi) as f64 / (self.total_pos + tp_hi + fp_hi) as f64);
+            }
+        }
+        let mut active = vec![false; F1_BINS];
+        let (mut sites, mut first, mut last) = (0usize, None, 0usize);
+        (tp_hi, fp_hi) = (self.tp_above, self.fp_above);
+        for b in (0..F1_BINS).rev() {
+            let tp_all = tp_hi + self.pos[b];
+            let upper = if tp_all == 0 {
+                0.0
+            } else {
+                (2 * tp_all) as f64 / (self.total_pos + tp_all + fp_hi) as f64
+            };
+            if self.pos[b] > 0 && upper + EPS >= best_lower {
+                active[b] = true;
+                sites += self.pos[b] + self.neg[b];
+                if first.is_none() {
+                    last = b;
+                }
+                first = Some(b);
+            }
+            tp_hi = tp_all;
+            fp_hi += self.neg[b];
+        }
+        let w = (self.hi - self.lo) / F1_BINS as f64;
+        let (new_lo, new_hi) = first.map_or((self.lo, self.hi), |fa| {
+            (
+                self.lo + fa as f64 * w,
+                if last + 1 == F1_BINS {
+                    self.hi
+                } else {
+                    self.lo + (last + 1) as f64 * w
+                },
+            )
+        });
+        (active, sites, new_lo, new_hi)
+    }
+
+    fn resolve_exact(&self, active: &[bool], mut buckets: Vec<Vec<(f64, bool)>>) -> f64 {
+        let (mut tp, mut fp, mut best_f1, mut best_val) =
+            (self.tp_above, self.fp_above, -1.0f64, self.hi);
+        for b in (0..F1_BINS).rev() {
+            if !active[b] {
+                tp += self.pos[b];
+                fp += self.neg[b];
+                continue;
+            }
+            sweep_f1_group(
+                &mut buckets[b],
+                self.total_pos,
+                &mut tp,
+                &mut fp,
+                &mut best_f1,
+                &mut best_val,
+            );
+        }
+        best_val
+    }
+}
+
+pub fn streaming_f1_optimal_threshold<F>(
+    total_pos: usize,
+    mut lo: f64,
+    mut hi: f64,
+    visit_all: F,
+) -> f64
+where
+    F: Fn(&mut dyn FnMut(f64, bool)),
+{
+    if total_pos == 0 || !lo.is_finite() || !hi.is_finite() {
+        return 0.5;
+    }
+    while hi > lo {
+        let mut hist = F1Histogram::new(total_pos, lo, hi);
+        visit_all(&mut |val, y| hist.push(val, y));
+        let plan = hist.active_plan();
+        if should_refine_hist(&plan, lo, hi) {
+            (lo, hi) = (plan.2, plan.3);
+            continue;
+        }
+        let mut buckets: Vec<Vec<(f64, bool)>> = (0..F1_BINS).map(|_| Vec::new()).collect();
+        visit_all(&mut |val, y| {
+            if let Some(b) = hist.bin_of(val)
+                && plan.0[b]
+            {
+                buckets[b].push((val, y));
+            }
+        });
+        return hist.resolve_exact(&plan.0, buckets);
+    }
+    lo
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,12 +375,11 @@ impl MomentAccumulator {
 
     fn push_row(&mut self, row: &[f64]) {
         self.count += 1;
-        let n = self.count as f64;
-        for j in 0..row.len() {
-            let delta = row[j] - self.mean[j];
-            self.mean[j] += delta / n;
-            let delta2 = row[j] - self.mean[j];
-            self.m2[j] += delta * delta2;
+        let inv_n = 1.0 / self.count as f64;
+        for (j, &x) in row.iter().enumerate() {
+            let d1 = x - self.mean[j];
+            self.mean[j] += d1 * inv_n;
+            self.m2[j] += d1 * (x - self.mean[j]);
         }
     }
 
@@ -120,13 +390,12 @@ impl MomentAccumulator {
         if self.count == 0 {
             return other;
         }
-        let n_a = self.count as f64;
-        let n_b = other.count as f64;
-        let n_ab = n_a + n_b;
+        let (na, nb) = (self.count as f64, other.count as f64);
+        let nab = na + nb;
         for j in 0..self.mean.len() {
-            let delta = other.mean[j] - self.mean[j];
-            self.mean[j] += delta * (n_b / n_ab);
-            self.m2[j] += other.m2[j] + delta * delta * (n_a * n_b / n_ab);
+            let d = other.mean[j] - self.mean[j];
+            self.mean[j] += d * (nb / nab);
+            self.m2[j] += other.m2[j] + d * d * (na * nb / nab);
         }
         self.count += other.count;
         self
@@ -173,12 +442,10 @@ impl FeatureStandardizer {
     pub fn from_matrix(raw: ArrayView2<'_, f64>) -> Self {
         let mut acc = MomentAccumulator::new(raw.ncols());
         for row in raw.rows() {
-            match row.to_slice() {
-                Some(s) => acc.push_row(s),
-                None => {
-                    let owned: Vec<f64> = row.iter().copied().collect();
-                    acc.push_row(&owned);
-                }
+            if let Some(s) = row.to_slice() {
+                acc.push_row(s);
+            } else {
+                acc.push_row(&row.iter().copied().collect::<Vec<_>>());
             }
         }
         Self::from_accumulator(acc)
@@ -186,24 +453,16 @@ impl FeatureStandardizer {
 
     fn from_accumulator(acc: MomentAccumulator) -> Self {
         let input_dim = acc.mean.len();
-        if acc.count == 0 {
-            return Self {
-                input_dim,
-                active_cols: Vec::new(),
-                means: Vec::new(),
-                inv_stds: Vec::new(),
-            };
-        }
-        let n = acc.count as f64;
-        let mut active_cols = Vec::new();
-        let mut means = Vec::new();
-        let mut inv_stds = Vec::new();
-        for j in 0..input_dim {
-            let std = (acc.m2[j] / n).max(0.0).sqrt();
-            if std > MIN_STD {
-                active_cols.push(j);
-                means.push(acc.mean[j]);
-                inv_stds.push(1.0 / std);
+        let (mut active_cols, mut means, mut inv_stds) = (Vec::new(), Vec::new(), Vec::new());
+        if acc.count > 0 {
+            let n = acc.count as f64;
+            for j in 0..input_dim {
+                let std = (acc.m2[j] / n).max(0.0).sqrt();
+                if std > MIN_STD {
+                    active_cols.push(j);
+                    means.push(acc.mean[j]);
+                    inv_stds.push(1.0 / std);
+                }
             }
         }
         Self {
@@ -218,38 +477,174 @@ impl FeatureStandardizer {
     pub fn input_dim(&self) -> usize {
         self.input_dim
     }
-
     #[inline]
     pub fn active_dim(&self) -> usize {
         self.active_cols.len()
     }
-
     #[inline]
     pub fn active_cols(&self) -> &[usize] {
         &self.active_cols
     }
-
     #[inline]
     pub fn means(&self) -> &[f64] {
         &self.means
     }
-
     #[inline]
     pub fn inv_stds(&self) -> &[f64] {
         &self.inv_stds
     }
 
-    pub fn transform_batch(&self, raw: ArrayView2<'_, f64>) -> Array2<f64> {
-        assert_eq!(raw.ncols(), self.input_dim);
-        let n = raw.nrows();
+    pub fn transform_into(&self, raw: &[f64], rows: usize, dst: &mut Array2<f64>) {
+        assert_eq!(raw.len(), rows * self.input_dim);
         let k = self.active_cols.len();
-        let mut out = Array2::<f64>::zeros((n, k));
-        for i in 0..n {
-            for (idx, &col) in self.active_cols.iter().enumerate() {
-                out[(i, idx)] = (raw[(i, col)] - self.means[idx]) * self.inv_stds[idx];
+        if dst.dim() != (rows, k) {
+            *dst = Array2::zeros((rows, k));
+        }
+        let out = dst.as_slice_mut().expect("contiguous standardizer buffer");
+        for r in 0..rows {
+            let src = &raw[r * self.input_dim..(r + 1) * self.input_dim];
+            let row = &mut out[r * k..(r + 1) * k];
+            for (i, &col) in self.active_cols.iter().enumerate() {
+                row[i] = (src[col] - self.means[i]) * self.inv_stds[i];
             }
         }
+    }
+
+    pub fn transform_batch(&self, raw: ArrayView2<'_, f64>) -> Array2<f64> {
+        let mut out = Array2::zeros((raw.nrows(), self.active_cols.len()));
+        if let Some(slice) = raw.as_slice() {
+            self.transform_into(slice, raw.nrows(), &mut out);
+        } else {
+            self.transform_into(
+                &raw.iter().copied().collect::<Vec<_>>(),
+                raw.nrows(),
+                &mut out,
+            );
+        }
         out
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EvalStats {
+    pub loss: f64,
+    pub grad: Array1<f64>,
+    pub hess: Array2<f64>,
+}
+
+impl EvalStats {
+    fn zeros(active_dim: usize) -> Self {
+        let p = 1 + active_dim;
+        Self {
+            loss: 0.0,
+            grad: Array1::zeros(p),
+            hess: Array2::zeros((p, p)),
+        }
+    }
+
+    fn merge(mut self, other: Self) -> Self {
+        self.loss += other.loss;
+        self.grad += &other.grad;
+        self.hess += &other.hess;
+        self
+    }
+
+    fn finalize(mut self, params: &[f64], total_sites: usize) -> (f64, Array1<f64>, Array2<f64>) {
+        let inv_n = 1.0 / total_sites as f64;
+        let reg_sq: f64 = params[1..].iter().map(|w| w * w).sum();
+        self.grad[0] *= inv_n;
+        self.hess[(0, 0)] *= inv_n;
+        for j in 1..params.len() {
+            self.grad[j] = (self.grad[j] + params[j]) * inv_n;
+            self.hess[(0, j)] *= inv_n;
+            self.hess[(j, 0)] *= inv_n;
+            for c in 1..params.len() {
+                self.hess[(j, c)] *= inv_n;
+            }
+            self.hess[(j, j)] += inv_n;
+        }
+        ((self.loss + 0.5 * reg_sq) * inv_n, self.grad, self.hess)
+    }
+}
+
+#[derive(Default)]
+struct EvalScratch {
+    eta: Vec<f64>,
+    r: Vec<f64>,
+    wt: Vec<f64>,
+    wz: Array2<f64>,
+}
+
+fn accumulate_chunk_stats(
+    params: &[f64],
+    z: ArrayView2<'_, f64>,
+    labels: &[bool],
+    acc: &mut EvalStats,
+    sc: &mut EvalScratch,
+) {
+    let (n, k) = z.dim();
+    assert_eq!(n, labels.len());
+    assert_eq!(params.len(), 1 + k);
+    if n == 0 {
+        return;
+    }
+    sc.eta.clear();
+    sc.eta.resize(n, params[0]);
+    if k > 0 {
+        let mut eta_arr = Array1::from_vec(std::mem::take(&mut sc.eta));
+        ndarray::linalg::general_mat_vec_mul(
+            1.0,
+            &z,
+            &ArrayView1::from(&params[1..]),
+            1.0,
+            &mut eta_arr,
+        );
+        sc.eta = eta_arr.into_raw_vec_and_offset().0;
+    }
+    sc.r.clear();
+    sc.wt.clear();
+    sc.r.reserve(n);
+    sc.wt.reserve(n);
+    let (mut g0, mut h00) = (0.0f64, 0.0f64);
+    for (i, &y_bool) in labels.iter().enumerate() {
+        let e = sc.eta[i];
+        acc.loss += binary_cross_entropy(e, y_bool);
+        let p = sigmoid(e);
+        let diff = p - f64::from(u8::from(y_bool));
+        let wt = p * (1.0 - p);
+        sc.r.push(diff);
+        sc.wt.push(wt);
+        g0 += diff;
+        h00 += wt;
+    }
+    acc.grad[0] += g0;
+    acc.hess[(0, 0)] += h00;
+    if k > 0 {
+        let gw = z.t().dot(&ArrayView1::from(sc.r.as_slice()));
+        let h0w = z.t().dot(&ArrayView1::from(sc.wt.as_slice()));
+        for c in 0..k {
+            acc.grad[1 + c] += gw[c];
+            acc.hess[(0, 1 + c)] += h0w[c];
+            acc.hess[(1 + c, 0)] += h0w[c];
+        }
+        if sc.wz.dim() != (n, k) {
+            sc.wz = Array2::zeros((n, k));
+        }
+        let z_s = z.as_slice().expect("contiguous standardized buffer");
+        let wz_s = sc.wz.as_slice_mut().expect("contiguous weighted buffer");
+        for i in 0..n {
+            let wt = sc.wt[i];
+            for c in 0..k {
+                wz_s[i * k + c] = wt * z_s[i * k + c];
+            }
+        }
+        ndarray::linalg::general_mat_mul(
+            1.0,
+            &z.t(),
+            &sc.wz,
+            1.0,
+            &mut acc.hess.slice_mut(s![1.., 1..]),
+        );
     }
 }
 
@@ -262,10 +657,10 @@ pub struct GlmHead {
 
 impl GlmHead {
     pub fn from_params(active_dim: usize, params: &[f64], threshold: f64) -> Result<Self, String> {
-        let expected = 1 + active_dim;
-        if params.len() != expected {
+        if params.len() != 1 + active_dim {
             return Err(format!(
-                "expected {expected} head params (active_dim={active_dim}), got {}",
+                "expected {} head params (active_dim={active_dim}), got {}",
+                1 + active_dim,
                 params.len()
             ));
         }
@@ -280,22 +675,23 @@ impl GlmHead {
     }
 
     pub fn to_params(&self) -> Vec<f64> {
-        let mut out = Vec::with_capacity(1 + self.weights.len());
-        out.push(self.bias);
-        out.extend(self.weights.iter().copied());
-        out
+        std::iter::once(self.bias)
+            .chain(self.weights.iter().copied())
+            .collect()
     }
 
     #[inline]
     pub fn bias(&self) -> f64 {
         self.bias
     }
-
     #[inline]
     pub fn threshold(&self) -> f64 {
         self.threshold
     }
-
+    #[inline]
+    pub fn weights(&self) -> &Array1<f64> {
+        &self.weights
+    }
     #[inline]
     pub fn active_dim(&self) -> usize {
         self.weights.len()
@@ -303,13 +699,10 @@ impl GlmHead {
 
     pub fn logits_batch(&self, z: ArrayView2<'_, f64>) -> Array1<f64> {
         assert_eq!(z.ncols(), self.weights.len());
-        let n = z.nrows();
         if self.weights.is_empty() {
-            return Array1::from_elem(n, self.bias);
+            return Array1::from_elem(z.nrows(), self.bias);
         }
-        let mut eta = z.dot(&self.weights);
-        eta += self.bias;
-        eta
+        z.dot(&self.weights) + self.bias
     }
 
     pub fn probs_batch(&self, z: ArrayView2<'_, f64>) -> Array1<f64> {
@@ -322,46 +715,16 @@ impl GlmHead {
         z: ArrayView2<'_, f64>,
         labels: &[bool],
     ) -> (f64, Vec<f64>) {
-        assert_eq!(z.nrows(), labels.len());
-        assert_eq!(z.ncols(), active_dim);
-        assert_eq!(params.len(), 1 + active_dim);
-        let n = z.nrows();
-        let mut grad = vec![0.0f64; params.len()];
-        if n == 0 {
-            return (0.0, grad);
-        }
-        let bias = params[0];
-        let w = ArrayView1::from(&params[1..]);
-        let eta = if active_dim == 0 {
-            Array1::from_elem(n, bias)
-        } else {
-            let mut lin = z.dot(&w);
-            lin += bias;
-            lin
-        };
-        let mut loss = 0.0f64;
-        let mut r = Array1::<f64>::zeros(n);
-        for i in 0..n {
-            loss += binary_cross_entropy(eta[i], labels[i]);
-            let y = if labels[i] { 1.0 } else { 0.0 };
-            let diff = sigmoid(eta[i]) - y;
-            r[i] = diff;
-            grad[0] += diff;
-        }
-        if active_dim > 0 {
-            let gw = z.t().dot(&r);
-            for c in 0..active_dim {
-                grad[1 + c] += gw[c];
-            }
-        }
-        (loss, grad)
+        let mut acc = EvalStats::zeros(active_dim);
+        accumulate_chunk_stats(params, z, labels, &mut acc, &mut EvalScratch::default());
+        (acc.loss, acc.grad.to_vec())
     }
 }
 
 pub trait StandardizedSource: Sync {
     fn total_sites(&self) -> usize;
     fn num_positives(&self) -> usize;
-    fn sum_loss_and_grad(&self, active_dim: usize, params: &[f64]) -> (f64, Vec<f64>);
+    fn sum_eval_stats(&self, active_dim: usize, params: &[f64]) -> EvalStats;
     fn collect_probs_and_labels(&self, head: &GlmHead) -> (Vec<f64>, Vec<bool>);
 }
 
@@ -374,11 +737,10 @@ pub struct MatrixSource<'a> {
 impl<'a> MatrixSource<'a> {
     pub fn new(z: ArrayView2<'a, f64>, labels: &'a [bool]) -> Self {
         assert_eq!(z.nrows(), labels.len());
-        let positives = labels.iter().filter(|&&y| y).count();
         Self {
             z,
             labels,
-            positives,
+            positives: labels.iter().filter(|&&y| y).count(),
         }
     }
 }
@@ -387,19 +749,204 @@ impl StandardizedSource for MatrixSource<'_> {
     fn total_sites(&self) -> usize {
         self.labels.len()
     }
-
     fn num_positives(&self) -> usize {
         self.positives
     }
-
-    fn sum_loss_and_grad(&self, active_dim: usize, params: &[f64]) -> (f64, Vec<f64>) {
-        GlmHead::loss_and_grad_batch(active_dim, params, self.z, self.labels)
+    fn sum_eval_stats(&self, active_dim: usize, params: &[f64]) -> EvalStats {
+        let mut acc = EvalStats::zeros(active_dim);
+        accumulate_chunk_stats(
+            params,
+            self.z,
+            self.labels,
+            &mut acc,
+            &mut EvalScratch::default(),
+        );
+        acc
     }
-
     fn collect_probs_and_labels(&self, head: &GlmHead) -> (Vec<f64>, Vec<bool>) {
-        let probs = head.probs_batch(self.z).to_vec();
-        (probs, self.labels.to_vec())
+        (head.probs_batch(self.z).to_vec(), self.labels.to_vec())
     }
+}
+
+fn newton_step(grad: &Array1<f64>, hess: &Array2<f64>) -> Option<(Array1<f64>, f64)> {
+    let solve_ok = |h: &Array2<f64>| {
+        cholesky_solve(h.view(), grad.view()).ok().and_then(|step| {
+            let dd = grad.dot(&step);
+            (dd.is_finite() && dd > 0.0).then_some((step, dd))
+        })
+    };
+    if let Some(res) = solve_ok(hess) {
+        return Some(res);
+    }
+    let mut damped = hess.clone();
+    for j in 0..grad.len() {
+        damped[(j, j)] += EPS;
+    }
+    solve_ok(&damped).or_else(|| {
+        let dd = grad.dot(grad);
+        (dd.is_finite() && dd > 0.0).then(|| (grad.clone(), dd))
+    })
+}
+
+fn grad_inf(grad: &Array1<f64>) -> f64 {
+    grad.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()))
+}
+
+struct HeadState {
+    params: Vec<f64>,
+    cost: f64,
+    grad: Array1<f64>,
+    hess: Array2<f64>,
+    done: bool,
+    degenerate: bool,
+}
+
+impl HeadState {
+    fn init(active_dim: usize, total_sites: usize, positives: usize) -> Self {
+        let p = 1 + active_dim;
+        let mut params = vec![0.0; p];
+        let degenerate = total_sites == 0 || positives == 0 || positives >= total_sites;
+        params[0] = if total_sites == 0 || positives == 0 {
+            -DEGENERATE_LOGIT
+        } else if positives >= total_sites {
+            DEGENERATE_LOGIT
+        } else {
+            let p0 = positives as f64 / total_sites as f64;
+            (p0 / (1.0 - p0)).ln()
+        };
+        Self {
+            params,
+            cost: f64::INFINITY,
+            grad: Array1::zeros(p),
+            hess: Array2::zeros((p, p)),
+            done: degenerate,
+            degenerate,
+        }
+    }
+
+    fn update(&mut self, stats: EvalStats, params: Vec<f64>, total_sites: usize) {
+        let (c, g, h) = stats.finalize(&params, total_sites);
+        (self.params, self.cost, self.grad, self.hess) = (params, c, g, h);
+    }
+}
+
+fn fit_heads(
+    active_dim: usize,
+    total_sites: usize,
+    positives: &[usize],
+    max_iters: usize,
+    eval: impl Fn(&[Option<&[f64]>]) -> Vec<Option<EvalStats>>,
+) -> Vec<HeadState> {
+    let n_heads = positives.len();
+    let mut states: Vec<HeadState> = positives
+        .iter()
+        .map(|&p| HeadState::init(active_dim, total_sites, p))
+        .collect();
+    let init_eval = {
+        let init_params: Vec<Option<&[f64]>> = states
+            .iter()
+            .map(|s| (!s.degenerate).then_some(s.params.as_slice()))
+            .collect();
+        eval(&init_params)
+    };
+    for (s, st) in states.iter_mut().zip(init_eval) {
+        if let Some(stats) = st {
+            s.update(stats, s.params.clone(), total_sites);
+        }
+    }
+    for _ in 0..max_iters {
+        let mut steps = vec![None; n_heads];
+        let mut any_active = false;
+        for (i, s) in states.iter_mut().enumerate() {
+            if s.done {
+                continue;
+            }
+            if grad_inf(&s.grad) < GRAD_TOL {
+                s.done = true;
+                continue;
+            }
+            match newton_step(&s.grad, &s.hess) {
+                Some(sd) => {
+                    steps[i] = Some(sd);
+                    any_active = true;
+                }
+                None => s.done = true,
+            }
+        }
+        if !any_active {
+            break;
+        }
+        let mut testing: Vec<bool> = steps.iter().map(Option::is_some).collect();
+        let mut alphas = vec![1.0f64; n_heads];
+        while testing.iter().any(|&t| t) {
+            let cands: Vec<Option<Vec<f64>>> = (0..n_heads)
+                .map(|i| {
+                    testing[i].then(|| {
+                        let (step, _) = steps[i].as_ref().unwrap();
+                        states[i]
+                            .params
+                            .iter()
+                            .zip(step.iter())
+                            .map(|(&p, &d)| p - alphas[i] * d)
+                            .collect()
+                    })
+                })
+                .collect();
+            let refs: Vec<Option<&[f64]>> = cands.iter().map(Option::as_deref).collect();
+            for ((i, res), cand) in eval(&refs).into_iter().enumerate().zip(cands) {
+                if !testing[i] {
+                    continue;
+                }
+                let (cand, stats) = (cand.unwrap(), res.unwrap());
+                let (_, dd) = steps[i].as_ref().unwrap();
+                let (c, g, h) = stats.finalize(&cand, total_sites);
+                if c.is_finite() && c <= states[i].cost - ARMIJO_C1 * alphas[i] * dd {
+                    (
+                        states[i].params,
+                        states[i].cost,
+                        states[i].grad,
+                        states[i].hess,
+                    ) = (cand, c, g, h);
+                    testing[i] = false;
+                } else if alphas[i] <= MIN_ALPHA {
+                    states[i].done = true;
+                    testing[i] = false;
+                } else {
+                    alphas[i] *= 0.5;
+                }
+            }
+        }
+    }
+    states
+}
+
+pub fn fit_head_from_source(
+    active_dim: usize,
+    source: &dyn StandardizedSource,
+    max_iters: usize,
+) -> GlmHead {
+    let state = fit_heads(
+        active_dim,
+        source.total_sites(),
+        &[source.num_positives()],
+        max_iters,
+        |params| vec![params[0].map(|p| source.sum_eval_stats(active_dim, p))],
+    )
+    .pop()
+    .unwrap();
+    let thresh = if state.degenerate {
+        0.5
+    } else {
+        let prov = GlmHead::from_params(active_dim, &state.params, 0.5).unwrap();
+        let (probs, labels) = source.collect_probs_and_labels(&prov);
+        f1_optimal_threshold(&probs, &labels)
+    };
+    GlmHead::from_params(active_dim, &state.params, thresh).unwrap()
+}
+
+pub fn fit_head_matrix(z: ArrayView2<'_, f64>, labels: &[bool], max_iters: usize) -> GlmHead {
+    let source = MatrixSource::new(z, labels);
+    fit_head_from_source(z.ncols(), &source, max_iters)
 }
 
 struct ContigTask {
@@ -408,226 +955,181 @@ struct ContigTask {
     len: usize,
 }
 
-struct StreamingContigSource<'a> {
-    contigs: &'a [TrainingContig<'a>],
-    extractor: &'a dyn FeatureExtractor,
-    standardizer: &'a FeatureStandardizer,
-    masks: &'a [Vec<bool>],
-    tasks: &'a [ContigTask],
-    total_sites: usize,
-    positives: usize,
+#[derive(Clone)]
+struct FoldedHead {
+    bias: f64,
+    weights: Vec<f64>,
+    logit_thresh: f64,
 }
 
-impl<'a> StreamingContigSource<'a> {
-    fn extract_standardized_chunk(&self, task: &ContigTask) -> Array2<f64> {
-        let dim = self.extractor.dim();
-        let seq = self.contigs[task.contig_idx].seq;
-        let mut raw = Array2::<f64>::zeros((task.len, dim));
-        for row_idx in 0..task.len {
-            let site_pos = task.start + row_idx;
-            let dst = raw.row_mut(row_idx).into_slice().expect("contiguous row");
-            self.extractor
-                .extract_site(seq, site_pos, Strand::Plus, dst);
+impl FoldedHead {
+    fn from_head(std: &FeatureStandardizer, head: &GlmHead) -> Self {
+        let mut weights = vec![0.0f64; std.input_dim()];
+        let mut bias = head.bias();
+        for (i, &col) in std.active_cols().iter().enumerate() {
+            let w_raw = head.weights()[i] * std.inv_stds()[i];
+            weights[col] = w_raw;
+            bias -= w_raw * std.means()[i];
         }
-        self.standardizer.transform_batch(raw.view())
-    }
-}
-
-impl StandardizedSource for StreamingContigSource<'_> {
-    fn total_sites(&self) -> usize {
-        self.total_sites
-    }
-
-    fn num_positives(&self) -> usize {
-        self.positives
-    }
-
-    fn sum_loss_and_grad(&self, active_dim: usize, params: &[f64]) -> (f64, Vec<f64>) {
-        let n_params = 1 + active_dim;
-        self.tasks
-            .par_iter()
-            .map(|task| {
-                let z = self.extract_standardized_chunk(task);
-                let labels = &self.masks[task.contig_idx][task.start..task.start + task.len];
-                GlmHead::loss_and_grad_batch(active_dim, params, z.view(), labels)
-            })
-            .reduce(
-                || (0.0f64, vec![0.0f64; n_params]),
-                |(loss_a, mut grad_a), (loss_b, grad_b)| {
-                    for (ga, gb) in grad_a.iter_mut().zip(grad_b.iter()) {
-                        *ga += *gb;
-                    }
-                    (loss_a + loss_b, grad_a)
-                },
-            )
-    }
-
-    fn collect_probs_and_labels(&self, head: &GlmHead) -> (Vec<f64>, Vec<bool>) {
-        let chunks: Vec<(Vec<f64>, Vec<bool>)> = self
-            .tasks
-            .par_iter()
-            .map(|task| {
-                let z = self.extract_standardized_chunk(task);
-                let probs = head.probs_batch(z.view()).to_vec();
-                let labels =
-                    self.masks[task.contig_idx][task.start..task.start + task.len].to_vec();
-                (probs, labels)
-            })
-            .collect();
-        let mut all_probs = Vec::with_capacity(self.total_sites);
-        let mut all_labels = Vec::with_capacity(self.total_sites);
-        for (p, l) in chunks {
-            all_probs.extend(p);
-            all_labels.extend(l);
-        }
-        (all_probs, all_labels)
-    }
-}
-
-struct EvalCache {
-    last: Option<(Vec<f64>, f64, Vec<f64>)>,
-    best: Option<(f64, Vec<f64>)>,
-}
-
-struct LbfgsProblem<'a> {
-    active_dim: usize,
-    source: &'a dyn StandardizedSource,
-    cache: Mutex<EvalCache>,
-}
-
-impl<'a> LbfgsProblem<'a> {
-    fn new(active_dim: usize, source: &'a dyn StandardizedSource) -> Self {
+        let t = head.threshold();
+        let logit_thresh = if t <= 0.0 {
+            f64::NEG_INFINITY
+        } else if t >= 1.0 {
+            f64::INFINITY
+        } else {
+            (t / (1.0 - t)).ln()
+        };
         Self {
-            active_dim,
-            source,
-            cache: Mutex::new(EvalCache {
-                last: None,
-                best: None,
-            }),
+            bias,
+            weights,
+            logit_thresh,
         }
     }
 
-    fn eval(&self, param: &[f64]) -> (f64, Vec<f64>) {
+    #[inline]
+    fn dot(&self, row: &[f64]) -> f64 {
+        row.iter()
+            .zip(&self.weights)
+            .fold(self.bias, |acc, (&x, &w)| acc + x * w)
+    }
+}
+
+fn find_dual_thresholds(
+    contigs: &[TrainingContig<'_>],
+    extractor: &dyn FeatureExtractor,
+    tasks: &[ContigTask],
+    masks: [&[Vec<bool>]; 2],
+    heads: [&FoldedHead; 2],
+    degenerate: [bool; 2],
+) -> [f64; 2] {
+    let dim = extractor.dim();
+    let mut counts = [0usize; 2];
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    let mut raw = vec![0.0f64; CHUNK_SITES * dim];
+    for task in tasks {
+        let m = [
+            &masks[0][task.contig_idx][task.start..task.start + task.len],
+            &masks[1][task.contig_idx][task.start..task.start + task.len],
+        ];
+        if (!degenerate[0] && m[0].iter().any(|&y| y))
+            || (!degenerate[1] && m[1].iter().any(|&y| y))
         {
-            let guard = self.cache.lock().unwrap();
-            if let Some((ref p, cost, ref grad)) = guard.last
-                && p == param
-            {
-                return (cost, grad.clone());
-            }
-        }
-        let n = self.source.total_sites() as f64;
-        let inv_n = 1.0 / n;
-        let (raw_loss, mut grad) = self.source.sum_loss_and_grad(self.active_dim, param);
-        let mut reg_sq = 0.0f64;
-        grad[0] *= inv_n;
-        for j in 1..param.len() {
-            reg_sq += param[j] * param[j];
-            grad[j] = (grad[j] + param[j]) * inv_n;
-        }
-        let cost = (raw_loss + 0.5 * reg_sq) * inv_n;
-        let mut guard = self.cache.lock().unwrap();
-        if cost.is_finite() {
-            let replace_best = match guard.best {
-                None => true,
-                Some((best_cost, _)) => cost < best_cost,
-            };
-            if replace_best {
-                guard.best = Some((cost, param.to_vec()));
-            }
-        }
-        guard.last = Some((param.to_vec(), cost, grad.clone()));
-        (cost, grad)
-    }
-}
-
-impl CostFunction for LbfgsProblem<'_> {
-    type Param = Vec<f64>;
-    type Output = f64;
-
-    fn cost(&self, param: &Self::Param) -> Result<Self::Output, ArgminError> {
-        Ok(self.eval(param).0)
-    }
-}
-
-impl Gradient for LbfgsProblem<'_> {
-    type Param = Vec<f64>;
-    type Gradient = Vec<f64>;
-
-    fn gradient(&self, param: &Self::Param) -> Result<Self::Gradient, ArgminError> {
-        Ok(self.eval(param).1)
-    }
-}
-
-pub fn fit_head_from_source(
-    active_dim: usize,
-    source: &dyn StandardizedSource,
-    max_iters: u64,
-) -> GlmHead {
-    let n_sites = source.total_sites();
-    let n_pos = source.num_positives();
-    let n_params = 1 + active_dim;
-    if n_sites == 0 || n_pos == 0 {
-        let mut params = vec![0.0; n_params];
-        params[0] = -DEGENERATE_LOGIT;
-        return GlmHead::from_params(active_dim, &params, 0.5).unwrap();
-    }
-    if n_pos >= n_sites {
-        let mut params = vec![0.0; n_params];
-        params[0] = DEGENERATE_LOGIT;
-        return GlmHead::from_params(active_dim, &params, 0.5).unwrap();
-    }
-    let mut init_param = vec![0.0; n_params];
-    let p0 = (n_pos as f64) / (n_sites as f64);
-    init_param[0] = (p0 / (1.0 - p0)).ln();
-
-    let problem = LbfgsProblem::new(active_dim, source);
-    let _ = problem.eval(&init_param);
-    let linesearch = MoreThuenteLineSearch::new();
-    let solver = LBFGS::new(linesearch, LBFGS_HISTORY)
-        .with_tolerance_grad(GRAD_TOL)
-        .expect("valid gradient tolerance");
-    let run_res = Executor::new(problem, solver)
-        .configure(|state| state.param(init_param.clone()).max_iters(max_iters))
-        .run();
-
-    let best_params = match run_res {
-        Ok(res) => {
-            let state_best = res.state().get_best_param().cloned();
-            let state_cost = res.state().get_best_cost();
-            let cache_best = res.problem().problem.as_ref().and_then(|prob| {
-                prob.cache
-                    .lock()
-                    .unwrap()
-                    .best
-                    .as_ref()
-                    .map(|(c, v)| (*c, v.clone()))
-            });
-            match (state_best, cache_best) {
-                (Some(sp), Some((cc, cp))) => {
-                    if cc < state_cost {
-                        cp
-                    } else {
-                        sp
+            let needed = task.len * dim;
+            extractor.extract_chunk(
+                contigs[task.contig_idx].seq,
+                task.start,
+                task.len,
+                Strand::Plus,
+                &mut raw[..needed],
+            );
+            for r in 0..task.len {
+                let row = &raw[r * dim..(r + 1) * dim];
+                for h in 0..2 {
+                    if !degenerate[h] && m[h][r] {
+                        let v = heads[h].dot(row);
+                        counts[h] += 1;
+                        lo[h] = lo[h].min(v);
+                        hi[h] = hi[h].max(v);
                     }
                 }
-                (Some(sp), None) => sp,
-                (None, Some((_, cp))) => cp,
-                (None, None) => init_param,
             }
         }
-        Err(_) => init_param,
-    };
-
-    let provisional = GlmHead::from_params(active_dim, &best_params, 0.5).unwrap();
-    let (probs, labels) = source.collect_probs_and_labels(&provisional);
-    let threshold = f1_optimal_threshold(&probs, &labels);
-    GlmHead::from_params(active_dim, &best_params, threshold).unwrap()
-}
-
-pub fn fit_head_matrix(z: ArrayView2<'_, f64>, labels: &[bool], max_iters: u64) -> GlmHead {
-    let source = MatrixSource::new(z, labels);
-    fit_head_from_source(z.ncols(), &source, max_iters)
+    }
+    let mut out = [f64::NAN; 2];
+    for h in 0..2 {
+        if degenerate[h] || counts[h] == 0 {
+            out[h] = 0.5;
+        } else if lo[h] >= hi[h] {
+            out[h] = sigmoid(lo[h]);
+        }
+    }
+    while out.iter().any(|v| v.is_nan()) {
+        let active_h = [out[0].is_nan(), out[1].is_nan()];
+        let hists = par_stream_chunks(
+            contigs,
+            extractor,
+            tasks,
+            || {
+                [
+                    active_h[0].then(|| F1Histogram::new(counts[0], lo[0], hi[0])),
+                    active_h[1].then(|| F1Histogram::new(counts[1], lo[1], hi[1])),
+                ]
+            },
+            |hs, task, raw| {
+                for r in 0..task.len {
+                    let row = &raw[r * dim..(r + 1) * dim];
+                    for h in 0..2 {
+                        if let Some(hist) = hs[h].as_mut() {
+                            hist.push(heads[h].dot(row), masks[h][task.contig_idx][task.start + r]);
+                        }
+                    }
+                }
+            },
+            |a, b| merge_opt_pair(a, b, F1Histogram::merge),
+        );
+        let plans = [
+            hists[0].as_ref().map(F1Histogram::active_plan),
+            hists[1].as_ref().map(F1Histogram::active_plan),
+        ];
+        let refine = [0, 1].map(|h| {
+            plans[h]
+                .as_ref()
+                .is_some_and(|p| should_refine_hist(p, lo[h], hi[h]))
+        });
+        let collect = [0, 1].map(|h| active_h[h] && !refine[h]);
+        if collect[0] || collect[1] {
+            let items = par_stream_chunks(
+                contigs,
+                extractor,
+                tasks,
+                || [Vec::<(usize, f64, bool)>::new(), Vec::new()],
+                |bs, task, raw| {
+                    for r in 0..task.len {
+                        let row = &raw[r * dim..(r + 1) * dim];
+                        for h in 0..2 {
+                            if collect[h]
+                                && let (Some(hist), Some(plan)) =
+                                    (hists[h].as_ref(), plans[h].as_ref())
+                            {
+                                let v = heads[h].dot(row);
+                                if let Some(b) = hist.bin_of(v)
+                                    && plan.0[b]
+                                {
+                                    bs[h].push((b, v, masks[h][task.contig_idx][task.start + r]));
+                                }
+                            }
+                        }
+                    }
+                },
+                |mut a, b| {
+                    a[0].extend(b[0].iter().copied());
+                    a[1].extend(b[1].iter().copied());
+                    a
+                },
+            );
+            for h in 0..2 {
+                if collect[h]
+                    && let (Some(hist), Some(plan)) = (hists[h].as_ref(), plans[h].as_ref())
+                {
+                    let mut buckets: Vec<Vec<(f64, bool)>> =
+                        (0..F1_BINS).map(|_| Vec::new()).collect();
+                    for &(b, v, y) in &items[h] {
+                        buckets[b].push((v, y));
+                    }
+                    out[h] = sigmoid(hist.resolve_exact(&plan.0, buckets));
+                }
+            }
+        }
+        for h in 0..2 {
+            if refine[h]
+                && let Some(p) = plans[h].as_ref()
+            {
+                (lo[h], hi[h]) = (p.2, p.3);
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -636,6 +1138,8 @@ pub struct GlmModel {
     standardizer: FeatureStandardizer,
     donor: GlmHead,
     acceptor: GlmHead,
+    donor_folded: FoldedHead,
+    acceptor_folded: FoldedHead,
 }
 
 impl GlmModel {
@@ -657,11 +1161,15 @@ impl GlmModel {
         if donor.active_dim() != k || acceptor.active_dim() != k {
             return Err("head active_dim mismatch".into());
         }
+        let donor_folded = FoldedHead::from_head(&standardizer, &donor);
+        let acceptor_folded = FoldedHead::from_head(&standardizer, &acceptor);
         Ok(Self {
             config,
             standardizer,
             donor,
             acceptor,
+            donor_folded,
+            acceptor_folded,
         })
     }
 
@@ -669,20 +1177,34 @@ impl GlmModel {
     pub fn config(&self) -> &WaveletConfig {
         &self.config
     }
-
     #[inline]
     pub fn standardizer(&self) -> &FeatureStandardizer {
         &self.standardizer
     }
-
     #[inline]
     pub fn donor_head(&self) -> &GlmHead {
         &self.donor
     }
-
     #[inline]
     pub fn acceptor_head(&self) -> &GlmHead {
         &self.acceptor
+    }
+}
+
+impl PartialEq for FoldedHead {
+    fn eq(&self, other: &Self) -> bool {
+        self.bias == other.bias
+            && self.weights == other.weights
+            && self.logit_thresh == other.logit_thresh
+    }
+}
+
+impl std::fmt::Debug for FoldedHead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FoldedHead")
+            .field("bias", &self.bias)
+            .field("logit_thresh", &self.logit_thresh)
+            .finish()
     }
 }
 
@@ -704,59 +1226,58 @@ impl SpliceModel for GlmModel {
         }
         let dim = extractor.dim();
         assert_eq!(dim, self.standardizer.input_dim());
-        let n_chunks = n_sites.div_ceil(CHUNK_SITES);
-        let chunk_preds: Vec<Vec<PredictedSpliceSite>> = (0..n_chunks)
+        let heads = [
+            (
+                SpliceSiteKind::Donor,
+                &self.donor_folded,
+                self.donor.threshold(),
+            ),
+            (
+                SpliceSiteKind::Acceptor,
+                &self.acceptor_folded,
+                self.acceptor.threshold(),
+            ),
+        ];
+        (0..n_sites.div_ceil(CHUNK_SITES))
             .into_par_iter()
-            .map(|chunk_idx| {
-                let start = chunk_idx * CHUNK_SITES;
-                let len = (n_sites - start).min(CHUNK_SITES);
-                let mut raw = Array2::<f64>::zeros((len, dim));
-                for r in 0..len {
-                    let dst = raw.row_mut(r).into_slice().expect("contiguous row");
-                    extractor.extract_site(seq, start + r, strand, dst);
-                }
-                let z = self.standardizer.transform_batch(raw.view());
-                let d_probs = self.donor.probs_batch(z.view());
-                let a_probs = self.acceptor.probs_batch(z.view());
-                let d_thresh = self.donor.threshold();
-                let a_thresh = self.acceptor.threshold();
-                let mut out = Vec::new();
-                for r in 0..len {
-                    let pos = start + r;
-                    if d_probs[r] >= d_thresh {
-                        out.push(PredictedSpliceSite {
-                            seqid: seqid.to_owned(),
-                            pos,
-                            strand,
-                            kind: SpliceSiteKind::Donor,
-                            score: d_probs[r],
-                        });
+            .map_init(
+                || vec![0.0f64; CHUNK_SITES * dim],
+                |raw, chunk_idx| {
+                    let start = chunk_idx * CHUNK_SITES;
+                    let len = (n_sites - start).min(CHUNK_SITES);
+                    extractor.extract_chunk(seq, start, len, strand, &mut raw[..len * dim]);
+                    let mut out = Vec::new();
+                    for r in 0..len {
+                        let row = &raw[r * dim..(r + 1) * dim];
+                        for &(kind, folded, thresh) in &heads {
+                            let eta = folded.dot(row);
+                            if eta >= folded.logit_thresh - EPS {
+                                let score = sigmoid(eta);
+                                if score >= thresh {
+                                    out.push(PredictedSpliceSite {
+                                        seqid: seqid.to_owned(),
+                                        pos: start + r,
+                                        strand,
+                                        kind,
+                                        score,
+                                    });
+                                }
+                            }
+                        }
                     }
-                    if a_probs[r] >= a_thresh {
-                        out.push(PredictedSpliceSite {
-                            seqid: seqid.to_owned(),
-                            pos,
-                            strand,
-                            kind: SpliceSiteKind::Acceptor,
-                            score: a_probs[r],
-                        });
-                    }
-                }
-                out
+                    out
+                },
+            )
+            .reduce(Vec::new, |mut a, b| {
+                a.extend(b);
+                a
             })
-            .collect();
-        let total_pred: usize = chunk_preds.iter().map(Vec::len).sum();
-        let mut all = Vec::with_capacity(total_pred);
-        for chunk in chunk_preds {
-            all.extend(chunk);
-        }
-        all
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct GlmTrainer {
-    max_iters: u64,
+    max_iters: usize,
 }
 
 impl Default for GlmTrainer {
@@ -772,7 +1293,7 @@ impl GlmTrainer {
         }
     }
 
-    pub const fn with_max_iters(max_iters: u64) -> Self {
+    pub const fn with_max_iters(max_iters: usize) -> Self {
         Self { max_iters }
     }
 }
@@ -785,36 +1306,32 @@ impl SpliceTrainer for GlmTrainer {
     ) -> Box<dyn SpliceModel> {
         let dim = extractor.dim();
         let mut tasks = Vec::new();
-        let mut donor_masks = Vec::with_capacity(plus_contigs.len());
-        let mut acceptor_masks = Vec::with_capacity(plus_contigs.len());
-        let mut total_sites = 0usize;
-        let mut total_donors = 0usize;
-        let mut total_acceptors = 0usize;
-
-        for (contig_idx, contig) in plus_contigs.iter().enumerate() {
-            let n_sites = num_site_positions(contig.seq.len());
-            total_sites += n_sites;
-            let mut d_mask = vec![false; n_sites];
-            for &pos in &contig.labels.donors {
-                if pos < n_sites && !d_mask[pos] {
-                    d_mask[pos] = true;
-                    total_donors += 1;
+        let mut masks = [
+            Vec::with_capacity(plus_contigs.len()),
+            Vec::with_capacity(plus_contigs.len()),
+        ];
+        let (mut total_sites, mut positives) = (0usize, [0usize; 2]);
+        for (ci, contig) in plus_contigs.iter().enumerate() {
+            let n = num_site_positions(contig.seq.len());
+            total_sites += n;
+            for (h, positions) in [&contig.labels.donors, &contig.labels.acceptors]
+                .into_iter()
+                .enumerate()
+            {
+                let mut m = vec![false; n];
+                for &pos in positions {
+                    if pos < n && !m[pos] {
+                        m[pos] = true;
+                        positives[h] += 1;
+                    }
                 }
+                masks[h].push(m);
             }
-            let mut a_mask = vec![false; n_sites];
-            for &pos in &contig.labels.acceptors {
-                if pos < n_sites && !a_mask[pos] {
-                    a_mask[pos] = true;
-                    total_acceptors += 1;
-                }
-            }
-            donor_masks.push(d_mask);
-            acceptor_masks.push(a_mask);
-            let mut start = 0usize;
-            while start < n_sites {
-                let len = (n_sites - start).min(CHUNK_SITES);
+            let mut start = 0;
+            while start < n {
+                let len = (n - start).min(CHUNK_SITES);
                 tasks.push(ContigTask {
-                    contig_idx,
+                    contig_idx: ci,
                     start,
                     len,
                 });
@@ -822,54 +1339,93 @@ impl SpliceTrainer for GlmTrainer {
             }
         }
 
-        let acc = tasks
-            .par_iter()
-            .map(|task| {
-                let mut local = MomentAccumulator::new(dim);
-                let mut buf = vec![0.0f64; dim];
-                let seq = plus_contigs[task.contig_idx].seq;
-                for offset in 0..task.len {
-                    extractor.extract_site(seq, task.start + offset, Strand::Plus, &mut buf);
-                    local.push_row(&buf);
+        let acc = par_stream_chunks(
+            plus_contigs,
+            extractor,
+            &tasks,
+            || MomentAccumulator::new(dim),
+            |local, task, raw| {
+                for r in 0..task.len {
+                    local.push_row(&raw[r * dim..(r + 1) * dim]);
                 }
-                local
-            })
-            .reduce(|| MomentAccumulator::new(dim), MomentAccumulator::merge);
+            },
+            MomentAccumulator::merge,
+        );
 
         let standardizer = FeatureStandardizer::from_accumulator(acc);
         let active_dim = standardizer.active_dim();
 
-        let donor_source = StreamingContigSource {
-            contigs: plus_contigs,
-            extractor,
-            standardizer: &standardizer,
-            masks: &donor_masks,
-            tasks: &tasks,
+        let states = fit_heads(
+            active_dim,
             total_sites,
-            positives: total_donors,
-        };
-        let donor = fit_head_from_source(active_dim, &donor_source, self.max_iters);
+            &positives,
+            self.max_iters,
+            |params| {
+                let need = [params[0].is_some(), params[1].is_some()];
+                if !need[0] && !need[1] {
+                    return vec![None, None];
+                }
+                let (_, _, [d, a]) = par_stream_chunks(
+                    plus_contigs,
+                    extractor,
+                    &tasks,
+                    || {
+                        (
+                            Array2::zeros((CHUNK_SITES, active_dim)),
+                            EvalScratch::default(),
+                            [
+                                need[0].then(|| EvalStats::zeros(active_dim)),
+                                need[1].then(|| EvalStats::zeros(active_dim)),
+                            ],
+                        )
+                    },
+                    |(z, sc, accs), task, raw| {
+                        standardizer.transform_into(raw, task.len, z);
+                        for h in 0..2 {
+                            if let (Some(p), Some(a)) = (params[h], accs[h].as_mut()) {
+                                let labels =
+                                    &masks[h][task.contig_idx][task.start..task.start + task.len];
+                                accumulate_chunk_stats(p, z.view(), labels, a, sc);
+                            }
+                        }
+                    },
+                    |mut x, y| {
+                        x.2 = merge_opt_pair(x.2, y.2, EvalStats::merge);
+                        x
+                    },
+                );
+                vec![d, a]
+            },
+        );
 
-        let acceptor_source = StreamingContigSource {
-            contigs: plus_contigs,
+        let prov = [
+            GlmHead::from_params(active_dim, &states[0].params, 0.5).unwrap(),
+            GlmHead::from_params(active_dim, &states[1].params, 0.5).unwrap(),
+        ];
+        let folded = [
+            FoldedHead::from_head(&standardizer, &prov[0]),
+            FoldedHead::from_head(&standardizer, &prov[1]),
+        ];
+        let thresholds = find_dual_thresholds(
+            plus_contigs,
             extractor,
-            standardizer: &standardizer,
-            masks: &acceptor_masks,
-            tasks: &tasks,
-            total_sites,
-            positives: total_acceptors,
-        };
-        let acceptor = fit_head_from_source(active_dim, &acceptor_source, self.max_iters);
-
-        let model = GlmModel::new(extractor.config().clone(), standardizer, donor, acceptor)
-            .expect("consistent trained GlmModel");
-        Box::new(model)
+            &tasks,
+            [&masks[0], &masks[1]],
+            [&folded[0], &folded[1]],
+            [states[0].degenerate, states[1].degenerate],
+        );
+        let donor = GlmHead::from_params(active_dim, &states[0].params, thresholds[0]).unwrap();
+        let acceptor = GlmHead::from_params(active_dim, &states[1].params, thresholds[1]).unwrap();
+        Box::new(
+            GlmModel::new(extractor.config().clone(), standardizer, donor, acceptor)
+                .expect("consistent trained GlmModel"),
+        )
     }
 }
 
-fn join_usize(vals: &[usize]) -> String {
+fn join_vals<T: ToString>(vals: &[T]) -> String {
     vals.iter()
-        .map(usize::to_string)
+        .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -881,45 +1437,30 @@ fn join_f64(vals: &[f64]) -> String {
         .join(",")
 }
 
-fn parse_csv_usize(raw: &str, allow_empty: bool, field: &str) -> Result<Vec<usize>, String> {
+fn parse_csv<T>(
+    raw: &str,
+    allow_empty: bool,
+    field: &str,
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        if allow_empty {
-            return Ok(Vec::new());
-        }
-        return Err(format!("empty {field}"));
+        return if allow_empty {
+            Ok(Vec::new())
+        } else {
+            Err(format!("empty {field}"))
+        };
     }
-    trimmed
-        .split(',')
-        .map(|s| {
-            s.trim()
-                .parse::<usize>()
-                .map_err(|_| format!("invalid usize in {field}: '{s}'"))
-        })
-        .collect()
+    trimmed.split(',').map(|s| parse(s.trim())).collect()
 }
 
-fn parse_csv_f64(raw: &str, allow_empty: bool, field: &str) -> Result<Vec<f64>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        if allow_empty {
-            return Ok(Vec::new());
-        }
-        return Err(format!("empty {field}"));
-    }
-    trimmed
-        .split(',')
-        .map(|s| {
-            let val = s
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| format!("invalid float in {field}: '{s}'"))?;
-            if !val.is_finite() {
-                return Err(format!("non-finite float in {field}"));
-            }
-            Ok(val)
-        })
-        .collect()
+fn parse_f64(s: &str, field: &str) -> Result<f64, String> {
+    let val = s
+        .parse::<f64>()
+        .map_err(|_| format!("invalid float in {field}: '{s}'"))?;
+    val.is_finite()
+        .then_some(val)
+        .ok_or_else(|| format!("non-finite float in {field}"))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -932,44 +1473,27 @@ impl GlmModelStore {
         writer: &mut W,
         label: &str,
     ) -> Result<(), String> {
-        let map_err = |e: std::io::Error| format!("{label}: {e}");
-        writeln!(writer, "{MODEL_MAGIC}").map_err(map_err)?;
-        writeln!(writer, "scales={}", join_usize(&model.config.scales)).map_err(map_err)?;
-        writeln!(writer, "cycles={}", join_usize(&model.config.cycles)).map_err(map_err)?;
-        writeln!(writer, "mapping={}", model.config.mapping.as_str()).map_err(map_err)?;
-        writeln!(writer, "input_dim={}", model.standardizer.input_dim()).map_err(map_err)?;
-        writeln!(
-            writer,
-            "active_cols={}",
-            join_usize(model.standardizer.active_cols())
-        )
-        .map_err(map_err)?;
-        writeln!(writer, "means={}", join_f64(model.standardizer.means())).map_err(map_err)?;
-        writeln!(
-            writer,
-            "inv_stds={}",
-            join_f64(model.standardizer.inv_stds())
-        )
-        .map_err(map_err)?;
-        writeln!(writer, "donor_threshold={:.17e}", model.donor.threshold()).map_err(map_err)?;
-        writeln!(
-            writer,
-            "donor_params={}",
-            join_f64(&model.donor.to_params())
-        )
-        .map_err(map_err)?;
-        writeln!(
-            writer,
-            "acceptor_threshold={:.17e}",
-            model.acceptor.threshold()
-        )
-        .map_err(map_err)?;
-        writeln!(
-            writer,
-            "acceptor_params={}",
-            join_f64(&model.acceptor.to_params())
-        )
-        .map_err(map_err)?;
+        let e = |err: std::io::Error| format!("{label}: {err}");
+        let lines = [
+            MODEL_MAGIC.to_owned(),
+            format!("scales={}", join_vals(&model.config.scales)),
+            format!("cycles={}", join_vals(&model.config.cycles)),
+            format!("mapping={}", model.config.mapping.as_str()),
+            format!("input_dim={}", model.standardizer.input_dim()),
+            format!(
+                "active_cols={}",
+                join_vals(model.standardizer.active_cols())
+            ),
+            format!("means={}", join_f64(model.standardizer.means())),
+            format!("inv_stds={}", join_f64(model.standardizer.inv_stds())),
+            format!("donor_threshold={:.17e}", model.donor.threshold()),
+            format!("donor_params={}", join_f64(&model.donor.to_params())),
+            format!("acceptor_threshold={:.17e}", model.acceptor.threshold()),
+            format!("acceptor_params={}", join_f64(&model.acceptor.to_params())),
+        ];
+        for line in lines {
+            writeln!(writer, "{line}").map_err(e)?;
+        }
         Ok(())
     }
 
@@ -986,54 +1510,63 @@ impl GlmModelStore {
         if first.trim() != MODEL_MAGIC {
             return Err(format!("{label}: invalid model header"));
         }
-        let mut kv = std::collections::HashMap::<String, String>::new();
+        let mut kv = HashMap::<String, String>::new();
         for line_res in lines {
             let line = line_res.map_err(|e| format!("{label}: {e}"))?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+            let t = line.trim();
+            if t.is_empty() {
                 continue;
             }
-            let (k, v) = trimmed
+            let (k, v) = t
                 .split_once('=')
                 .ok_or_else(|| format!("{label}: malformed line"))?;
             kv.insert(k.trim().to_owned(), v.trim().to_owned());
         }
-        let get = |key: &str| -> Result<&str, String> {
-            kv.get(key)
+        let get = |k: &str| {
+            kv.get(k)
                 .map(String::as_str)
-                .ok_or_else(|| format!("{label}: missing field '{key}'"))
+                .ok_or_else(|| format!("{label}: missing field '{k}'"))
         };
-        let scales = parse_csv_usize(get("scales")?, false, "scales")?;
-        let cycles = parse_csv_usize(get("cycles")?, false, "cycles")?;
+        let p_usize = |s: &str, f: &str| {
+            s.parse::<usize>()
+                .map_err(|_| format!("{label}: invalid {f}"))
+        };
+        let scales = parse_csv(get("scales")?, false, "scales", |s| p_usize(s, "scales"))?;
+        let cycles = parse_csv(get("cycles")?, false, "cycles", |s| p_usize(s, "cycles"))?;
         let mapping = MappingMode::parse(get("mapping")?)
             .ok_or_else(|| format!("{label}: invalid mapping"))?;
-        let input_dim = get("input_dim")?
-            .parse::<usize>()
-            .map_err(|_| format!("{label}: invalid input_dim"))?;
-        let active_cols = parse_csv_usize(get("active_cols")?, true, "active_cols")?;
-        let means = parse_csv_f64(get("means")?, true, "means")?;
-        let inv_stds = parse_csv_f64(get("inv_stds")?, true, "inv_stds")?;
-        let standardizer = FeatureStandardizer::new(input_dim, active_cols, means, inv_stds)
+        let input_dim = p_usize(get("input_dim")?, "input_dim")?;
+        let active_cols = parse_csv(get("active_cols")?, true, "active_cols", |s| {
+            p_usize(s, "active_cols")
+        })?;
+        let means = parse_csv(get("means")?, true, "means", |s| parse_f64(s, "means"))?;
+        let inv_stds = parse_csv(get("inv_stds")?, true, "inv_stds", |s| {
+            parse_f64(s, "inv_stds")
+        })?;
+        let std = FeatureStandardizer::new(input_dim, active_cols, means, inv_stds)
             .map_err(|e| format!("{label}: {e}"))?;
-        let active_dim = standardizer.active_dim();
-        let donor_thresh = get("donor_threshold")?
-            .parse::<f64>()
-            .map_err(|_| format!("{label}: invalid donor_threshold"))?;
-        let donor_params = parse_csv_f64(get("donor_params")?, false, "donor_params")?;
-        let donor = GlmHead::from_params(active_dim, &donor_params, donor_thresh)
-            .map_err(|e| format!("{label}: {e}"))?;
-        let acceptor_thresh = get("acceptor_threshold")?
-            .parse::<f64>()
-            .map_err(|_| format!("{label}: invalid acceptor_threshold"))?;
-        let acceptor_params = parse_csv_f64(get("acceptor_params")?, false, "acceptor_params")?;
-        let acceptor = GlmHead::from_params(active_dim, &acceptor_params, acceptor_thresh)
-            .map_err(|e| format!("{label}: {e}"))?;
-        let config = WaveletConfig {
-            scales,
-            cycles,
-            mapping,
-        };
-        GlmModel::new(config, standardizer, donor, acceptor).map_err(|e| format!("{label}: {e}"))
+        let k = std.active_dim();
+        let dt = parse_f64(get("donor_threshold")?, "donor_threshold")?;
+        let dp = parse_csv(get("donor_params")?, false, "donor_params", |s| {
+            parse_f64(s, "donor_params")
+        })?;
+        let at = parse_f64(get("acceptor_threshold")?, "acceptor_threshold")?;
+        let ap = parse_csv(get("acceptor_params")?, false, "acceptor_params", |s| {
+            parse_f64(s, "acceptor_params")
+        })?;
+        let donor = GlmHead::from_params(k, &dp, dt).map_err(|e| format!("{label}: {e}"))?;
+        let acceptor = GlmHead::from_params(k, &ap, at).map_err(|e| format!("{label}: {e}"))?;
+        GlmModel::new(
+            WaveletConfig {
+                scales,
+                cycles,
+                mapping,
+            },
+            std,
+            donor,
+            acceptor,
+        )
+        .map_err(|e| format!("{label}: {e}"))
     }
 }
 
@@ -1042,17 +1575,11 @@ impl ModelStore for GlmModelStore {
         let glm = (model as &dyn Any)
             .downcast_ref::<GlmModel>()
             .ok_or_else(|| "unsupported model type for GlmModelStore".to_owned())?;
-        let label = path.display().to_string();
-        let mut writer = TextWriter::create(path).map_err(|e| format!("{label}: {e}"))?;
-        self.save_to(glm, writer.writer(), &label)?;
-        writer.finish().map_err(|e| format!("{label}: {e}"))
+        TextWriter::with_writer(path, |w, label| self.save_to(glm, w, label))
     }
 
     fn load(&self, path: &Path) -> Result<Box<dyn SpliceModel>, String> {
-        let label = path.display().to_string();
-        let mut reader = TextReader::open(path).map_err(|e| format!("{label}: {e}"))?;
-        let model = self.load_from(reader.reader(), &label)?;
-        reader.finish().map_err(|e| format!("{label}: {e}"))?;
+        let model = TextReader::with_reader(path, |r, label| self.load_from(r, label))?;
         Ok(Box::new(model))
     }
 }

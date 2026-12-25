@@ -92,11 +92,7 @@ pub fn read_plus_splice_sites_from<R: BufRead + ?Sized>(
 }
 
 pub fn read_plus_splice_sites(path: &Path) -> Result<HashMap<String, PlusStrandLabels>, String> {
-    let label = path.display().to_string();
-    let mut reader = TextReader::open(path).map_err(|e| format!("{label}: {e}"))?;
-    let sites = read_plus_splice_sites_from(reader.reader(), &label)?;
-    reader.finish().map_err(|e| format!("{label}: {e}"))?;
-    Ok(sites)
+    TextReader::with_reader(path, |r, label| read_plus_splice_sites_from(r, label))
 }
 
 pub fn write_gff3_to<W: Write + ?Sized>(
@@ -132,8 +128,5 @@ pub fn write_gff3(
     source: &str,
     sites: &[PredictedSpliceSite],
 ) -> Result<(), String> {
-    let label = out_path.display().to_string();
-    let mut writer = TextWriter::create(out_path).map_err(|e| format!("{label}: {e}"))?;
-    write_gff3_to(writer.writer(), source, sites, &label)?;
-    writer.finish().map_err(|e| format!("{label}: {e}"))
+    TextWriter::with_writer(out_path, |w, label| write_gff3_to(w, source, sites, label))
 }

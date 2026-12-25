@@ -4,14 +4,14 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use ndarray::arr2;
+use ndarray::{arr1, arr2};
 use num_complex::Complex64;
 use surf::annotate::{ModelStore, SpliceModel, SpliceTrainer, TrainingContig};
 use surf::gff3::{read_plus_splice_sites, read_plus_splice_sites_from, write_gff3, write_gff3_to};
 use surf::glm::{
     FeatureStandardizer, GlmHead, GlmModel, GlmModelStore, GlmTrainer, MatrixSource,
-    StandardizedSource, binary_cross_entropy, f1_optimal_threshold, fit_head_from_source,
-    fit_head_matrix, sigmoid,
+    StandardizedSource, binary_cross_entropy, cholesky_solve, f1_optimal_threshold,
+    fit_head_from_source, fit_head_matrix, sigmoid, streaming_f1_optimal_threshold,
 };
 use surf::io::{
     CliCommand, TextReader, TextWriter, WaveletOverrides, default_output, parse_cli_from,
@@ -92,6 +92,35 @@ fn unit_packed_seq_operations() {
     assert_eq!(gact.site_window_code(1, 1, 2, Strand::Minus), 3);
     assert_eq!(gact.site_window_code(1, 1, 3, Strand::Minus), 1);
     assert_eq!(gact.site_window_code(1, 1, 4, Strand::Minus), 4);
+
+    let odd_seq = PackedSeq::from_codes(&[0, 1, 2, 3, 4, 2, 1]);
+    let expected_full = [0u8, 1, 2, 3, 4, 2, 1];
+    let mut buf = Vec::new();
+    for start in 0..=odd_seq.len() {
+        for end in start..=odd_seq.len() {
+            odd_seq.unpack_range(start, end, &mut buf);
+            assert_eq!(buf.as_slice(), &expected_full[start..end]);
+
+            odd_seq.unpack_revcomp_range(start, end, &mut buf);
+            let exp_rc: Vec<u8> = expected_full[start..end]
+                .iter()
+                .rev()
+                .map(|&c| complement_code(c))
+                .collect();
+            assert_eq!(buf, exp_rc);
+        }
+    }
+    odd_seq.unpack_range(5, 2, &mut buf);
+    assert!(buf.is_empty());
+    odd_seq.unpack_revcomp_range(2, 99, &mut buf);
+    assert_eq!(
+        buf,
+        expected_full[2..]
+            .iter()
+            .rev()
+            .map(|&c| complement_code(c))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -399,12 +428,114 @@ fn unit_wavelet_extractor_hand_calculated() {
     assert_eq!(pos_batch.num_sites(), 2);
     let strand_all = mk_ext.extract_strand(&gact, Strand::Plus);
     assert_eq!(strand_all.num_sites(), 3);
-    assert_eq!(pos_batch.site(0), strand_all.site(0));
-    assert_eq!(pos_batch.site(1), strand_all.site(2));
     for pos in 0..3 {
         let mut single = vec![0.0; 2];
         mk_ext.extract_site(&gact, pos, Strand::Plus, &mut single);
-        assert_eq!(strand_all.site(pos), single.as_slice());
+        for (a, b) in strand_all.site(pos).iter().zip(&single) {
+            assert!((a - b).abs() < 1e-12, "pos={pos}: {a} vs {b}");
+        }
+    }
+    for (a, b) in pos_batch.site(0).iter().zip(strand_all.site(0)) {
+        assert!((a - b).abs() < 1e-12);
+    }
+    for (a, b) in pos_batch.site(1).iter().zip(strand_all.site(2)) {
+        assert!((a - b).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn unit_wavelet_extract_chunk_matches_direct() {
+    fn direct_extract_site(
+        seq: &PackedSeq,
+        cfg: &WaveletConfig,
+        site_pos: usize,
+        strand: Strand,
+    ) -> Vec<f64> {
+        let max_w = cfg.max_window();
+        let center = max_w / 2 - 1;
+        let mut out = Vec::new();
+        for (w, m) in cfg.valid_pairs() {
+            let psi = cycle_wavelet(w, m).unwrap();
+            let offset = (max_w - w) / 2;
+            match cfg.mapping.as_complex() {
+                None => {
+                    let mut acc = [Complex64::new(0.0, 0.0); 3];
+                    for (k, p) in psi.iter().enumerate() {
+                        let base =
+                            ortho_base(seq.site_window_code(site_pos, center, offset + k, strand));
+                        for ch in 0..3 {
+                            acc[ch] += p.conj() * base[ch];
+                        }
+                    }
+                    for z in acc {
+                        out.push(z.re);
+                        out.push(z.im);
+                    }
+                }
+                Some(mapping) => {
+                    let mut acc = Complex64::new(0.0, 0.0);
+                    for (k, p) in psi.iter().enumerate() {
+                        acc += mapping.map_base(seq.site_window_code(
+                            site_pos,
+                            center,
+                            offset + k,
+                            strand,
+                        )) * p.conj();
+                    }
+                    out.push(acc.re);
+                    out.push(acc.im);
+                }
+            }
+        }
+        out
+    }
+
+    let dna = b"NNACGTACGTTTAGCNACCGGTTACGTACGTACGTAAGTCGGCATGCNNNACGT";
+    let codes: Vec<u8> = dna.iter().map(|&b| base_code(b)).collect();
+    let seq = PackedSeq::from_codes(&codes);
+    let n_sites = num_site_positions(seq.len());
+    for mapping in [
+        MappingMode::Ortho,
+        MappingMode::Mk,
+        MappingMode::Ws,
+        MappingMode::Ry,
+    ] {
+        let cfg = WaveletConfig {
+            scales: vec![3, 4, 5, 6, 16],
+            cycles: vec![0, 1, 2],
+            mapping,
+        };
+        let ext = WaveletExtractor::new(cfg.clone()).unwrap();
+        let dim = ext.dim();
+        for strand in [Strand::Plus, Strand::Minus] {
+            let full = ext.extract_strand(&seq, strand);
+            assert_eq!(full.num_sites(), n_sites);
+            for pos in 0..n_sites {
+                let expected = direct_extract_site(&seq, &cfg, pos, strand);
+                for (c, (&got, &exp)) in full.site(pos).iter().zip(&expected).enumerate() {
+                    assert!(
+                        (got - exp).abs() < 1e-11,
+                        "mapping={mapping:?} strand={strand:?} pos={pos} col={c}: {got} vs {exp}"
+                    );
+                }
+            }
+
+            let mut sub = vec![0.0; 13 * dim];
+            ext.extract_chunk(&seq, 7, 13, strand, &mut sub);
+            for r in 0..13 {
+                let expected = direct_extract_site(&seq, &cfg, 7 + r, strand);
+                for (c, (&got, &exp)) in sub[r * dim..(r + 1) * dim]
+                    .iter()
+                    .zip(&expected)
+                    .enumerate()
+                {
+                    assert!(
+                        (got - exp).abs() < 1e-11,
+                        "sub mapping={mapping:?} strand={strand:?} r={r} col={c}: {got} vs {exp}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -466,6 +597,68 @@ fn unit_math_primitives_hand_calculated() {
     let no_pos = [0.9, 0.2];
     let no_pos_labels = [false, false];
     assert!((f1_optimal_threshold(&no_pos, &no_pos_labels) - 0.5).abs() < 1e-12);
+
+    let a2 = arr2(&[[4.0, 2.0], [2.0, 5.0]]);
+    let b2 = arr1(&[8.0, 11.0]);
+    let x2 = cholesky_solve(a2.view(), b2.view()).unwrap();
+    assert!((x2[0] - 9.0 / 8.0).abs() < 1e-12);
+    assert!((x2[1] - 7.0 / 4.0).abs() < 1e-12);
+
+    let a3 = arr2(&[
+        [4.0, 12.0, -16.0],
+        [12.0, 37.0, -43.0],
+        [-16.0, -43.0, 98.0],
+    ]);
+    let b3 = arr1(&[-20.0, -43.0, 192.0]);
+    let x3 = cholesky_solve(a3.view(), b3.view()).unwrap();
+    assert!((x3[0] - 1.0).abs() < 1e-12);
+    assert!((x3[1] - 2.0).abs() < 1e-12);
+    assert!((x3[2] - 3.0).abs() < 1e-12);
+
+    let not_pd = arr2(&[[1.0, 2.0], [2.0, 1.0]]);
+    assert!(cholesky_solve(not_pd.view(), arr1(&[1.0, 1.0]).view()).is_err());
+    assert!(cholesky_solve(a2.view(), arr1(&[1.0]).view()).is_err());
+}
+
+#[test]
+fn unit_streaming_f1_threshold_matches_exact() {
+    let cases: Vec<(Vec<f64>, Vec<bool>)> = vec![
+        (
+            vec![0.9, 0.8, 0.7, 0.4, 0.1],
+            vec![true, false, true, false, false],
+        ),
+        (vec![0.8, 0.8, 0.3], vec![true, false, true]),
+        (vec![0.5, 0.5, 0.5], vec![true, false, true]),
+        (vec![0.9, 0.2], vec![false, false]),
+        (
+            vec![
+                -10.0, -8.5, -3.2, -3.2, -1.0, 0.0, 0.2, 0.5, 1.5, 1.5, 2.1, 4.0, 6.0,
+            ],
+            vec![
+                true, false, false, true, false, false, true, false, true, false, true, true, false,
+            ],
+        ),
+    ];
+    for (vals, labels) in cases {
+        let total_pos = labels.iter().filter(|&&y| y).count();
+        let min_pos = vals
+            .iter()
+            .zip(&labels)
+            .filter_map(|(&v, &y)| y.then_some(v))
+            .fold(f64::INFINITY, f64::min);
+        let max_pos = vals
+            .iter()
+            .zip(&labels)
+            .filter_map(|(&v, &y)| y.then_some(v))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let expected = f1_optimal_threshold(&vals, &labels);
+        let got = streaming_f1_optimal_threshold(total_pos, min_pos, max_pos, |emit| {
+            for (&v, &y) in vals.iter().zip(&labels) {
+                emit(v, y);
+            }
+        });
+        assert!((got - expected).abs() < 1e-12, "got {got} vs {expected}");
+    }
 }
 
 #[test]
@@ -486,6 +679,11 @@ fn unit_feature_standardizer_hand_calculated() {
     assert!((z[(0, 1)] - (-1.0)).abs() < 1e-12);
     assert!((z[(1, 0)] - 1.0).abs() < 1e-12);
     assert!((z[(1, 1)] - 1.0).abs() < 1e-12);
+
+    let flat_raw: Vec<f64> = raw.iter().copied().collect();
+    let mut z_into = arr2(&[[0.0; 2]]);
+    std.transform_into(&flat_raw, 2, &mut z_into);
+    assert_eq!(z_into, z);
 
     assert!(FeatureStandardizer::new(3, vec![0], vec![0.0, 1.0], vec![1.0]).is_err());
     assert!(FeatureStandardizer::new(3, vec![3], vec![0.0], vec![1.0]).is_err());

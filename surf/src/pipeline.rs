@@ -3,9 +3,24 @@ use std::path::Path;
 
 use crate::annotate::{ModelStore, SpliceModel, SpliceTrainer, TrainingContig};
 use crate::gff3::{read_plus_splice_sites, write_gff3};
-use crate::seq::{Genome, Strand, read_fasta};
+use crate::seq::{Genome, PackedSeq, Strand, read_fasta};
 use crate::site::{PlusStrandLabels, PredictedSpliceSite, SpliceSiteKind, num_site_positions};
 use crate::wavelet::FeatureExtractor;
+
+fn sorted_contigs(genome: &Genome) -> (Vec<(&str, &PackedSeq)>, usize) {
+    let mut seqids: Vec<&String> = genome.keys().collect();
+    seqids.sort_unstable();
+    let mut total_bp = 0usize;
+    let contigs = seqids
+        .into_iter()
+        .map(|seqid| {
+            let seq = &genome[seqid];
+            total_bp += seq.len();
+            (seqid.as_str(), seq)
+        })
+        .collect();
+    (contigs, total_bp)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrainSummary {
@@ -52,25 +67,23 @@ impl<'a> TrainPipeline<'a> {
         genome: &Genome,
         labels: &HashMap<String, PlusStrandLabels>,
     ) -> (Box<dyn SpliceModel>, TrainSummary) {
-        let mut seqids: Vec<&String> = genome.keys().collect();
-        seqids.sort_unstable();
+        let (sorted, total_bp) = sorted_contigs(genome);
         let empty = PlusStrandLabels::default();
-        let mut total_bp = 0usize;
         let mut plus_donors = 0usize;
         let mut plus_acceptors = 0usize;
-        let mut contigs = Vec::with_capacity(seqids.len());
-        for seqid in &seqids {
-            let seq = &genome[*seqid];
-            let site_labels = labels.get(*seqid).unwrap_or(&empty);
-            total_bp += seq.len();
-            plus_donors += site_labels.donors.len();
-            plus_acceptors += site_labels.acceptors.len();
-            contigs.push(TrainingContig {
-                seqid: seqid.as_str(),
-                seq,
-                labels: site_labels,
-            });
-        }
+        let contigs: Vec<TrainingContig<'_>> = sorted
+            .into_iter()
+            .map(|(seqid, seq)| {
+                let site_labels = labels.get(seqid).unwrap_or(&empty);
+                plus_donors += site_labels.donors.len();
+                plus_acceptors += site_labels.acceptors.len();
+                TrainingContig {
+                    seqid,
+                    seq,
+                    labels: site_labels,
+                }
+            })
+            .collect();
         let model = self.trainer.train(&contigs, self.extractor);
         let summary = TrainSummary {
             contigs: contigs.len(),
@@ -108,14 +121,11 @@ impl<'a> PredictPipeline<'a> {
     }
 
     pub fn run_genome(&self, genome: &Genome) -> (Vec<PredictedSpliceSite>, PredictSummary) {
-        let mut seqids: Vec<&String> = genome.keys().collect();
-        seqids.sort_unstable();
-        let mut total_bp = 0usize;
+        let (sorted, total_bp) = sorted_contigs(genome);
+        let n_contigs = sorted.len();
         let mut scanned_sites = 0usize;
         let mut sites = Vec::new();
-        for seqid in &seqids {
-            let seq = &genome[*seqid];
-            total_bp += seq.len();
+        for (seqid, seq) in sorted {
             scanned_sites += num_site_positions(seq.len()) * 2;
             sites.extend(
                 self.model
@@ -135,7 +145,7 @@ impl<'a> PredictPipeline<'a> {
             }
         }
         let summary = PredictSummary {
-            contigs: seqids.len(),
+            contigs: n_contigs,
             total_bp,
             scanned_sites,
             window: self.extractor.config().max_window(),

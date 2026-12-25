@@ -57,6 +57,17 @@ impl TextReader {
         drop(self.inner);
         wait_child(self.child, "decompression")
     }
+
+    pub fn with_reader<T>(
+        path: &Path,
+        f: impl FnOnce(&mut dyn BufRead, &str) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let label = path.display().to_string();
+        let mut reader = Self::open(path).map_err(|e| format!("{label}: {e}"))?;
+        let out = f(reader.reader(), &label)?;
+        reader.finish().map_err(|e| format!("{label}: {e}"))?;
+        Ok(out)
+    }
 }
 
 pub struct TextWriter {
@@ -94,6 +105,16 @@ impl TextWriter {
             w.flush()?;
         }
         wait_child(self.child, "compression")
+    }
+
+    pub fn with_writer(
+        path: &Path,
+        f: impl FnOnce(&mut dyn Write, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let label = path.display().to_string();
+        let mut writer = Self::create(path).map_err(|e| format!("{label}: {e}"))?;
+        f(writer.writer(), &label)?;
+        writer.finish().map_err(|e| format!("{label}: {e}"))
     }
 }
 

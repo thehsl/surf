@@ -89,6 +89,60 @@ impl PackedSeq {
         }
     }
 
+    pub fn unpack_range(&self, start: usize, end: usize, dst: &mut Vec<u8>) {
+        dst.clear();
+        let lo = start.min(self.len);
+        let hi = end.min(self.len);
+        if lo >= hi {
+            return;
+        }
+        dst.reserve(hi - lo);
+        let mut idx = lo;
+        if !idx.is_multiple_of(2) {
+            dst.push(self.data[idx >> 1] >> 4);
+            idx += 1;
+        }
+        let pair_end = hi & !1;
+        let mut byte_idx = idx >> 1;
+        let end_byte = pair_end >> 1;
+        while byte_idx < end_byte {
+            let b = self.data[byte_idx];
+            dst.push(b & 0x0f);
+            dst.push(b >> 4);
+            byte_idx += 1;
+        }
+        if pair_end < hi {
+            dst.push(self.data[byte_idx] & 0x0f);
+        }
+    }
+
+    pub fn unpack_revcomp_range(&self, start: usize, end: usize, dst: &mut Vec<u8>) {
+        dst.clear();
+        let lo = start.min(self.len);
+        let hi = end.min(self.len);
+        if lo >= hi {
+            return;
+        }
+        dst.reserve(hi - lo);
+        let mut idx = hi;
+        if !idx.is_multiple_of(2) {
+            idx -= 1;
+            dst.push(complement_code(self.data[idx >> 1] & 0x0f));
+        }
+        let pair_lo = (lo + 1) & !1;
+        let mut byte_idx = idx >> 1;
+        let lo_byte = pair_lo >> 1;
+        while byte_idx > lo_byte {
+            byte_idx -= 1;
+            let b = self.data[byte_idx];
+            dst.push(complement_code(b >> 4));
+            dst.push(complement_code(b & 0x0f));
+        }
+        if lo < pair_lo {
+            dst.push(complement_code(self.data[lo >> 1] >> 4));
+        }
+    }
+
     #[inline]
     pub fn site_window_code(
         &self,
@@ -166,9 +220,5 @@ pub fn read_fasta_from<R: BufRead + ?Sized>(
 }
 
 pub fn read_fasta(path: &Path) -> Result<Genome, String> {
-    let label = path.display().to_string();
-    let mut reader = TextReader::open(path).map_err(|e| format!("{label}: {e}"))?;
-    let genome = read_fasta_from(reader.reader(), &label)?;
-    reader.finish().map_err(|e| format!("{label}: {e}"))?;
-    Ok(genome)
+    TextReader::with_reader(path, |r, label| read_fasta_from(r, label))
 }

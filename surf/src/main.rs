@@ -4,7 +4,14 @@ use surf::annotate::ModelStore;
 use surf::glm::{GlmModelStore, GlmTrainer};
 use surf::io::{CliCommand, default_output, parse_cli};
 use surf::pipeline::{PredictPipeline, TrainPipeline};
-use surf::wavelet::WaveletExtractor;
+use surf::wavelet::{WaveletConfig, WaveletExtractor};
+
+fn build_extractor(cfg: WaveletConfig) -> Result<WaveletExtractor, ExitCode> {
+    WaveletExtractor::new(cfg).map_err(|err| {
+        eprintln!("error: {err}");
+        ExitCode::from(2)
+    })
+}
 
 fn main() -> ExitCode {
     let cmd = match parse_cli() {
@@ -20,12 +27,8 @@ fn main() -> ExitCode {
     let store = GlmModelStore;
     match cmd {
         CliCommand::Train(args) => {
-            let extractor = match WaveletExtractor::new(args.wavelet) {
-                Ok(e) => e,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::from(2);
-                }
+            let Ok(extractor) = build_extractor(args.wavelet) else {
+                return ExitCode::from(2);
             };
             let trainer = GlmTrainer::new();
             let pipeline = TrainPipeline::new(&extractor, &trainer, &store);
@@ -55,12 +58,8 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let extractor = match WaveletExtractor::new(wavelet_cfg) {
-                Ok(e) => e,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::from(2);
-                }
+            let Ok(extractor) = build_extractor(wavelet_cfg) else {
+                return ExitCode::from(2);
             };
             let pipeline = PredictPipeline::new(&extractor, model.as_ref());
             let out_path = args

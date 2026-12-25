@@ -314,16 +314,12 @@ def evaluate(
             ("donor", ref_donor, pred_donor),
             ("acceptor", ref_acc, pred_acc),
         ):
-            r_can = {k for k in r_sub if is_canonical_site(seqs, k) is True}
-            r_non = {k for k in r_sub if is_canonical_site(seqs, k) is False}
-            p_can = {
-                k: v for k, v in p_sub.items() if is_canonical_site(seqs, k) is True
-            }
-            p_non = {
-                k: v for k, v in p_sub.items() if is_canonical_site(seqs, k) is False
-            }
-            result[f"{kind}-canonical"] = score_sites(r_can, p_can)
-            result[f"{kind}-non-canonical"] = score_sites(r_non, p_non)
+            for label, flag in (("canonical", True), ("non-canonical", False)):
+                r_filt = {k for k in r_sub if is_canonical_site(seqs, k) is flag}
+                p_filt = {
+                    k: v for k, v in p_sub.items() if is_canonical_site(seqs, k) is flag
+                }
+                result[f"{kind}-{label}"] = score_sites(r_filt, p_filt)
     return result
 
 
