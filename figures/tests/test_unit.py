@@ -82,11 +82,10 @@ class TestWaveletSignalUnit(unittest.TestCase):
     def test_wavelet_spec_properties(self) -> None:
         spec_def = wavelet_signal.WaveletSpec()
         self.assertEqual(spec_def.scales, wavelet_signal.DEFAULT_SCALES)
-        self.assertEqual(spec_def.scales, (4, 5, 6, 16, 64))
         self.assertEqual(spec_def.window_fn, "boxcar")
-        self.assertEqual(spec_def.max_window(), 64)
+        self.assertEqual(spec_def.max_window(), max(wavelet_signal.DEFAULT_SCALES))
         self.assertEqual(spec_def.n_channels(), 3)
-        self.assertEqual(spec_def.feature_dim(), 30)
+        self.assertEqual(spec_def.feature_dim(), len(wavelet_signal.DEFAULT_SCALES) * 6)
 
         spec_mk = wavelet_signal.WaveletSpec(scales=(3, 4), mapping="MK")
         self.assertEqual(spec_mk.max_window(), 4)
@@ -102,46 +101,44 @@ class TestWaveletSignalUnit(unittest.TestCase):
 
     def test_extract_centered_windows(self) -> None:
         _, codes = wavelet_signal.encode_dna("AACCGGTT")
-        w_masked = wavelet_signal.extract_centered_windows(codes, [2], window_len=4)
-        np.testing.assert_array_equal(
-            w_masked, np.array([[0, 4, 4, 2]], dtype=np.uint8)
-        )
+        w_mid = wavelet_signal.extract_centered_windows(codes, [2], window_len=4)
+        np.testing.assert_array_equal(w_mid, np.array([[0, 1, 1, 2]], dtype=np.uint8))
 
         w_edge = wavelet_signal.extract_centered_windows(codes, [0], window_len=4)
-        np.testing.assert_array_equal(w_edge, np.array([[4, 4, 4, 1]], dtype=np.uint8))
+        np.testing.assert_array_equal(w_edge, np.array([[4, 0, 0, 1]], dtype=np.uint8))
 
         with self.assertRaises(ValueError):
             wavelet_signal.extract_centered_windows(codes, [0], window_len=2)
 
-    def test_wavelet_features_hand_calculated_and_non_canonical_masking(self) -> None:
+    def test_wavelet_features_hand_calculated(self) -> None:
         inv_s2 = 1.0 / math.sqrt(2.0)
+        _, acgt = wavelet_signal.encode_dna("ACGT")
         spec_mk = wavelet_signal.WaveletSpec(
             scales=(4,),
             window_fn="boxcar",
             mapping="MK",
         )
-        for seq_str in ("AGTC", "AGCC", "AATC", "ATTC"):
-            _, codes = wavelet_signal.encode_dna(seq_str)
-            feat = wavelet_signal.wavelet_features(codes, [1], spec=spec_mk)
-            self.assertEqual(feat.shape, (1, 2))
-            np.testing.assert_allclose(
-                feat[0], np.array([0.0, -inv_s2], dtype=np.float32), atol=1e-6
-            )
+        feat = wavelet_signal.wavelet_features(acgt, [1], spec=spec_mk)
+        self.assertEqual(feat.shape, (1, 2))
+        np.testing.assert_allclose(
+            feat[0], np.array([-inv_s2, inv_s2], dtype=np.float32), atol=1e-6
+        )
 
         _, agtc = wavelet_signal.encode_dna("AGTC")
+        feat_agtc = wavelet_signal.wavelet_features(agtc, [1], spec=spec_mk)
+        self.assertFalse(np.allclose(feat[0], feat_agtc[0], atol=1e-6))
+
         spec_ortho = wavelet_signal.WaveletSpec(
             scales=(4,),
             window_fn="boxcar",
             mapping=None,
         )
-        feat_o = wavelet_signal.wavelet_features(agtc, [1], spec=spec_ortho)
+        feat_o = wavelet_signal.wavelet_features(acgt, [1], spec=spec_ortho)
         self.assertEqual(feat_o.shape, (1, 6))
-        expected_o = np.array(
-            [-0.25, -0.25, -0.25, 0.25, 0.0, -inv_s2 / 2.0], dtype=np.float32
-        )
+        expected_o = np.array([0.0, -0.5, 0.0, -0.5, -inv_s2, 0.0], dtype=np.float32)
         np.testing.assert_allclose(feat_o[0], expected_o, atol=1e-6)
 
-        empty = wavelet_signal.wavelet_features(agtc, [], spec=spec_mk)
+        empty = wavelet_signal.wavelet_features(acgt, [], spec=spec_mk)
         self.assertEqual(empty.shape, (0, 2))
 
     def test_component_layout(self) -> None:

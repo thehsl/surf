@@ -176,7 +176,7 @@ fn unit_wavelet_config_and_window_fn() {
 
     let def = WaveletConfig::default();
     assert_eq!(def.scales, DEFAULT_SCALES.to_vec());
-    assert_eq!(def.max_window(), 64);
+    assert_eq!(def.max_window(), *DEFAULT_SCALES.iter().max().unwrap());
     assert_eq!(def.window_fn, WindowFn::Boxcar);
     assert_eq!(def.mapping, MappingMode::All);
     assert!(def.validate().is_ok());
@@ -257,7 +257,7 @@ fn unit_site_features_accessors() {
 }
 
 #[test]
-fn unit_wavelet_extractor_hand_calculated_and_non_canonical_masking() {
+fn unit_wavelet_extractor_hand_calculated() {
     let mk_ext = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
         window_fn: WindowFn::Boxcar,
@@ -266,22 +266,17 @@ fn unit_wavelet_extractor_hand_calculated_and_non_canonical_masking() {
     .unwrap();
     assert_eq!(mk_ext.dim(), 2);
 
-    let canonical = PackedSeq::from_codes(&[0, 2, 3, 1]);
-    let non_canonical_gc = PackedSeq::from_codes(&[0, 2, 1, 1]);
-    let non_canonical_at = PackedSeq::from_codes(&[0, 0, 3, 1]);
-    let non_canonical_tt = PackedSeq::from_codes(&[0, 3, 3, 1]);
-    for seq in [
-        &canonical,
-        &non_canonical_gc,
-        &non_canonical_at,
-        &non_canonical_tt,
-    ] {
-        let mut out = vec![0.0; 2];
-        mk_ext.extract_site(seq, 1, Strand::Plus, &mut out);
-        for (a, b) in out.iter().zip([0.0, -FRAC_1_SQRT_2]) {
-            assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
-        }
+    let acgt = PackedSeq::from_codes(&[0, 1, 2, 3]);
+    let mut out = vec![0.0; 2];
+    mk_ext.extract_site(&acgt, 1, Strand::Plus, &mut out);
+    for (a, b) in out.iter().zip([-FRAC_1_SQRT_2, FRAC_1_SQRT_2]) {
+        assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
     }
+
+    let agtc = PackedSeq::from_codes(&[0, 2, 3, 1]);
+    let mut out_agtc = vec![0.0; 2];
+    mk_ext.extract_site(&agtc, 1, Strand::Plus, &mut out_agtc);
+    assert!((out[0] - out_agtc[0]).abs() > 1e-6 || (out[1] - out_agtc[1]).abs() > 1e-6);
 
     let all_ext = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
@@ -291,8 +286,8 @@ fn unit_wavelet_extractor_hand_calculated_and_non_canonical_masking() {
     .unwrap();
     assert_eq!(all_ext.dim(), 6);
     let mut all_out = vec![0.0; 6];
-    all_ext.extract_site(&canonical, 1, Strand::Plus, &mut all_out);
-    let expected_all = [-0.25, -0.25, -0.25, 0.25, 0.0, -FRAC_1_SQRT_2 / 2.0];
+    all_ext.extract_site(&acgt, 1, Strand::Plus, &mut all_out);
+    let expected_all = [0.0, -0.5, 0.0, -0.5, -FRAC_1_SQRT_2, 0.0];
     for (a, b) in all_out.iter().zip(expected_all) {
         assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
     }

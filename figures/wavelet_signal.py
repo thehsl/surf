@@ -195,9 +195,7 @@ def extract_centered_windows(
     if len(codes) == 0:
         return np.full((len(t), window_len), 4, dtype=np.uint8)
     clipped = np.clip(pos, 0, len(codes) - 1)
-    out = np.where(valid, codes[clipped], np.uint8(4)).astype(np.uint8)
-    out[:, center : center + 2] = np.uint8(4)
-    return out
+    return np.where(valid, codes[clipped], np.uint8(4)).astype(np.uint8)
 
 
 def wavelet_features(

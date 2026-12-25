@@ -183,11 +183,6 @@ impl WaveletExtractor {
             kernels,
         })
     }
-
-    #[inline]
-    fn is_masked(&self, win_idx: usize) -> bool {
-        win_idx == self.center || win_idx == self.center + 1
-    }
 }
 
 impl FeatureExtractor for WaveletExtractor {
@@ -209,11 +204,8 @@ impl FeatureExtractor for WaveletExtractor {
                 for kernel in &self.kernels {
                     let mut acc = [Complex64::new(0.0, 0.0); 3];
                     for (k, &w_conj) in kernel.psi_conj.iter().enumerate() {
-                        let win_idx = kernel.offset + k;
-                        if self.is_masked(win_idx) {
-                            continue;
-                        }
-                        let code = seq.site_window_code(site_pos, self.center, win_idx, strand);
+                        let code =
+                            seq.site_window_code(site_pos, self.center, kernel.offset + k, strand);
                         let base = ortho_base(code);
                         for ch in 0..3 {
                             acc[ch] += w_conj * base[ch];
@@ -230,11 +222,8 @@ impl FeatureExtractor for WaveletExtractor {
                 for kernel in &self.kernels {
                     let mut acc = Complex64::new(0.0, 0.0);
                     for (k, &w_conj) in kernel.psi_conj.iter().enumerate() {
-                        let win_idx = kernel.offset + k;
-                        if self.is_masked(win_idx) {
-                            continue;
-                        }
-                        let code = seq.site_window_code(site_pos, self.center, win_idx, strand);
+                        let code =
+                            seq.site_window_code(site_pos, self.center, kernel.offset + k, strand);
                         acc += mapping.map_base(code) * w_conj;
                     }
                     out[off] = acc.re;
