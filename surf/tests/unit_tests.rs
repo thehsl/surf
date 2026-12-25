@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use ndarray::{arr1, arr2};
 use num_complex::Complex64;
 use surf::annotate::{ModelStore, SpliceModel, SpliceTrainer, TrainingContig};
-use surf::gff3::{read_plus_splice_sites, read_plus_splice_sites_from, write_gff3, write_gff3_to};
+use surf::gff3::{read_splice_sites, read_splice_sites_from, write_gff3, write_gff3_to};
 use surf::glm::{
     FeatureStandardizer, GlmHead, GlmModel, GlmModelStore, GlmTrainer, MatrixSource,
     StandardizedSource, binary_cross_entropy, cholesky_solve, f1_optimal_threshold,
@@ -21,7 +21,7 @@ use surf::pipeline::{PredictPipeline, TrainPipeline};
 use surf::seq::{
     Genome, PackedSeq, Strand, base_code, complement_code, read_fasta, read_fasta_from,
 };
-use surf::site::{PlusStrandLabels, PredictedSpliceSite, SpliceSiteKind, num_site_positions};
+use surf::site::{PredictedSpliceSite, SiteLabels, SpliceSiteKind, num_site_positions};
 use surf::wavelet::{
     DEFAULT_CYCLES, DEFAULT_SCALES, FeatureExtractor, SiteFeatures, WaveletConfig,
     WaveletExtractor, cycle_wavelet,
@@ -540,7 +540,7 @@ fn unit_wavelet_extract_chunk_matches_direct() {
 }
 
 #[test]
-fn unit_read_plus_splice_sites_from_and_file() {
+fn unit_read_splice_sites_from_and_file() {
     let raw = concat!(
         "##gff-version 3\n",
         "c1\tsrc\tCDS\t1\t10\t.\t+\t0\tID=c1;Parent=t1\n",
@@ -555,19 +555,26 @@ fn unit_read_plus_splice_sites_from_and_file() {
         "##FASTA\n",
         ">c1\nACGT\n",
     );
-    let labels = read_plus_splice_sites_from(&mut Cursor::new(raw.as_bytes()), "mem").unwrap();
-    assert_eq!(labels.len(), 1);
+    let labels = read_splice_sites_from(&mut Cursor::new(raw.as_bytes()), "mem").unwrap();
+    assert_eq!(labels.len(), 2);
     assert_eq!(
-        labels["c1"],
-        PlusStrandLabels {
+        labels[&("c1".to_owned(), Strand::Plus)],
+        SiteLabels {
             donors: vec![10, 28],
             acceptors: vec![18, 32],
+        }
+    );
+    assert_eq!(
+        labels[&("c1".to_owned(), Strand::Minus)],
+        SiteLabels {
+            donors: vec![18],
+            acceptors: vec![10],
         }
     );
 
     let path = temp_path("unit_labels.gff3");
     std::fs::write(&path, raw).unwrap();
-    let from_file = read_plus_splice_sites(&path).unwrap();
+    let from_file = read_splice_sites(&path).unwrap();
     let _ = std::fs::remove_file(&path);
     assert_eq!(from_file, labels);
 }
@@ -764,7 +771,7 @@ fn unit_glm_trainer_model_and_store() {
     let dna = b"CCGCCGGTAAGTTTTTTTTTTTCAGCCGCCG";
     let codes: Vec<u8> = dna.iter().map(|&b| base_code(b)).collect();
     let seq = PackedSeq::from_codes(&codes);
-    let labels = PlusStrandLabels {
+    let labels = SiteLabels {
         donors: vec![6],
         acceptors: vec![23],
     };
@@ -773,6 +780,7 @@ fn unit_glm_trainer_model_and_store() {
         &[TrainingContig {
             seqid: "chr1",
             seq: &seq,
+            strand: Strand::Plus,
             labels: &labels,
         }],
         &ext,
@@ -805,6 +813,29 @@ fn unit_glm_trainer_model_and_store() {
             .iter()
             .any(|s| s.kind == SpliceSiteKind::Acceptor && s.pos == expected_minus_acc)
     );
+
+    let minus_labels = SiteLabels {
+        donors: vec![expected_minus_donor],
+        acceptors: vec![expected_minus_acc],
+    };
+    let minus_model = trainer.train(
+        &[TrainingContig {
+            seqid: "chr1",
+            seq: &rc_seq,
+            strand: Strand::Minus,
+            labels: &minus_labels,
+        }],
+        &ext,
+    );
+    let minus_trained_plus_sites = minus_model.predict_strand("chr1", &seq, Strand::Plus, &ext);
+    assert_eq!(minus_trained_plus_sites.len(), plus_sites.len());
+    for (a, b) in minus_trained_plus_sites.iter().zip(&plus_sites) {
+        assert_eq!(
+            (a.seqid.as_str(), a.pos, a.strand, a.kind),
+            (b.seqid.as_str(), b.pos, b.strand, b.kind)
+        );
+        assert!((a.score - b.score).abs() < 1e-12);
+    }
 
     for suffix in ["glm.surf.model", "glm.surf.model.gz"] {
         let model_path = temp_path(suffix);
@@ -1011,19 +1042,20 @@ fn unit_parse_cli_from_and_default_output() {
 #[test]
 fn unit_train_and_predict_pipelines_run_genome() {
     struct RecordingTrainer {
-        seen: Mutex<Vec<(String, usize, usize)>>,
+        seen: Mutex<Vec<(String, Strand, usize, usize)>>,
     }
 
     impl SpliceTrainer for RecordingTrainer {
         fn train(
             &self,
-            plus_contigs: &[TrainingContig<'_>],
+            contigs: &[TrainingContig<'_>],
             _extractor: &dyn FeatureExtractor,
         ) -> Box<dyn SpliceModel> {
             let mut guard = self.seen.lock().unwrap();
-            for c in plus_contigs {
+            for c in contigs {
                 guard.push((
                     c.seqid.to_owned(),
+                    c.strand,
                     c.labels.donors.len(),
                     c.labels.acceptors.len(),
                 ));
@@ -1087,22 +1119,34 @@ fn unit_train_and_predict_pipelines_run_genome() {
     genome.insert("c1".into(), PackedSeq::from_codes(&[0, 2, 1, 1, 3]));
     let mut labels = HashMap::new();
     labels.insert(
-        "c1".into(),
-        PlusStrandLabels {
+        ("c1".into(), Strand::Plus),
+        SiteLabels {
             donors: vec![1],
             acceptors: vec![2],
+        },
+    );
+    labels.insert(
+        ("c2".into(), Strand::Minus),
+        SiteLabels {
+            donors: vec![2],
+            acceptors: vec![1],
         },
     );
 
     let (model, train_summary) = train_pipeline.run_genome(&genome, &labels);
     assert_eq!(
         *trainer.seen.lock().unwrap(),
-        vec![("c1".to_owned(), 1, 1), ("c2".to_owned(), 0, 0)]
+        vec![
+            ("c1".to_owned(), Strand::Plus, 1, 1),
+            ("c1".to_owned(), Strand::Minus, 0, 0),
+            ("c2".to_owned(), Strand::Plus, 0, 0),
+            ("c2".to_owned(), Strand::Minus, 1, 1),
+        ]
     );
     assert_eq!(train_summary.contigs, 2);
     assert_eq!(train_summary.total_bp, 9);
-    assert_eq!(train_summary.plus_donors, 1);
-    assert_eq!(train_summary.plus_acceptors, 1);
+    assert_eq!(train_summary.donors, 2);
+    assert_eq!(train_summary.acceptors, 2);
     assert_eq!(train_summary.window, 4);
     assert_eq!(train_summary.dim, 2);
 

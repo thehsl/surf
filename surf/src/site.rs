@@ -26,7 +26,7 @@ pub struct PredictedSpliceSite {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PlusStrandLabels {
+pub struct SiteLabels {
     pub donors: Vec<usize>,
     pub acceptors: Vec<usize>,
 }

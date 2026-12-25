@@ -60,8 +60,8 @@ fn integration_train_and_predict_pipelines() {
 
     assert_eq!(train_summary.contigs, 2);
     assert_eq!(train_summary.total_bp, 102);
-    assert_eq!(train_summary.plus_donors, 1);
-    assert_eq!(train_summary.plus_acceptors, 1);
+    assert_eq!(train_summary.donors, 2);
+    assert_eq!(train_summary.acceptors, 2);
     assert_eq!(train_summary.window, 16);
     assert_eq!(train_summary.dim, 54);
 

@@ -145,7 +145,7 @@ fn par_stream_chunks<Acc: Send>(
                     contigs[task.contig_idx].seq,
                     task.start,
                     task.len,
-                    Strand::Plus,
+                    contigs[task.contig_idx].strand,
                     &mut raw[..needed],
                 );
                 step(&mut acc, task, &raw[..needed]);
@@ -1020,7 +1020,7 @@ fn find_dual_thresholds(
                 contigs[task.contig_idx].seq,
                 task.start,
                 task.len,
-                Strand::Plus,
+                contigs[task.contig_idx].strand,
                 &mut raw[..needed],
             );
             for r in 0..task.len {
@@ -1301,17 +1301,17 @@ impl GlmTrainer {
 impl SpliceTrainer for GlmTrainer {
     fn train(
         &self,
-        plus_contigs: &[TrainingContig<'_>],
+        contigs: &[TrainingContig<'_>],
         extractor: &dyn FeatureExtractor,
     ) -> Box<dyn SpliceModel> {
         let dim = extractor.dim();
         let mut tasks = Vec::new();
         let mut masks = [
-            Vec::with_capacity(plus_contigs.len()),
-            Vec::with_capacity(plus_contigs.len()),
+            Vec::with_capacity(contigs.len()),
+            Vec::with_capacity(contigs.len()),
         ];
         let (mut total_sites, mut positives) = (0usize, [0usize; 2]);
-        for (ci, contig) in plus_contigs.iter().enumerate() {
+        for (ci, contig) in contigs.iter().enumerate() {
             let n = num_site_positions(contig.seq.len());
             total_sites += n;
             for (h, positions) in [&contig.labels.donors, &contig.labels.acceptors]
@@ -1340,7 +1340,7 @@ impl SpliceTrainer for GlmTrainer {
         }
 
         let acc = par_stream_chunks(
-            plus_contigs,
+            contigs,
             extractor,
             &tasks,
             || MomentAccumulator::new(dim),
@@ -1366,7 +1366,7 @@ impl SpliceTrainer for GlmTrainer {
                     return vec![None, None];
                 }
                 let (_, _, [d, a]) = par_stream_chunks(
-                    plus_contigs,
+                    contigs,
                     extractor,
                     &tasks,
                     || {
@@ -1407,7 +1407,7 @@ impl SpliceTrainer for GlmTrainer {
             FoldedHead::from_head(&standardizer, &prov[1]),
         ];
         let thresholds = find_dual_thresholds(
-            plus_contigs,
+            contigs,
             extractor,
             &tasks,
             [&masks[0], &masks[1]],

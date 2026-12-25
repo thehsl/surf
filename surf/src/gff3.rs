@@ -3,7 +3,8 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 
 use crate::io::{TextReader, TextWriter};
-use crate::site::{PlusStrandLabels, PredictedSpliceSite};
+use crate::seq::Strand;
+use crate::site::{PredictedSpliceSite, SiteLabels};
 
 fn parse_parent_ids(attrs: &str) -> Vec<&str> {
     for item in attrs.split(';') {
@@ -21,11 +22,11 @@ fn parse_parent_ids(attrs: &str) -> Vec<&str> {
     Vec::new()
 }
 
-pub fn read_plus_splice_sites_from<R: BufRead + ?Sized>(
+pub fn read_splice_sites_from<R: BufRead + ?Sized>(
     reader: &mut R,
     source: &str,
-) -> Result<HashMap<String, PlusStrandLabels>, String> {
-    let mut txs: HashMap<String, (String, Vec<(usize, usize)>)> = HashMap::new();
+) -> Result<HashMap<(String, Strand), SiteLabels>, String> {
+    let mut txs = HashMap::new();
     let mut line = String::new();
     let mut line_no = 0usize;
     while reader
@@ -43,10 +44,19 @@ pub fn read_plus_splice_sites_from<R: BufRead + ?Sized>(
             continue;
         }
         let cols: Vec<&str> = trimmed.split('\t').collect();
-        if cols.len() != 9 || cols[2] != "CDS" || cols[6] != "+" {
+        let strand = if cols.len() == 9 && cols[2] == "CDS" {
+            match cols[6] {
+                "+" => Some(Strand::Plus),
+                "-" => Some(Strand::Minus),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(strand) = strand else {
             line.clear();
             continue;
-        }
+        };
         let start = cols[3]
             .parse::<usize>()
             .map_err(|_| format!("{source}:{line_no}: invalid start coordinate"))?;
@@ -59,26 +69,30 @@ pub fn read_plus_splice_sites_from<R: BufRead + ?Sized>(
         }
         for parent in parse_parent_ids(cols[8]) {
             let entry = txs
-                .entry(parent.to_owned())
+                .entry((parent.to_owned(), strand))
                 .or_insert_with(|| (cols[0].to_owned(), Vec::new()));
             entry.1.push((start, end));
         }
         line.clear();
     }
 
-    let mut by_contig: HashMap<String, PlusStrandLabels> = HashMap::new();
-    for (seqid, mut cds) in txs.into_values() {
+    let mut by_contig: HashMap<(String, Strand), SiteLabels> = HashMap::new();
+    for ((_, strand), (seqid, mut cds)) in txs {
         if cds.len() < 2 {
             continue;
         }
         cds.sort_unstable();
-        let entry = by_contig.entry(seqid).or_default();
+        let entry = by_contig.entry((seqid, strand)).or_default();
         for pair in cds.windows(2) {
             let (_, a_end) = pair[0];
             let (b_start, _) = pair[1];
             if b_start >= a_end + 3 {
-                entry.donors.push(a_end);
-                entry.acceptors.push(b_start - 3);
+                let (d, a) = match strand {
+                    Strand::Plus => (a_end, b_start - 3),
+                    Strand::Minus => (b_start - 3, a_end),
+                };
+                entry.donors.push(d);
+                entry.acceptors.push(a);
             }
         }
     }
@@ -91,8 +105,8 @@ pub fn read_plus_splice_sites_from<R: BufRead + ?Sized>(
     Ok(by_contig)
 }
 
-pub fn read_plus_splice_sites(path: &Path) -> Result<HashMap<String, PlusStrandLabels>, String> {
-    TextReader::with_reader(path, |r, label| read_plus_splice_sites_from(r, label))
+pub fn read_splice_sites(path: &Path) -> Result<HashMap<(String, Strand), SiteLabels>, String> {
+    TextReader::with_reader(path, |r, label| read_splice_sites_from(r, label))
 }
 
 pub fn write_gff3_to<W: Write + ?Sized>(

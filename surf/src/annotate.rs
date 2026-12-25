@@ -2,13 +2,14 @@ use std::any::Any;
 use std::path::Path;
 
 use crate::seq::{PackedSeq, Strand};
-use crate::site::{PlusStrandLabels, PredictedSpliceSite};
+use crate::site::{PredictedSpliceSite, SiteLabels};
 use crate::wavelet::{FeatureExtractor, WaveletConfig};
 
 pub struct TrainingContig<'a> {
     pub seqid: &'a str,
     pub seq: &'a PackedSeq,
-    pub labels: &'a PlusStrandLabels,
+    pub strand: Strand,
+    pub labels: &'a SiteLabels,
 }
 
 pub trait SpliceModel: Any + Sync {
@@ -28,7 +29,7 @@ pub trait SpliceModel: Any + Sync {
 pub trait SpliceTrainer: Sync {
     fn train(
         &self,
-        plus_contigs: &[TrainingContig<'_>],
+        contigs: &[TrainingContig<'_>],
         extractor: &dyn FeatureExtractor,
     ) -> Box<dyn SpliceModel>;
 }
