@@ -1,8 +1,10 @@
-use std::env;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+
+use clap::Parser;
 
 use crate::mapping::MappingMode;
 use crate::wavelet::{WaveletConfig, WindowFn};
@@ -95,12 +97,66 @@ impl TextWriter {
     }
 }
 
+#[derive(Parser, Debug)]
+#[command(name = "surf", about = "Splice site annotator")]
+struct RawCli {
+    #[arg(long)]
+    train: bool,
+
+    fasta: PathBuf,
+
+    #[arg(
+        short = 'g',
+        long = "gff",
+        requires = "train",
+        required_if_eq("train", "true")
+    )]
+    gff: Option<PathBuf>,
+
+    #[arg(long = "model", conflicts_with = "train")]
+    model: Option<PathBuf>,
+
+    #[arg(short = 'o', long = "output")]
+    output: Option<PathBuf>,
+
+    #[arg(long = "scales", conflicts_with = "window")]
+    scales: Option<String>,
+
+    #[arg(short = 'w', long = "window", conflicts_with = "scales")]
+    window: Option<usize>,
+
+    #[arg(long = "window-fn", default_value = "boxcar")]
+    window_fn: String,
+
+    #[arg(short = 'm', long = "mapping", default_value = "all")]
+    mapping: String,
+
+    #[arg(short = 'v', long = "verbose")]
+    verbose: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CliArgs {
+pub struct TrainArgs {
     pub fasta: PathBuf,
+    pub gff: PathBuf,
     pub output: Option<PathBuf>,
     pub wavelet: WaveletConfig,
     pub verbose: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PredictArgs {
+    pub fasta: PathBuf,
+    pub model: Option<PathBuf>,
+    pub output: Option<PathBuf>,
+    pub wavelet: WaveletConfig,
+    pub verbose: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliCommand {
+    Train(TrainArgs),
+    Predict(PredictArgs),
 }
 
 fn parse_scales(raw: &str) -> Result<Vec<usize>, String> {
@@ -118,75 +174,59 @@ fn parse_scales(raw: &str) -> Result<Vec<usize>, String> {
     Ok(scales)
 }
 
-pub fn parse_cli_from<I, S>(iter: I, usage: &str) -> Result<CliArgs, String>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-{
-    let mut args = iter.into_iter().map(Into::into);
-    let mut pos = Vec::new();
-    let mut output = None;
+fn build_cli_command(raw: RawCli) -> Result<CliCommand, String> {
     let mut wavelet = WaveletConfig::default();
-    let mut verbose = false;
-
-    let need_val = |args: &mut dyn Iterator<Item = String>, flag: &str, val: Option<String>| {
-        val.or_else(|| args.next())
-            .ok_or_else(|| format!("argument {flag}: expected one argument"))
-    };
-
-    while let Some(arg) = args.next() {
-        let (flag, val) = match arg.split_once('=') {
-            Some((k, v)) if k.starts_with('-') => (k, Some(v.to_owned())),
-            _ => (arg.as_str(), None),
-        };
-        match flag {
-            "-o" | "--output" => output = Some(PathBuf::from(need_val(&mut args, flag, val)?)),
-            "-w" | "--window" => {
-                let raw = need_val(&mut args, flag, val)?;
-                let w = raw
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid window size: '{raw}'"))?;
-                wavelet.scales = vec![w];
-            }
-            "--scales" => {
-                let raw = need_val(&mut args, flag, val)?;
-                wavelet.scales = parse_scales(&raw)?;
-            }
-            "--window-fn" => {
-                let raw = need_val(&mut args, flag, val)?;
-                wavelet.window_fn = WindowFn::parse(&raw).ok_or_else(|| {
-                    format!("invalid window function '{raw}' (expected boxcar or hann)")
-                })?;
-            }
-            "-m" | "--mapping" => {
-                let raw = need_val(&mut args, flag, val)?;
-                wavelet.mapping = MappingMode::parse(&raw).ok_or_else(|| {
-                    format!("invalid mapping '{raw}' (expected MK, WS, RY, or all)")
-                })?;
-            }
-            "-v" | "--verbose" if val.is_none() => verbose = true,
-            "-v" | "--verbose" => {
-                return Err(format!("argument {flag}: does not take a value"));
-            }
-            _ if arg.starts_with('-') => return Err(format!("unrecognized arguments: {arg}")),
-            _ => pos.push(PathBuf::from(arg)),
-        }
+    if let Some(scales_raw) = raw.scales {
+        wavelet.scales = parse_scales(&scales_raw)?;
+    } else if let Some(w) = raw.window {
+        wavelet.scales = vec![w];
     }
-    if pos.len() != 1 {
-        return Err(usage.into());
-    }
+    wavelet.window_fn = WindowFn::parse(&raw.window_fn).ok_or_else(|| {
+        format!(
+            "invalid window function '{}' (expected boxcar or hann)",
+            raw.window_fn
+        )
+    })?;
+    wavelet.mapping = MappingMode::parse(&raw.mapping).ok_or_else(|| {
+        format!(
+            "invalid mapping '{}' (expected MK, WS, RY, or all)",
+            raw.mapping
+        )
+    })?;
     wavelet.validate()?;
-    Ok(CliArgs {
-        fasta: pos.remove(0),
-        output,
-        wavelet,
-        verbose,
-    })
+    if raw.train {
+        let gff = raw
+            .gff
+            .ok_or_else(|| "argument --gff is required with --train".to_owned())?;
+        Ok(CliCommand::Train(TrainArgs {
+            fasta: raw.fasta,
+            gff,
+            output: raw.output,
+            wavelet,
+            verbose: raw.verbose,
+        }))
+    } else {
+        Ok(CliCommand::Predict(PredictArgs {
+            fasta: raw.fasta,
+            model: raw.model,
+            output: raw.output,
+            wavelet,
+            verbose: raw.verbose,
+        }))
+    }
 }
 
-pub fn parse_cli(usage: &str) -> Result<CliArgs, String> {
-    parse_cli_from(env::args().skip(1), usage)
+pub fn parse_cli_from<I, T>(iter: I) -> Result<CliCommand, String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let raw = RawCli::try_parse_from(iter).map_err(|e| e.to_string())?;
+    build_cli_command(raw)
+}
+
+pub fn parse_cli() -> Result<CliCommand, String> {
+    build_cli_command(RawCli::parse())
 }
 
 pub fn default_output(fasta_path: &Path, suffix: &str) -> PathBuf {

@@ -1,53 +1,99 @@
 use std::process::ExitCode;
 
-use surf::annotate::PlaceholderTrainer;
-use surf::io::{default_output, parse_cli};
-use surf::pipeline::SplicePipeline;
+use surf::annotate::{
+    ModelStore, PlaceholderModel, PlaceholderModelStore, PlaceholderTrainer, SpliceModel,
+};
+use surf::io::{CliCommand, default_output, parse_cli};
+use surf::pipeline::{PredictPipeline, TrainPipeline};
 use surf::wavelet::WaveletExtractor;
 
 fn main() -> ExitCode {
-    let cli = match parse_cli(
-        "usage: surf <genome.fasta> [-o <out.gff3>] [--scales <w1,w2,...>] [-w <window>] [--window-fn <boxcar|hann>] [-m <MK|WS|RY|all>] [-v]",
-    ) {
+    let cmd = match parse_cli() {
         Ok(parsed) => parsed,
         Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::from(2);
-        }
-    };
-    let extractor = match WaveletExtractor::new(cli.wavelet) {
-        Ok(e) => e,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::from(2);
-        }
-    };
-    let trainer = PlaceholderTrainer;
-    let pipeline = SplicePipeline::new(&extractor, &trainer);
-    let out_path = cli
-        .output
-        .unwrap_or_else(|| default_output(&cli.fasta, ".surf.gff3"));
-    match pipeline.run_files(&cli.fasta, &out_path) {
-        Ok(s) => {
-            if cli.verbose {
-                let predicted = s.predicted_donors + s.predicted_acceptors;
-                eprintln!(
-                    "contigs={} bp={} scanned_sites={} window={} dim={} predicted={} (donor={}, acceptor={})",
-                    s.contigs,
-                    s.total_bp,
-                    s.scanned_sites,
-                    s.window,
-                    s.dim,
-                    predicted,
-                    s.predicted_donors,
-                    s.predicted_acceptors
-                );
+            eprint!("{err}");
+            if !err.ends_with('\n') {
+                eprintln!();
             }
-            ExitCode::SUCCESS
+            return ExitCode::from(2);
         }
-        Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::FAILURE
+    };
+    let store = PlaceholderModelStore;
+    match cmd {
+        CliCommand::Train(args) => {
+            let extractor = match WaveletExtractor::new(args.wavelet) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let trainer = PlaceholderTrainer;
+            let pipeline = TrainPipeline::new(&extractor, &trainer, &store);
+            let out_path = args
+                .output
+                .unwrap_or_else(|| default_output(&args.fasta, ".surf.model"));
+            match pipeline.run_files(&args.fasta, &args.gff, &out_path) {
+                Ok(s) => {
+                    if args.verbose {
+                        eprintln!(
+                            "mode=train contigs={} bp={} plus_donors={} plus_acceptors={} window={} dim={}",
+                            s.contigs, s.total_bp, s.plus_donors, s.plus_acceptors, s.window, s.dim
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliCommand::Predict(args) => {
+            let extractor = match WaveletExtractor::new(args.wavelet) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let model: Box<dyn SpliceModel> = match args.model {
+                Some(ref model_path) => match store.load(model_path) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => Box::new(PlaceholderModel),
+            };
+            let pipeline = PredictPipeline::new(&extractor, model.as_ref());
+            let out_path = args
+                .output
+                .unwrap_or_else(|| default_output(&args.fasta, ".surf.gff3"));
+            match pipeline.run_files(&args.fasta, &out_path) {
+                Ok(s) => {
+                    if args.verbose {
+                        let predicted = s.predicted_donors + s.predicted_acceptors;
+                        eprintln!(
+                            "mode=predict contigs={} bp={} scanned_sites={} window={} dim={} predicted={} (donor={}, acceptor={})",
+                            s.contigs,
+                            s.total_bp,
+                            s.scanned_sites,
+                            s.window,
+                            s.dim,
+                            predicted,
+                            s.predicted_donors,
+                            s.predicted_acceptors
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
 }

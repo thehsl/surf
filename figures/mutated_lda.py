@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from _plot import SPECIES_4, add_wavelet_args, plot_4class_lda, spec_from_args
+from _plot import SPECIES_4, add_wavelet_args, plot_3class_lda, spec_from_args
 
 
 def main() -> None:
@@ -15,7 +15,7 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=0)
     add_wavelet_args(p)
     args = p.parse_args()
-    plot_4class_lda(
+    plot_3class_lda(
         SPECIES_4[:3],
         args.out,
         fit_samples=args.fit_samples,

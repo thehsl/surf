@@ -13,7 +13,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.preprocessing import StandardScaler
 
-SITE_KEYS: tuple[str, str] = ("GT", "AG")
+SITE_KEYS: tuple[str, str] = ("5'SS", "3'SS")
 
 
 def ablation_column_groups(
@@ -84,7 +84,7 @@ def plot_ablation(
                 width=bar_w * 0.9,
                 color=color,
                 alpha=0.88,
-                label=code if site_key == "GT" else None,
+                label=code if site_key == SITE_KEYS[0] else None,
             )
         ax.set_xticks(xs)
         ax.set_xticklabels([g for g, _ in ablation_groups], fontsize=9)

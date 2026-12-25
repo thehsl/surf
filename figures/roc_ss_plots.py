@@ -9,10 +9,10 @@ import matplotlib.pyplot as plt
 import wavelet_signal
 from _plot import SPECIES_4, add_wavelet_args, save_fig, spec_from_args
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score, roc_curve
+from sklearn.metrics import average_precision_score, roc_auc_score, roc_curve
 from sklearn.preprocessing import StandardScaler
 
-SITE_KEYS: tuple[str, str] = ("GT", "AG")
+SITE_KEYS: tuple[str, str] = ("5'SS", "3'SS")
 
 
 def plot_roc(
@@ -53,8 +53,11 @@ def plot_roc(
             clf.fit(x_fit_s, y_fit)
             probs = clf.predict_proba(x_eval_s)[:, 1]
             auc = float(roc_auc_score(y_target, probs))
+            ap = float(average_precision_score(y_target, probs))
             fpr, tpr, _ = roc_curve(y_target, probs)
-            print(f"{key:<12} {site_key}  AUC={auc:.4f}  n_eval={len(y_target):,}")
+            print(
+                f"{key:<12} {site_key}  AUROC={auc:.4f}  PR-AUC={ap:.4f}  n_eval={len(y_target):,}"
+            )
             ax.plot(fpr, tpr, color=color, lw=1.6, label=f"{code} ({auc:.3f})")
 
     for idx, ax in enumerate(axes):

@@ -1,18 +1,22 @@
+use std::collections::HashMap;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use num_complex::Complex64;
-use surf::annotate::{PlaceholderModel, PlaceholderTrainer, SpliceModel, SpliceTrainer};
-use surf::gff3::{write_gff3, write_gff3_to};
-use surf::io::{TextReader, TextWriter, default_output, parse_cli_from};
+use surf::annotate::{
+    ModelStore, PlaceholderModel, PlaceholderModelStore, PlaceholderTrainer, SpliceModel,
+    SpliceTrainer, TrainingContig,
+};
+use surf::gff3::{read_plus_splice_sites, read_plus_splice_sites_from, write_gff3, write_gff3_to};
+use surf::io::{CliCommand, TextReader, TextWriter, default_output, parse_cli_from};
 use surf::mapping::{BaseMapper, ComplexMapping, MappingMode, ortho_base};
-use surf::pipeline::SplicePipeline;
+use surf::pipeline::{PredictPipeline, TrainPipeline};
 use surf::seq::{
     Genome, PackedSeq, Strand, base_code, complement_code, read_fasta, read_fasta_from, revcomp,
 };
-use surf::site::{PredictedSpliceSite, SpliceSiteKind, num_site_positions};
+use surf::site::{PlusStrandLabels, PredictedSpliceSite, SpliceSiteKind, num_site_positions};
 use surf::wavelet::{
     DEFAULT_SCALES, FeatureExtractor, SiteFeatures, WaveletConfig, WaveletExtractor, WindowFn,
     one_cycle_wavelet,
@@ -202,7 +206,6 @@ fn unit_wavelet_config_and_window_fn() {
 
     let def = WaveletConfig::default();
     assert_eq!(def.scales, DEFAULT_SCALES.to_vec());
-    assert_eq!(def.scales, vec![3, 4, 16, 64]);
     assert_eq!(def.max_window(), 64);
     assert_eq!(def.window_fn, WindowFn::Boxcar);
     assert_eq!(def.mapping, MappingMode::All);
@@ -348,7 +351,40 @@ fn unit_wavelet_extractor_hand_calculated_and_non_canonical_masking() {
 }
 
 #[test]
-fn unit_placeholder_trainer_and_model() {
+fn unit_read_plus_splice_sites_from_and_file() {
+    let raw = concat!(
+        "##gff-version 3\n",
+        "c1\tsrc\tCDS\t1\t10\t.\t+\t0\tID=c1;Parent=t1\n",
+        "c1\tsrc\tCDS\t21\t30\t.\t+\t0\tID=c2;Parent=t1\n",
+        "c1\tsrc\tCDS\t5\t10\t.\t+\t0\tID=c3;Parent=t2\n",
+        "c1\tsrc\tCDS\t21\t28\t.\t+\t0\tID=c4;Parent=t2\n",
+        "c1\tsrc\tCDS\t35\t40\t.\t+\t0\tID=c5;Parent=t2\n",
+        "c1\tsrc\tCDS\t1\t10\t.\t-\t0\tID=c6;Parent=t3\n",
+        "c1\tsrc\tCDS\t21\t30\t.\t-\t0\tID=c7;Parent=t3\n",
+        "c1\tsrc\texon\t1\t10\t.\t+\t.\tID=e1;Parent=t4\n",
+        "c1\tsrc\texon\t21\t30\t.\t+\t.\tID=e2;Parent=t4\n",
+        "##FASTA\n",
+        ">c1\nACGT\n",
+    );
+    let labels = read_plus_splice_sites_from(&mut Cursor::new(raw.as_bytes()), "mem").unwrap();
+    assert_eq!(labels.len(), 1);
+    assert_eq!(
+        labels["c1"],
+        PlusStrandLabels {
+            donors: vec![10, 28],
+            acceptors: vec![18, 32],
+        }
+    );
+
+    let path = temp_path("unit_labels.gff3");
+    std::fs::write(&path, raw).unwrap();
+    let from_file = read_plus_splice_sites(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(from_file, labels);
+}
+
+#[test]
+fn unit_placeholder_trainer_model_and_store() {
     let ext = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
         window_fn: WindowFn::Boxcar,
@@ -356,7 +392,15 @@ fn unit_placeholder_trainer_and_model() {
     })
     .unwrap();
     let seq = PackedSeq::from_codes(&[0, 1, 2, 3]);
-    let model = PlaceholderTrainer.fit(&[("chr1", &seq)], &ext);
+    let labels = PlusStrandLabels::default();
+    let model = PlaceholderTrainer.train(
+        &[TrainingContig {
+            seqid: "chr1",
+            seq: &seq,
+            labels: &labels,
+        }],
+        &ext,
+    );
     assert!(
         model
             .predict_strand("chr1", &seq, Strand::Plus, &ext)
@@ -372,6 +416,20 @@ fn unit_placeholder_trainer_and_model() {
             .predict_strand("chr1", &seq, Strand::Plus, &ext)
             .is_empty()
     );
+
+    let model_path = temp_path("placeholder.surf.model");
+    PlaceholderModelStore
+        .save(model.as_ref(), &model_path)
+        .unwrap();
+    let loaded = PlaceholderModelStore.load(&model_path).unwrap();
+    assert!(
+        loaded
+            .predict_strand("chr1", &seq, Strand::Plus, &ext)
+            .is_empty()
+    );
+    std::fs::write(&model_path, "corrupt").unwrap();
+    assert!(PlaceholderModelStore.load(&model_path).is_err());
+    let _ = std::fs::remove_file(&model_path);
 }
 
 #[test]
@@ -431,60 +489,119 @@ fn unit_text_reader_writer_plain_and_gzip() {
 
 #[test]
 fn unit_parse_cli_from_and_default_output() {
-    let args = parse_cli_from(
-        [
-            "genome.fa",
-            "--scales",
-            "3,4,16",
-            "-m",
-            "MK",
-            "--window-fn",
-            "hann",
-            "-v",
-        ],
-        "usage",
-    )
+    let train = parse_cli_from([
+        "surf",
+        "--train",
+        "genome.fa",
+        "-g",
+        "truth.gff3",
+        "-o",
+        "out.model",
+        "--scales",
+        "3,4,16",
+        "-m",
+        "MK",
+        "--window-fn",
+        "hann",
+        "-v",
+    ])
     .unwrap();
-    assert_eq!(args.fasta, PathBuf::from("genome.fa"));
-    assert_eq!(args.output, None);
-    assert_eq!(args.wavelet.scales, vec![3, 4, 16]);
-    assert_eq!(args.wavelet.window_fn, WindowFn::Hann);
-    assert_eq!(args.wavelet.mapping, MappingMode::Mk);
-    assert!(args.verbose);
+    match train {
+        CliCommand::Train(args) => {
+            assert_eq!(args.fasta, PathBuf::from("genome.fa"));
+            assert_eq!(args.gff, PathBuf::from("truth.gff3"));
+            assert_eq!(args.output, Some(PathBuf::from("out.model")));
+            assert_eq!(args.wavelet.scales, vec![3, 4, 16]);
+            assert_eq!(args.wavelet.window_fn, WindowFn::Hann);
+            assert_eq!(args.wavelet.mapping, MappingMode::Mk);
+            assert!(args.verbose);
+        }
+        CliCommand::Predict(_) => panic!("expected train command"),
+    }
 
-    let simple = parse_cli_from(["genome.fa", "-w=8", "-o", "out.gff3"], "usage").unwrap();
-    assert_eq!(simple.wavelet.scales, vec![8]);
-    assert_eq!(simple.wavelet.window_fn, WindowFn::Boxcar);
-    assert_eq!(simple.output, Some(PathBuf::from("out.gff3")));
+    let predict = parse_cli_from([
+        "surf",
+        "genome.fa",
+        "--model",
+        "out.model",
+        "-w=8",
+        "-o",
+        "out.gff3",
+    ])
+    .unwrap();
+    match predict {
+        CliCommand::Predict(args) => {
+            assert_eq!(args.fasta, PathBuf::from("genome.fa"));
+            assert_eq!(args.model, Some(PathBuf::from("out.model")));
+            assert_eq!(args.output, Some(PathBuf::from("out.gff3")));
+            assert_eq!(args.wavelet.scales, vec![8]);
+            assert_eq!(args.wavelet.window_fn, WindowFn::Boxcar);
+            assert_eq!(args.wavelet.mapping, MappingMode::All);
+            assert!(!args.verbose);
+        }
+        CliCommand::Train(_) => panic!("expected predict command"),
+    }
 
-    assert!(parse_cli_from(Vec::<String>::new(), "usage").is_err());
-    assert!(parse_cli_from(["a.fa", "b.fa"], "usage").is_err());
-    assert!(parse_cli_from(["a.fa", "-w", "2"], "usage").is_err());
-    assert!(parse_cli_from(["a.fa", "--scales", "2,4"], "usage").is_err());
-    assert!(parse_cli_from(["a.fa", "--scales", ""], "usage").is_err());
-    assert!(parse_cli_from(["a.fa", "--window-fn", "bad"], "usage").is_err());
-    assert!(parse_cli_from(["a.fa", "-m", "BAD"], "usage").is_err());
-    assert!(parse_cli_from(["a.fa", "--no-mask-site"], "usage").is_err());
-    assert!(parse_cli_from(["a.fa", "--hop", "4"], "usage").is_err());
-    assert!(parse_cli_from(["a.fa", "--unknown"], "usage").is_err());
+    let predict_default = parse_cli_from(["surf", "genome.fa"]).unwrap();
+    match predict_default {
+        CliCommand::Predict(args) => {
+            assert_eq!(args.fasta, PathBuf::from("genome.fa"));
+            assert_eq!(args.model, None);
+            assert_eq!(args.output, None);
+            assert_eq!(args.wavelet.scales, DEFAULT_SCALES.to_vec());
+        }
+        CliCommand::Train(_) => panic!("expected predict command"),
+    }
+
+    assert!(parse_cli_from(["surf"]).is_err());
+    assert!(parse_cli_from(["surf", "--train", "a.fa"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "-g", "truth.gff3"]).is_err());
+    assert!(parse_cli_from(["surf", "--train", "a.fa", "-g", "t.gff3", "--model", "m"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--scales", "3,4", "-w", "8"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "-w", "2"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--scales", "2,4"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--scales", ""]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--window-fn", "bad"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "-m", "BAD"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--unknown"]).is_err());
 
     assert_eq!(
         default_output(Path::new("/tmp/test.fasta.gz"), ".surf.gff3"),
         PathBuf::from("/tmp/test.surf.gff3")
     );
     assert_eq!(
-        default_output(Path::new("chr1.fa"), ".surf.gff3"),
-        PathBuf::from("chr1.surf.gff3")
+        default_output(Path::new("chr1.fa"), ".surf.model"),
+        PathBuf::from("chr1.surf.model")
     );
 }
 
 #[test]
-fn unit_splice_pipeline_plus_fit_and_dual_strand_scan() {
-    struct RecordingModel {
-        calls: Mutex<Vec<(String, Strand, usize)>>,
+fn unit_train_and_predict_pipelines_run_genome() {
+    struct RecordingTrainer {
+        seen: Mutex<Vec<(String, usize, usize)>>,
     }
 
-    impl SpliceModel for RecordingModel {
+    impl SpliceTrainer for RecordingTrainer {
+        fn train(
+            &self,
+            plus_contigs: &[TrainingContig<'_>],
+            _extractor: &dyn FeatureExtractor,
+        ) -> Box<dyn SpliceModel> {
+            let mut guard = self.seen.lock().unwrap();
+            for c in plus_contigs {
+                guard.push((
+                    c.seqid.to_owned(),
+                    c.labels.donors.len(),
+                    c.labels.acceptors.len(),
+                ));
+            }
+            Box::new(StubModel)
+        }
+    }
+
+    struct StubModel;
+
+    impl SpliceModel for StubModel {
         fn predict_strand(
             &self,
             seqid: &str,
@@ -493,10 +610,7 @@ fn unit_splice_pipeline_plus_fit_and_dual_strand_scan() {
             extractor: &dyn FeatureExtractor,
         ) -> Vec<PredictedSpliceSite> {
             let feats = extractor.extract_strand(seq, strand);
-            self.calls
-                .lock()
-                .unwrap()
-                .push((seqid.to_owned(), strand, feats.num_sites()));
+            assert_eq!(feats.num_sites(), num_site_positions(seq.len()));
             let kind = match strand {
                 Strand::Plus => SpliceSiteKind::Donor,
                 Strand::Minus => SpliceSiteKind::Acceptor,
@@ -511,26 +625,6 @@ fn unit_splice_pipeline_plus_fit_and_dual_strand_scan() {
         }
     }
 
-    struct RecordingTrainer {
-        fit_contigs: Mutex<Vec<String>>,
-    }
-
-    impl SpliceTrainer for RecordingTrainer {
-        fn fit(
-            &self,
-            plus_contigs: &[(&str, &PackedSeq)],
-            _extractor: &dyn FeatureExtractor,
-        ) -> Box<dyn SpliceModel> {
-            let mut guard = self.fit_contigs.lock().unwrap();
-            for &(id, _) in plus_contigs {
-                guard.push(id.to_owned());
-            }
-            Box::new(RecordingModel {
-                calls: Mutex::new(Vec::new()),
-            })
-        }
-    }
-
     let extractor = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
         window_fn: WindowFn::Boxcar,
@@ -538,26 +632,44 @@ fn unit_splice_pipeline_plus_fit_and_dual_strand_scan() {
     })
     .unwrap();
     let trainer = RecordingTrainer {
-        fit_contigs: Mutex::new(Vec::new()),
+        seen: Mutex::new(Vec::new()),
     };
-    let pipeline = SplicePipeline::new(&extractor, &trainer);
+    let store = PlaceholderModelStore;
+    let train_pipeline = TrainPipeline::new(&extractor, &trainer, &store);
 
     let mut genome = Genome::new();
     genome.insert("c2".into(), PackedSeq::from_codes(&[0, 0, 0, 0]));
     genome.insert("c1".into(), PackedSeq::from_codes(&[0, 2, 1, 1, 3]));
-    let (sites, summary) = pipeline.run_genome(&genome);
-
-    assert_eq!(
-        *trainer.fit_contigs.lock().unwrap(),
-        vec!["c1".to_owned(), "c2".to_owned()]
+    let mut labels = HashMap::new();
+    labels.insert(
+        "c1".into(),
+        PlusStrandLabels {
+            donors: vec![1],
+            acceptors: vec![2],
+        },
     );
-    assert_eq!(summary.contigs, 2);
-    assert_eq!(summary.total_bp, 9);
-    assert_eq!(summary.scanned_sites, (4 + 3) * 2);
-    assert_eq!(summary.window, 4);
-    assert_eq!(summary.dim, 2);
-    assert_eq!(summary.predicted_donors, 2);
-    assert_eq!(summary.predicted_acceptors, 2);
+
+    let (model, train_summary) = train_pipeline.run_genome(&genome, &labels);
+    assert_eq!(
+        *trainer.seen.lock().unwrap(),
+        vec![("c1".to_owned(), 1, 1), ("c2".to_owned(), 0, 0)]
+    );
+    assert_eq!(train_summary.contigs, 2);
+    assert_eq!(train_summary.total_bp, 9);
+    assert_eq!(train_summary.plus_donors, 1);
+    assert_eq!(train_summary.plus_acceptors, 1);
+    assert_eq!(train_summary.window, 4);
+    assert_eq!(train_summary.dim, 2);
+
+    let predict_pipeline = PredictPipeline::new(&extractor, model.as_ref());
+    let (sites, predict_summary) = predict_pipeline.run_genome(&genome);
+    assert_eq!(predict_summary.contigs, 2);
+    assert_eq!(predict_summary.total_bp, 9);
+    assert_eq!(predict_summary.scanned_sites, (4 + 3) * 2);
+    assert_eq!(predict_summary.window, 4);
+    assert_eq!(predict_summary.dim, 2);
+    assert_eq!(predict_summary.predicted_donors, 2);
+    assert_eq!(predict_summary.predicted_acceptors, 2);
     assert_eq!(sites.len(), 4);
     assert_eq!(sites[0].seqid, "c1");
     assert_eq!(sites[0].strand, Strand::Plus);

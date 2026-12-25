@@ -81,13 +81,14 @@ class TestWaveletSignalUnit(unittest.TestCase):
 
     def test_wavelet_spec_properties(self) -> None:
         spec_def = wavelet_signal.WaveletSpec()
-        self.assertEqual(spec_def.scales, (4, 8, 16, 32, 64, 128))
+        self.assertEqual(spec_def.scales, wavelet_signal.DEFAULT_SCALES)
+        self.assertEqual(spec_def.scales, (4, 5, 6, 16, 64))
         self.assertEqual(spec_def.window_fn, "boxcar")
-        self.assertEqual(spec_def.max_window(), 128)
+        self.assertEqual(spec_def.max_window(), 64)
         self.assertEqual(spec_def.n_channels(), 3)
-        self.assertEqual(spec_def.feature_dim(), 36)
+        self.assertEqual(spec_def.feature_dim(), 30)
 
-        spec_mk = wavelet_signal.WaveletSpec(scales=(2, 4), mapping="MK")
+        spec_mk = wavelet_signal.WaveletSpec(scales=(3, 4), mapping="MK")
         self.assertEqual(spec_mk.max_window(), 4)
         self.assertEqual(spec_mk.n_channels(), 1)
         self.assertEqual(spec_mk.feature_dim(), 4)
@@ -95,9 +96,9 @@ class TestWaveletSignalUnit(unittest.TestCase):
         with self.assertRaises(ValueError):
             wavelet_signal.WaveletSpec(scales=()).validate()
         with self.assertRaises(ValueError):
-            wavelet_signal.WaveletSpec(scales=(1,)).validate()
+            wavelet_signal.WaveletSpec(scales=(2,)).validate()
         with self.assertRaises(ValueError):
-            wavelet_signal.WaveletSpec(scales=(2,), window_fn="hann").validate()
+            wavelet_signal.WaveletSpec(scales=(2, 4), window_fn="hann").validate()
 
     def test_extract_centered_windows(self) -> None:
         _, codes = wavelet_signal.encode_dna("AACCGGTT")
@@ -118,48 +119,35 @@ class TestWaveletSignalUnit(unittest.TestCase):
         )
         np.testing.assert_array_equal(w_edge, np.array([[4, 0, 0, 1]], dtype=np.uint8))
 
-    def test_wavelet_features_hand_calculated(self) -> None:
-        _, codes = wavelet_signal.encode_dna("ACGT")
+    def test_wavelet_features_hand_calculated_and_non_canonical_masking(self) -> None:
+        inv_s2 = 1.0 / math.sqrt(2.0)
         spec_mk = wavelet_signal.WaveletSpec(
             scales=(4,),
             window_fn="boxcar",
             mapping="MK",
-            mask_site=False,
         )
-        feat = wavelet_signal.wavelet_features(codes, [1], spec=spec_mk)
-        self.assertEqual(feat.shape, (1, 2))
-        inv_s2 = 1.0 / math.sqrt(2.0)
-        np.testing.assert_allclose(
-            feat[0], np.array([-inv_s2, inv_s2], dtype=np.float32), atol=1e-6
-        )
+        for seq_str in ("AGTC", "AGCC", "AATC", "ATTC"):
+            _, codes = wavelet_signal.encode_dna(seq_str)
+            feat = wavelet_signal.wavelet_features(codes, [1], spec=spec_mk)
+            self.assertEqual(feat.shape, (1, 2))
+            np.testing.assert_allclose(
+                feat[0], np.array([0.0, -inv_s2], dtype=np.float32), atol=1e-6
+            )
 
-        spec_multi = wavelet_signal.WaveletSpec(
-            scales=(2, 4),
-            window_fn="boxcar",
-            mapping="MK",
-            mask_site=False,
-        )
-        feat_m = wavelet_signal.wavelet_features(codes, [1], spec=spec_multi)
-        self.assertEqual(feat_m.shape, (1, 4))
-        np.testing.assert_allclose(
-            feat_m[0],
-            np.array([-inv_s2, inv_s2, -inv_s2, inv_s2], dtype=np.float32),
-            atol=1e-6,
-        )
-
-        _, ac = wavelet_signal.encode_dna("AC")
+        _, agtc = wavelet_signal.encode_dna("AGTC")
         spec_ortho = wavelet_signal.WaveletSpec(
-            scales=(2,),
+            scales=(4,),
             window_fn="boxcar",
             mapping=None,
-            mask_site=False,
         )
-        feat_o = wavelet_signal.wavelet_features(ac, [0], spec=spec_ortho)
+        feat_o = wavelet_signal.wavelet_features(agtc, [1], spec=spec_ortho)
         self.assertEqual(feat_o.shape, (1, 6))
-        expected_o = np.array([0.0, -0.5, 0.0, 0.5, 0.0, -inv_s2], dtype=np.float32)
+        expected_o = np.array(
+            [-0.25, -0.25, -0.25, 0.25, 0.0, -inv_s2 / 2.0], dtype=np.float32
+        )
         np.testing.assert_allclose(feat_o[0], expected_o, atol=1e-6)
 
-        empty = wavelet_signal.wavelet_features(codes, [], spec=spec_mk)
+        empty = wavelet_signal.wavelet_features(agtc, [], spec=spec_mk)
         self.assertEqual(empty.shape, (0, 2))
 
     def test_component_layout(self) -> None:
@@ -224,17 +212,31 @@ class TestWaveletSignalUnit(unittest.TestCase):
         self.assertEqual(int(arr[5]), 0)
         self.assertEqual(sorted(arr[:4].tolist()), [0, 1, 2, 3])
 
-    def test_collect_cds_sites_and_split_indices(self) -> None:
-        _, seq = wavelet_signal.encode_dna("CCCCGTGTCCAGAGCCCC")
+    def test_collect_cds_sites_non_canonical_and_background_sampling(self) -> None:
+        _, seq = wavelet_signal.encode_dna("CCCCGCTTCCATCCCC")
         genome = {"c1": seq}
-        by_contig = {"c1": [(0, [(0, 4), (12, 18)])]}
-        dp, dn, ap, an = wavelet_signal.collect_cds_sites(["c1"], genome, by_contig)
-        self.assertEqual(dp, [(0, 0, 4)])
-        self.assertEqual(dn, [(0, 0, 6)])
-        self.assertEqual(ap, [(0, 0, 11)])
-        self.assertEqual(an, [(0, 0, 13)])
+        by_contig = {
+            "c1": [
+                (0, [(0, 4), (12, 16)]),
+                (1, [(0, 4), (12, 16)]),
+            ]
+        }
+        pd, pa, md, ma = wavelet_signal.collect_cds_sites(["c1"], genome, by_contig)
+        self.assertEqual(pd, [(0, 0, 4)])
+        self.assertEqual(pa, [(0, 0, 10)])
+        self.assertEqual(md, [(0, 1, 4)])
+        self.assertEqual(ma, [(0, 1, 10)])
 
         rng = np.random.default_rng(0)
+        bg = wavelet_signal.sample_background_sites(
+            ["c1"], genome, set(pd) | set(pa), 0, 5, rng
+        )
+        self.assertEqual(len(bg), 5)
+        self.assertEqual(len(set(bg)), 5)
+        for item in bg:
+            self.assertEqual(item[1], 0)
+            self.assertNotIn(item, set(pd) | set(pa))
+
         fi, ei = wavelet_signal.split_indices(5, 3, 2, rng)
         self.assertEqual(len(fi), 3)
         self.assertEqual(len(ei), 2)
@@ -244,11 +246,13 @@ class TestWaveletSignalUnit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fa = Path(tmp) / "g.fa"
             gff = Path(tmp) / "g.gff3"
-            fa.write_text(">c1\nAAAAGTGTCCAGAGTTTT\n", encoding="utf-8")
+            fa.write_text(">c1\nAAAAGCTTCCATTTTTCCCCCTTTTTACGGGG\n", encoding="utf-8")
             gff.write_text(
                 "##gff-version 3\n"
                 "c1\tsrc\tCDS\t1\t4\t.\t+\t0\tParent=t1\n"
-                "c1\tsrc\tCDS\t13\t18\t.\t+\t0\tParent=t1\n",
+                "c1\tsrc\tCDS\t13\t16\t.\t+\t0\tParent=t1\n"
+                "c1\tsrc\tCDS\t17\t20\t.\t-\t0\tParent=t2\n"
+                "c1\tsrc\tCDS\t29\t32\t.\t-\t0\tParent=t2\n",
                 encoding="utf-8",
             )
             spec = wavelet_signal.WaveletSpec(scales=(4, 8), mapping="MK")
@@ -259,17 +263,21 @@ class TestWaveletSignalUnit(unittest.TestCase):
             self.assertEqual(x.shape, (1, spec.feature_dim()))
             np.testing.assert_array_equal(y, np.array([1], dtype=np.int8))
 
-            s4 = wavelet_signal.load_ss_4class(
-                fa, gff, fit_samples=1, eval_samples=0, seed=0, spec=spec
+            s3 = wavelet_signal.load_ss_3class(
+                fa, gff, fit_samples=1, eval_samples=1, seed=0, spec=spec
             )
-            self.assertEqual(s4.x_fit.shape, (4, spec.feature_dim()))
-            self.assertEqual(sorted(s4.y_fit.tolist()), [0, 1, 2, 3])
+            self.assertEqual(s3.x_fit.shape, (3, spec.feature_dim()))
+            self.assertEqual(sorted(s3.y_fit.tolist()), [0, 1, 2])
+            self.assertEqual(s3.x_eval.shape, (3, spec.feature_dim()))
+            self.assertEqual(sorted(s3.y_eval.tolist()), [0, 1, 2])
 
             sb = wavelet_signal.load_ss_binary(
-                fa, gff, fit_samples=1, eval_samples=0, seed=0, spec=spec
+                fa, gff, fit_samples=1, eval_samples=1, seed=0, spec=spec
             )
             self.assertEqual(sb.donor.x_fit.shape, (2, spec.feature_dim()))
+            self.assertEqual(sb.donor.x_eval.shape, (2, spec.feature_dim()))
             self.assertEqual(sb.acceptor.x_fit.shape, (2, spec.feature_dim()))
+            self.assertEqual(sb.acceptor.x_eval.shape, (2, spec.feature_dim()))
 
     def test_plot_helpers_unit(self) -> None:
         parser = argparse.ArgumentParser()

@@ -16,7 +16,7 @@ from numpy.typing import NDArray
 PathInput: TypeAlias = str | PathLike[str]
 ComplexMapping: TypeAlias = Literal["MK", "WS", "RY"]
 
-DEFAULT_SCALES: tuple[int, ...] = (2, 3, 4, 16, 64)
+DEFAULT_SCALES: tuple[int, ...] = (4, 5, 6, 16, 64)
 DEFAULT_WINDOW_FN: str = "boxcar"
 
 LUT = np.full(256, 4, np.uint8)
@@ -78,7 +78,6 @@ class WaveletSpec:
     scales: tuple[int, ...] = DEFAULT_SCALES
     window_fn: str = DEFAULT_WINDOW_FN
     mapping: ComplexMapping | None = None
-    mask_site: bool = True
 
     def max_window(self) -> int:
         if not self.scales:
@@ -89,6 +88,8 @@ class WaveletSpec:
         if not self.scales:
             raise ValueError("scales must be non-empty")
         for w in self.scales:
+            if w < 3:
+                raise ValueError(f"scale must be >= 3: {w}")
             one_cycle_wavelet(w, self.window_fn)
 
     def n_channels(self) -> int:
@@ -212,7 +213,7 @@ def wavelet_features(
     if len(t) == 0:
         return np.empty((0, dim), dtype=np.float32)
     max_w = spec.max_window()
-    win = extract_centered_windows(codes, t, max_w, mask_site=spec.mask_site)
+    win = extract_centered_windows(codes, t, max_w, mask_site=True)
     if spec.mapping is not None:
         sig = map_table(spec.mapping)[win][:, :, None]
     else:
@@ -344,50 +345,89 @@ def collect_cds_sites(
     list[tuple[int, int, int]],
     list[tuple[int, int, int]],
 ]:
-    donor_pos: list[tuple[int, int, int]] = []
-    donor_neg: list[tuple[int, int, int]] = []
-    acc_pos: list[tuple[int, int, int]] = []
-    acc_neg: list[tuple[int, int, int]] = []
+    plus_donors: list[tuple[int, int, int]] = []
+    plus_acceptors: list[tuple[int, int, int]] = []
+    minus_donors: list[tuple[int, int, int]] = []
+    minus_acceptors: list[tuple[int, int, int]] = []
     for cid, contig in enumerate(names):
         txs = by_contig.get(contig)
         if not txs:
             continue
-        fwd = genome[contig]
-        n = len(fwd)
+        n = len(genome[contig])
         if n < 2:
             continue
-        pd = [np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)]
-        pa = [np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)]
-        gm = [np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)]
+        pd_sets: tuple[set[int], set[int]] = (set(), set())
+        pa_sets: tuple[set[int], set[int]] = (set(), set())
         for strand, cds in txs:
-            lo, hi = cds[0][0], min(cds[-1][1], n)
-            if strand == 0:
-                gm[0][lo:hi] = True
-            else:
-                gm[1][max(0, n - hi) : max(0, n - lo)] = True
             for a, b in pairwise(cds):
                 e0, s1 = a[1], b[0]
-                if e0 < s1 <= n:
-                    if strand == 0:
-                        if e0 < n:
-                            pd[0][e0] = True
-                        pa[0][s1 - 1] = True
-                    else:
-                        pd[1][n - s1] = True
-                        if e0 < n:
-                            pa[1][n - 1 - e0] = True
-        for s_idx, seq in ((0, fwd), (1, revcomp(fwd))):
-            gt = np.flatnonzero((seq[:-1] == 2) & (seq[1:] == 3))
-            ag = np.flatnonzero((seq[:-1] == 0) & (seq[1:] == 2)) + 1
-            for c in gt[pd[s_idx][gt]]:
-                donor_pos.append((cid, s_idx, int(c)))
-            for c in gt[(~pd[s_idx][gt]) & gm[s_idx][gt]]:
-                donor_neg.append((cid, s_idx, int(c)))
-            for c in ag[pa[s_idx][ag]]:
-                acc_pos.append((cid, s_idx, int(c)))
-            for c in ag[(~pa[s_idx][ag]) & gm[s_idx][ag]]:
-                acc_neg.append((cid, s_idx, int(c)))
-    return donor_pos, donor_neg, acc_pos, acc_neg
+                if s1 - e0 < 2 or s1 > n:
+                    continue
+                if strand == 0:
+                    pd_sets[0].add(e0)
+                    pa_sets[0].add(s1 - 2)
+                else:
+                    pd_sets[1].add(n - s1)
+                    pa_sets[1].add(n - e0 - 2)
+        for pos in sorted(pd_sets[0]):
+            plus_donors.append((cid, 0, pos))
+        for pos in sorted(pa_sets[0]):
+            plus_acceptors.append((cid, 0, pos))
+        for pos in sorted(pd_sets[1]):
+            minus_donors.append((cid, 1, pos))
+        for pos in sorted(pa_sets[1]):
+            minus_acceptors.append((cid, 1, pos))
+    return plus_donors, plus_acceptors, minus_donors, minus_acceptors
+
+
+def sample_background_sites(
+    names: Sequence[str],
+    genome: dict[str, NDArray[np.uint8]],
+    excluded: set[tuple[int, int, int]],
+    strand: int,
+    count: int,
+    rng: np.random.Generator,
+) -> list[tuple[int, int, int]]:
+    if count <= 0:
+        return []
+    lengths = np.array(
+        [max(0, len(genome[name]) - 1) for name in names], dtype=np.int64
+    )
+    total_avail = int(np.sum(lengths))
+    if total_avail == 0:
+        return []
+    if total_avail <= max(count * 8, 4096):
+        pool: list[tuple[int, int, int]] = []
+        for cid, span in enumerate(lengths):
+            for pos in range(int(span)):
+                item = (cid, strand, pos)
+                if item not in excluded:
+                    pool.append(item)
+        if not pool:
+            return []
+        take = min(count, len(pool))
+        idxs = rng.choice(len(pool), size=take, replace=False)
+        return [pool[int(i)] for i in idxs]
+    cum = np.cumsum(lengths)
+    chosen: list[tuple[int, int, int]] = []
+    seen: set[tuple[int, int, int]] = set(excluded)
+    max_draws = max(count * 16, 1024)
+    draws = 0
+    while len(chosen) < count and draws < max_draws:
+        need = count - len(chosen)
+        batch = rng.integers(0, total_avail, size=max(need * 2, 64))
+        draws += len(batch)
+        cids = np.searchsorted(cum, batch, side="right")
+        starts = np.where(cids > 0, cum[cids - 1], 0)
+        positions = batch - starts
+        for cid_v, pos_v in zip(cids, positions, strict=True):
+            item = (int(cid_v), strand, int(pos_v))
+            if item not in seen:
+                seen.add(item)
+                chosen.append(item)
+                if len(chosen) == count:
+                    break
+    return chosen
 
 
 def split_indices(
@@ -425,7 +465,25 @@ def extract_site_requests(
     return np.vstack(xs), np.concatenate(ys)
 
 
-def load_ss_4class(
+def _select_fit_eval(
+    plus_items: Sequence[tuple[int, int, int]],
+    minus_items: Sequence[tuple[int, int, int]],
+    fit_samples: int,
+    eval_samples: int,
+    rng: np.random.Generator,
+) -> tuple[list[tuple[int, int, int]], list[tuple[int, int, int]]]:
+    if eval_samples <= 0:
+        fi, _ = split_indices(len(plus_items), fit_samples, 0, rng)
+        return [plus_items[int(i)] for i in fi], []
+    if minus_items:
+        fi, _ = split_indices(len(plus_items), fit_samples, 0, rng)
+        ei, _ = split_indices(len(minus_items), eval_samples, 0, rng)
+        return [plus_items[int(i)] for i in fi], [minus_items[int(i)] for i in ei]
+    fi, ei = split_indices(len(plus_items), fit_samples, eval_samples, rng)
+    return [plus_items[int(i)] for i in fi], [plus_items[int(i)] for i in ei]
+
+
+def load_ss_3class(
     fasta: PathInput,
     gff: PathInput,
     fit_samples: int = 2000,
@@ -451,20 +509,33 @@ def load_ss_4class(
             ]
             shuffle_spans(seq, spans, rng)
     names = sorted(genome)
-    dp, dn, ap, an = collect_cds_sites(names, genome, by_contig)
+    pd, pa, md, ma = collect_cds_sites(names, genome, by_contig)
     rng_s = np.random.default_rng(seed)
-    fit_reqs: list[tuple[int, int, int, int]] = []
-    eval_reqs: list[tuple[int, int, int, int]] = []
-    for items, cls_id, shift in ((dp, 0, 0), (dn, 2, 0), (ap, 1, 1), (an, 3, 1)):
-        fi, ei = split_indices(len(items), fit_samples, eval_samples, rng_s)
-        fit_reqs.extend(
-            (items[int(i)][0], items[int(i)][1], items[int(i)][2] - shift, cls_id)
-            for i in fi
+    d_fit, d_eval = _select_fit_eval(pd, md, fit_samples, eval_samples, rng_s)
+    a_fit, a_eval = _select_fit_eval(pa, ma, fit_samples, eval_samples, rng_s)
+    plus_excl = set(pd) | set(pa)
+    minus_excl = set(md) | set(ma)
+    bg_fit = sample_background_sites(names, genome, plus_excl, 0, fit_samples, rng_s)
+    if eval_samples <= 0:
+        bg_eval: list[tuple[int, int, int]] = []
+    elif md or ma:
+        bg_eval = sample_background_sites(
+            names, genome, minus_excl, 1, eval_samples, rng_s
         )
-        eval_reqs.extend(
-            (items[int(i)][0], items[int(i)][1], items[int(i)][2] - shift, cls_id)
-            for i in ei
+    else:
+        bg_eval = sample_background_sites(
+            names, genome, plus_excl | set(bg_fit), 0, eval_samples, rng_s
         )
+    fit_reqs = (
+        [(c, s, p, 0) for c, s, p in d_fit]
+        + [(c, s, p, 1) for c, s, p in a_fit]
+        + [(c, s, p, 2) for c, s, p in bg_fit]
+    )
+    eval_reqs = (
+        [(c, s, p, 0) for c, s, p in d_eval]
+        + [(c, s, p, 1) for c, s, p in a_eval]
+        + [(c, s, p, 2) for c, s, p in bg_eval]
+    )
     xf, yf = extract_site_requests(names, genome, fit_reqs, spec)
     xe, ye = extract_site_requests(names, genome, eval_reqs, spec)
     return SplitData(x_fit=xf, y_fit=yf, x_eval=xe, y_eval=ye)
@@ -481,24 +552,37 @@ def load_ss_binary(
     genome = read_fasta(fasta)
     by_contig = parse_cds_transcripts(gff)
     names = sorted(genome)
-    dp, dn, ap, an = collect_cds_sites(names, genome, by_contig)
+    pd, pa, md, ma = collect_cds_sites(names, genome, by_contig)
     rng = np.random.default_rng(seed)
+    plus_excl = set(pd) | set(pa)
+    minus_excl = set(md) | set(ma)
 
     def build(
-        pos: list[tuple[int, int, int]],
-        neg: list[tuple[int, int, int]],
-        shift: int,
+        plus_pos: Sequence[tuple[int, int, int]],
+        minus_pos: Sequence[tuple[int, int, int]],
     ) -> SplitData:
-        pf, pe = split_indices(len(pos), fit_samples, eval_samples, rng)
-        nf, ne = split_indices(len(neg), fit_samples, eval_samples, rng)
-        fit_reqs = [
-            (pos[int(i)][0], pos[int(i)][1], pos[int(i)][2] - shift, 1) for i in pf
-        ] + [(neg[int(i)][0], neg[int(i)][1], neg[int(i)][2] - shift, 0) for i in nf]
-        eval_reqs = [
-            (pos[int(i)][0], pos[int(i)][1], pos[int(i)][2] - shift, 1) for i in pe
-        ] + [(neg[int(i)][0], neg[int(i)][1], neg[int(i)][2] - shift, 0) for i in ne]
+        p_fit, p_eval = _select_fit_eval(
+            plus_pos, minus_pos, fit_samples, eval_samples, rng
+        )
+        n_fit = sample_background_sites(names, genome, plus_excl, 0, fit_samples, rng)
+        if eval_samples <= 0:
+            n_eval: list[tuple[int, int, int]] = []
+        elif minus_pos:
+            n_eval = sample_background_sites(
+                names, genome, minus_excl, 1, eval_samples, rng
+            )
+        else:
+            n_eval = sample_background_sites(
+                names, genome, plus_excl | set(n_fit), 0, eval_samples, rng
+            )
+        fit_reqs = [(c, s, p, 1) for c, s, p in p_fit] + [
+            (c, s, p, 0) for c, s, p in n_fit
+        ]
+        eval_reqs = [(c, s, p, 1) for c, s, p in p_eval] + [
+            (c, s, p, 0) for c, s, p in n_eval
+        ]
         xf, yf = extract_site_requests(names, genome, fit_reqs, spec)
         xe, ye = extract_site_requests(names, genome, eval_reqs, spec)
         return SplitData(x_fit=xf, y_fit=yf, x_eval=xe, y_eval=ye)
 
-    return BinarySiteData(donor=build(dp, dn, 0), acceptor=build(ap, an, 1))
+    return BinarySiteData(donor=build(pd, md), acceptor=build(pa, ma))

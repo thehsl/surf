@@ -34,7 +34,7 @@ def compute_loading_rows(
     rows: list[dict[str, str | float]] = []
 
     for key, code, fasta, gff, _color in datasets:
-        split = wavelet_signal.load_ss_4class(
+        split = wavelet_signal.load_ss_3class(
             fasta,
             gff,
             fit_samples=fit_samples,

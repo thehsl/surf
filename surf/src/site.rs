@@ -25,6 +25,12 @@ pub struct PredictedSpliceSite {
     pub score: f64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlusStrandLabels {
+    pub donors: Vec<usize>,
+    pub acceptors: Vec<usize>,
+}
+
 #[inline]
 pub const fn num_site_positions(seq_len: usize) -> usize {
     seq_len.saturating_sub(1)

@@ -59,10 +59,9 @@ SPECIES_4: tuple[tuple[str, str, str, str, str], ...] = (
 )
 
 CLASS_STYLES: tuple[tuple[int, str, str, str, float, float, int], ...] = (
-    (2, "non-5'SS", "#c0c0c0", "o", 7.0, 0.35, 1),
-    (3, "non-3'SS", "#7a7a7a", "o", 7.0, 0.35, 2),
-    (0, "5'SS", "#de600f", "o", 11.0, 0.65, 3),
-    (1, "3'SS", "#169243", "o", 11.0, 0.65, 4),
+    (2, "non-SS", "#b0b0b0", "o", 7.0, 0.35, 1),
+    (0, "5'SS", "#de600f", "o", 11.0, 0.65, 2),
+    (1, "3'SS", "#169243", "o", 11.0, 0.65, 3),
 )
 
 
@@ -176,7 +175,7 @@ def draw_genome_ribbon(
         start = end
 
 
-def plot_4class_lda(
+def plot_3class_lda(
     datasets: Sequence[tuple[str, str, str, str, str]],
     out_path: Path,
     fit_samples: int = 2000,
@@ -192,7 +191,7 @@ def plot_4class_lda(
         squeeze=False,
     )
     for ax, (key, _code, fasta, gff, _color) in zip(axes[0], datasets, strict=True):
-        split = wavelet_signal.load_ss_4class(
+        split = wavelet_signal.load_ss_3class(
             fasta,
             gff,
             fit_samples=fit_samples,
@@ -242,7 +241,7 @@ def plot_4class_lda(
         labels,
         loc="upper center",
         bbox_to_anchor=(0.5, 1.03),
-        ncol=4,
+        ncol=3,
         frameon=False,
         fontsize=8.5,
         markerscale=1.4,

@@ -7,7 +7,7 @@ use crate::mapping::{MappingMode, ortho_base};
 use crate::seq::{PackedSeq, Strand};
 use crate::site::num_site_positions;
 
-pub const DEFAULT_SCALES: [usize; 4] = [3, 4, 16, 64];
+pub const DEFAULT_SCALES: [usize; 5] = [4, 5, 6, 16, 64];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WindowFn {
