@@ -16,7 +16,7 @@ def main() -> None:
     add_wavelet_args(p)
     args = p.parse_args()
     plot_4class_lda(
-        SPECIES_4,
+        SPECIES_4[:3],
         args.out,
         fit_samples=args.fit_samples,
         eval_samples=args.eval_samples,

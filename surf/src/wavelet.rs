@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use crate::mapping::{MappingMode, ortho_base};
 use crate::seq::PackedSeq;
 
-pub const DEFAULT_SCALES: [usize; 6] = [4, 8, 16, 32, 64, 128];
+pub const DEFAULT_SCALES: [usize; 5] = [2, 3, 4, 16, 64];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WindowFn {
