@@ -17,7 +17,6 @@ PathInput: TypeAlias = str | PathLike[str]
 ComplexMapping: TypeAlias = Literal["MK", "WS", "RY"]
 
 DEFAULT_SCALES: tuple[int, ...] = (4, 5, 6, 16, 64, 256)
-DEFAULT_WINDOW_FN: str = "boxcar"
 
 LUT = np.full(256, 4, np.uint8)
 for _code, _val in zip(b"ACGTacgt", (0, 1, 2, 3, 0, 1, 2, 3), strict=True):
@@ -48,35 +47,22 @@ def parse_scales(raw: str) -> tuple[int, ...]:
     return tuple(int(p) for p in parts)
 
 
-def one_cycle_wavelet(
-    w: int, window_fn: str = DEFAULT_WINDOW_FN
-) -> NDArray[np.complex128]:
+def one_cycle_wavelet(w: int) -> NDArray[np.complex128]:
     if w < 2:
         raise ValueError(f"scale must be >= 2: {w}")
     n = np.arange(w, dtype=np.float64) - (w - 1) / 2.0
     carrier = np.exp(-1j * 2.0 * np.pi * n / float(w))
-    key = window_fn.strip().lower()
-    if key == "boxcar":
-        win = np.ones(w, dtype=np.float64)
-    elif key == "hann":
-        win = np.hanning(w).astype(np.float64)
-    else:
-        raise ValueError(f"Unknown window function: {window_fn}")
-    win_sum = float(np.sum(win))
-    if win_sum <= 0.0:
-        raise ValueError(f"window '{window_fn}' has zero sum at scale {w}")
-    mean = complex(np.sum(win * carrier)) / win_sum
-    psi = win * (carrier - mean)
+    mean = complex(np.mean(carrier))
+    psi = carrier - mean
     norm = float(np.linalg.norm(psi))
     if norm <= 0.0:
-        raise ValueError(f"wavelet has zero norm at scale {w} for '{window_fn}'")
+        raise ValueError(f"wavelet has zero norm at scale {w}")
     return (psi / norm).astype(np.complex128)
 
 
 @dataclass(frozen=True)
 class WaveletSpec:
     scales: tuple[int, ...] = DEFAULT_SCALES
-    window_fn: str = DEFAULT_WINDOW_FN
     mapping: ComplexMapping | None = None
 
     def max_window(self) -> int:
@@ -90,7 +76,7 @@ class WaveletSpec:
         for w in self.scales:
             if w < 3:
                 raise ValueError(f"scale must be >= 3: {w}")
-            one_cycle_wavelet(w, self.window_fn)
+            one_cycle_wavelet(w)
 
     def n_channels(self) -> int:
         return 3 if self.mapping is None else 1
@@ -220,7 +206,7 @@ def wavelet_features(
     for w in spec.scales:
         off = (max_w - w) // 2
         sub = sig[:, off : off + w, :]
-        psi = one_cycle_wavelet(w, spec.window_fn)
+        psi = one_cycle_wavelet(w)
         coeff = np.tensordot(sub, psi.conj(), axes=([1], [0]))
         ri = np.stack((coeff.real, coeff.imag), axis=-1).reshape(n_samples, n_ch * 2)
         blocks.append(ri)

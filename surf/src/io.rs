@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use clap::Parser;
 
 use crate::mapping::MappingMode;
-use crate::wavelet::{WaveletConfig, WindowFn};
+use crate::wavelet::WaveletConfig;
 
 const IO_BUF: usize = 1 << 20;
 
@@ -125,14 +125,8 @@ struct RawCli {
     #[arg(short = 'w', long = "window", conflicts_with = "scales")]
     window: Option<usize>,
 
-    #[arg(long = "window-fn", default_value = "boxcar")]
-    window_fn: String,
-
     #[arg(short = 'm', long = "mapping", default_value = "all")]
     mapping: String,
-
-    #[arg(short = 'v', long = "verbose")]
-    verbose: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,7 +135,6 @@ pub struct TrainArgs {
     pub gff: PathBuf,
     pub output: Option<PathBuf>,
     pub wavelet: WaveletConfig,
-    pub verbose: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,7 +143,6 @@ pub struct PredictArgs {
     pub model: Option<PathBuf>,
     pub output: Option<PathBuf>,
     pub wavelet: WaveletConfig,
-    pub verbose: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,12 +173,6 @@ fn build_cli_command(raw: RawCli) -> Result<CliCommand, String> {
     } else if let Some(w) = raw.window {
         wavelet.scales = vec![w];
     }
-    wavelet.window_fn = WindowFn::parse(&raw.window_fn).ok_or_else(|| {
-        format!(
-            "invalid window function '{}' (expected boxcar or hann)",
-            raw.window_fn
-        )
-    })?;
     wavelet.mapping = MappingMode::parse(&raw.mapping).ok_or_else(|| {
         format!(
             "invalid mapping '{}' (expected MK, WS, RY, or all)",
@@ -203,7 +189,6 @@ fn build_cli_command(raw: RawCli) -> Result<CliCommand, String> {
             gff,
             output: raw.output,
             wavelet,
-            verbose: raw.verbose,
         }))
     } else {
         Ok(CliCommand::Predict(PredictArgs {
@@ -211,7 +196,6 @@ fn build_cli_command(raw: RawCli) -> Result<CliCommand, String> {
             model: raw.model,
             output: raw.output,
             wavelet,
-            verbose: raw.verbose,
         }))
     }
 }

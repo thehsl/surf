@@ -63,26 +63,19 @@ class TestWaveletSignalUnit(unittest.TestCase):
             wavelet_signal.encode_dna("ACX")
 
     def test_one_cycle_wavelet_hand_calculated(self) -> None:
-        psi = wavelet_signal.one_cycle_wavelet(4, window_fn="boxcar")
+        psi = wavelet_signal.one_cycle_wavelet(4)
         q = 1.0 / (2.0 * math.sqrt(2.0))
         expected = np.array([-q + q * 1j, q + q * 1j, q - q * 1j, -q - q * 1j])
         np.testing.assert_allclose(psi, expected, atol=1e-12)
         self.assertAlmostEqual(abs(complex(np.sum(psi))), 0.0, places=12)
         self.assertAlmostEqual(float(np.linalg.norm(psi)), 1.0, places=12)
 
-        psi_hann = wavelet_signal.one_cycle_wavelet(4, window_fn="hann")
-        self.assertAlmostEqual(abs(complex(np.sum(psi_hann))), 0.0, places=12)
-        self.assertAlmostEqual(float(np.linalg.norm(psi_hann)), 1.0, places=12)
-
         with self.assertRaises(ValueError):
-            wavelet_signal.one_cycle_wavelet(1, window_fn="boxcar")
-        with self.assertRaises(ValueError):
-            wavelet_signal.one_cycle_wavelet(2, window_fn="hann")
+            wavelet_signal.one_cycle_wavelet(1)
 
     def test_wavelet_spec_properties(self) -> None:
         spec_def = wavelet_signal.WaveletSpec()
         self.assertEqual(spec_def.scales, wavelet_signal.DEFAULT_SCALES)
-        self.assertEqual(spec_def.window_fn, "boxcar")
         self.assertEqual(spec_def.max_window(), max(wavelet_signal.DEFAULT_SCALES))
         self.assertEqual(spec_def.n_channels(), 3)
         self.assertEqual(spec_def.feature_dim(), len(wavelet_signal.DEFAULT_SCALES) * 6)
@@ -96,8 +89,6 @@ class TestWaveletSignalUnit(unittest.TestCase):
             wavelet_signal.WaveletSpec(scales=()).validate()
         with self.assertRaises(ValueError):
             wavelet_signal.WaveletSpec(scales=(2,)).validate()
-        with self.assertRaises(ValueError):
-            wavelet_signal.WaveletSpec(scales=(2, 4), window_fn="hann").validate()
 
     def test_extract_centered_windows(self) -> None:
         _, codes = wavelet_signal.encode_dna("AACCGGTT")
@@ -115,7 +106,6 @@ class TestWaveletSignalUnit(unittest.TestCase):
         _, acgt = wavelet_signal.encode_dna("ACGT")
         spec_mk = wavelet_signal.WaveletSpec(
             scales=(4,),
-            window_fn="boxcar",
             mapping="MK",
         )
         feat = wavelet_signal.wavelet_features(acgt, [1], spec=spec_mk)
@@ -130,7 +120,6 @@ class TestWaveletSignalUnit(unittest.TestCase):
 
         spec_ortho = wavelet_signal.WaveletSpec(
             scales=(4,),
-            window_fn="boxcar",
             mapping=None,
         )
         feat_o = wavelet_signal.wavelet_features(acgt, [1], spec=spec_ortho)
@@ -273,16 +262,14 @@ class TestWaveletSignalUnit(unittest.TestCase):
     def test_plot_helpers_unit(self) -> None:
         parser = argparse.ArgumentParser()
         _plot.add_wavelet_args(parser, default_scales=(4, 8, 16))
-        ns = parser.parse_args(["--scales", "8,16", "--window-fn", "hann", "-m", "MK"])
+        ns = parser.parse_args(["--scales", "8,16", "-m", "MK"])
         spec = _plot.spec_from_args(ns)
         self.assertEqual(spec.scales, (8, 16))
-        self.assertEqual(spec.window_fn, "hann")
         self.assertEqual(spec.mapping, "MK")
 
         ns_default = parser.parse_args([])
         spec_default = _plot.spec_from_args(ns_default)
         self.assertEqual(spec_default.scales, (4, 8, 16))
-        self.assertEqual(spec_default.window_fn, "boxcar")
         self.assertIsNone(spec_default.mapping)
 
         labels = lda_ss_loadings_plots.format_scale_labels((4, 8, 16))

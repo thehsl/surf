@@ -18,7 +18,7 @@ use surf::seq::{
 };
 use surf::site::{PlusStrandLabels, PredictedSpliceSite, SpliceSiteKind, num_site_positions};
 use surf::wavelet::{
-    DEFAULT_SCALES, FeatureExtractor, SiteFeatures, WaveletConfig, WaveletExtractor, WindowFn,
+    DEFAULT_SCALES, FeatureExtractor, SiteFeatures, WaveletConfig, WaveletExtractor,
     one_cycle_wavelet,
 };
 
@@ -167,24 +167,16 @@ fn unit_mapping_mode_and_ortho_base() {
 }
 
 #[test]
-fn unit_wavelet_config_and_window_fn() {
-    assert_eq!(WindowFn::parse("boxcar"), Some(WindowFn::Boxcar));
-    assert_eq!(WindowFn::parse("HANN"), Some(WindowFn::Hann));
-    assert_eq!(WindowFn::parse("bad"), None);
-    assert_eq!(WindowFn::Boxcar.as_str(), "boxcar");
-    assert_eq!(WindowFn::Hann.as_str(), "hann");
-
+fn unit_wavelet_config() {
     let def = WaveletConfig::default();
     assert_eq!(def.scales, DEFAULT_SCALES.to_vec());
     assert_eq!(def.max_window(), *DEFAULT_SCALES.iter().max().unwrap());
-    assert_eq!(def.window_fn, WindowFn::Boxcar);
     assert_eq!(def.mapping, MappingMode::All);
     assert!(def.validate().is_ok());
 
     assert!(
         WaveletConfig {
             scales: vec![],
-            window_fn: WindowFn::Boxcar,
             mapping: MappingMode::Mk,
         }
         .validate()
@@ -193,16 +185,6 @@ fn unit_wavelet_config_and_window_fn() {
     assert!(
         WaveletConfig {
             scales: vec![2],
-            window_fn: WindowFn::Boxcar,
-            mapping: MappingMode::Mk,
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        WaveletConfig {
-            scales: vec![2, 4],
-            window_fn: WindowFn::Hann,
             mapping: MappingMode::Mk,
         }
         .validate()
@@ -212,7 +194,7 @@ fn unit_wavelet_config_and_window_fn() {
 
 #[test]
 fn unit_one_cycle_wavelet_hand_calculated() {
-    let w4 = one_cycle_wavelet(4, WindowFn::Boxcar).unwrap();
+    let w4 = one_cycle_wavelet(4).unwrap();
     assert_eq!(w4.len(), 4);
     let q = FRAC_1_SQRT_2 / 2.0;
     let expected = [
@@ -229,14 +211,7 @@ fn unit_one_cycle_wavelet_hand_calculated() {
     let norm_sq: f64 = w4.iter().map(|z| z.norm_sqr()).sum();
     assert!((norm_sq - 1.0).abs() < 1e-12);
 
-    let w4_hann = one_cycle_wavelet(4, WindowFn::Hann).unwrap();
-    let sum_h: Complex64 = w4_hann.iter().copied().sum();
-    assert!(sum_h.norm() < 1e-12);
-    let norm_h: f64 = w4_hann.iter().map(|z| z.norm_sqr()).sum();
-    assert!((norm_h - 1.0).abs() < 1e-12);
-
-    assert!(one_cycle_wavelet(1, WindowFn::Boxcar).is_err());
-    assert!(one_cycle_wavelet(2, WindowFn::Hann).is_err());
+    assert!(one_cycle_wavelet(1).is_err());
 }
 
 #[test]
@@ -260,7 +235,6 @@ fn unit_site_features_accessors() {
 fn unit_wavelet_extractor_hand_calculated() {
     let mk_ext = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
-        window_fn: WindowFn::Boxcar,
         mapping: MappingMode::Mk,
     })
     .unwrap();
@@ -280,7 +254,6 @@ fn unit_wavelet_extractor_hand_calculated() {
 
     let all_ext = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
-        window_fn: WindowFn::Boxcar,
         mapping: MappingMode::All,
     })
     .unwrap();
@@ -306,12 +279,18 @@ fn unit_wavelet_extractor_hand_calculated() {
     assert_eq!(pos_batch.num_sites(), 2);
     let strand_all = mk_ext.extract_strand(&gact, Strand::Plus);
     assert_eq!(strand_all.num_sites(), 3);
-    assert_eq!(pos_batch.site(0), strand_all.site(0));
-    assert_eq!(pos_batch.site(1), strand_all.site(2));
+    for (a, b) in pos_batch.site(0).iter().zip(strand_all.site(0)) {
+        assert!((a - b).abs() < 1e-12);
+    }
+    for (a, b) in pos_batch.site(1).iter().zip(strand_all.site(2)) {
+        assert!((a - b).abs() < 1e-12);
+    }
     for pos in 0..3 {
         let mut single = vec![0.0; 2];
         mk_ext.extract_site(&gact, pos, Strand::Plus, &mut single);
-        assert_eq!(strand_all.site(pos), single.as_slice());
+        for (a, b) in strand_all.site(pos).iter().zip(&single) {
+            assert!((a - b).abs() < 1e-12);
+        }
     }
 }
 
@@ -352,7 +331,6 @@ fn unit_read_plus_splice_sites_from_and_file() {
 fn unit_placeholder_trainer_model_and_store() {
     let ext = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
-        window_fn: WindowFn::Boxcar,
         mapping: MappingMode::Mk,
     })
     .unwrap();
@@ -466,9 +444,6 @@ fn unit_parse_cli_from_and_default_output() {
         "3,4,16",
         "-m",
         "MK",
-        "--window-fn",
-        "hann",
-        "-v",
     ])
     .unwrap();
     match train {
@@ -477,9 +452,7 @@ fn unit_parse_cli_from_and_default_output() {
             assert_eq!(args.gff, PathBuf::from("truth.gff3"));
             assert_eq!(args.output, Some(PathBuf::from("out.model")));
             assert_eq!(args.wavelet.scales, vec![3, 4, 16]);
-            assert_eq!(args.wavelet.window_fn, WindowFn::Hann);
             assert_eq!(args.wavelet.mapping, MappingMode::Mk);
-            assert!(args.verbose);
         }
         CliCommand::Predict(_) => panic!("expected train command"),
     }
@@ -500,9 +473,7 @@ fn unit_parse_cli_from_and_default_output() {
             assert_eq!(args.model, Some(PathBuf::from("out.model")));
             assert_eq!(args.output, Some(PathBuf::from("out.gff3")));
             assert_eq!(args.wavelet.scales, vec![8]);
-            assert_eq!(args.wavelet.window_fn, WindowFn::Boxcar);
             assert_eq!(args.wavelet.mapping, MappingMode::All);
-            assert!(!args.verbose);
         }
         CliCommand::Train(_) => panic!("expected predict command"),
     }
@@ -526,8 +497,9 @@ fn unit_parse_cli_from_and_default_output() {
     assert!(parse_cli_from(["surf", "a.fa", "-w", "2"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--scales", "2,4"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--scales", ""]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "--window-fn", "bad"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--window-fn", "hann"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "-m", "BAD"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "-v"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--unknown"]).is_err());
 
     assert_eq!(
@@ -592,7 +564,6 @@ fn unit_train_and_predict_pipelines_run_genome() {
 
     let extractor = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
-        window_fn: WindowFn::Boxcar,
         mapping: MappingMode::Mk,
     })
     .unwrap();
@@ -621,6 +592,7 @@ fn unit_train_and_predict_pipelines_run_genome() {
     );
     assert_eq!(train_summary.contigs, 2);
     assert_eq!(train_summary.total_bp, 9);
+    assert_eq!(train_summary.plus_sites, 7);
     assert_eq!(train_summary.plus_donors, 1);
     assert_eq!(train_summary.plus_acceptors, 1);
     assert_eq!(train_summary.window, 4);
@@ -644,4 +616,36 @@ fn unit_train_and_predict_pipelines_run_genome() {
     assert_eq!(sites[2].strand, Strand::Plus);
     assert_eq!(sites[3].seqid, "c2");
     assert_eq!(sites[3].strand, Strand::Minus);
+}
+
+#[test]
+fn unit_wavelet_extract_range_matches_extract_site() {
+    let codes: Vec<u8> = (0..40).map(|i| ((i * 7 + 3) % 5) as u8).collect();
+    let seq = PackedSeq::from_codes(&codes);
+    for mapping in [MappingMode::All, MappingMode::Mk, MappingMode::Ws] {
+        let ext = WaveletExtractor::new(WaveletConfig {
+            scales: vec![4, 5, 6, 16],
+            mapping,
+        })
+        .unwrap();
+        let dim = ext.dim();
+        for strand in [Strand::Plus, Strand::Minus] {
+            for (start, end) in [(0, 39), (5, 25), (0, 1), (38, 39)] {
+                let mut range_buf = vec![0.0; (end - start) * dim];
+                ext.extract_range(&seq, strand, start, end, &mut range_buf);
+                let mut single = vec![0.0; dim];
+                for (i, pos) in (start..end).enumerate() {
+                    ext.extract_site(&seq, pos, strand, &mut single);
+                    for c in 0..dim {
+                        let got = range_buf[i * dim + c];
+                        let exp = single[c];
+                        assert!(
+                            (got - exp).abs() < 1e-11,
+                            "mismatch at pos={pos} c={c} strand={strand:?} map={mapping:?}: got={got} exp={exp}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

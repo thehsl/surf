@@ -34,15 +34,7 @@ fn main() -> ExitCode {
                 .output
                 .unwrap_or_else(|| default_output(&args.fasta, ".surf.model"));
             match pipeline.run_files(&args.fasta, &args.gff, &out_path) {
-                Ok(s) => {
-                    if args.verbose {
-                        eprintln!(
-                            "mode=train contigs={} bp={} plus_donors={} plus_acceptors={} window={} dim={}",
-                            s.contigs, s.total_bp, s.plus_donors, s.plus_acceptors, s.window, s.dim
-                        );
-                    }
-                    ExitCode::SUCCESS
-                }
+                Ok(_) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("error: {err}");
                     ExitCode::FAILURE
@@ -72,23 +64,7 @@ fn main() -> ExitCode {
                 .output
                 .unwrap_or_else(|| default_output(&args.fasta, ".surf.gff3"));
             match pipeline.run_files(&args.fasta, &out_path) {
-                Ok(s) => {
-                    if args.verbose {
-                        let predicted = s.predicted_donors + s.predicted_acceptors;
-                        eprintln!(
-                            "mode=predict contigs={} bp={} scanned_sites={} window={} dim={} predicted={} (donor={}, acceptor={})",
-                            s.contigs,
-                            s.total_bp,
-                            s.scanned_sites,
-                            s.window,
-                            s.dim,
-                            predicted,
-                            s.predicted_donors,
-                            s.predicted_acceptors
-                        );
-                    }
-                    ExitCode::SUCCESS
-                }
+                Ok(_) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("error: {err}");
                     ExitCode::FAILURE

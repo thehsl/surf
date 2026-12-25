@@ -73,7 +73,6 @@ def add_wavelet_args(
         "--scales",
         default=",".join(str(w) for w in default_scales),
     )
-    parser.add_argument("--window-fn", default=wavelet_signal.DEFAULT_WINDOW_FN)
     parser.add_argument(
         "-m", "--mapping", choices=("ortho", "MK", "WS", "RY"), default="ortho"
     )
@@ -82,7 +81,6 @@ def add_wavelet_args(
 def spec_from_args(args: argparse.Namespace) -> wavelet_signal.WaveletSpec:
     spec = wavelet_signal.WaveletSpec(
         scales=wavelet_signal.parse_scales(args.scales),
-        window_fn=args.window_fn,
         mapping=wavelet_signal.normalize_mapping(args.mapping),
     )
     spec.validate()

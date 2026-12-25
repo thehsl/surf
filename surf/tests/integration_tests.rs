@@ -4,7 +4,7 @@ use std::process::Command;
 use surf::annotate::{ModelStore, PlaceholderModelStore, PlaceholderTrainer};
 use surf::mapping::MappingMode;
 use surf::pipeline::{PredictPipeline, TrainPipeline};
-use surf::wavelet::{WaveletConfig, WaveletExtractor, WindowFn};
+use surf::wavelet::{WaveletConfig, WaveletExtractor};
 
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("surf_integ_{}_{}", std::process::id(), name))
@@ -34,7 +34,6 @@ fn integration_train_and_predict_pipelines() {
 
     let extractor = WaveletExtractor::new(WaveletConfig {
         scales: vec![3, 4],
-        window_fn: WindowFn::Boxcar,
         mapping: MappingMode::All,
     })
     .unwrap();
@@ -47,6 +46,7 @@ fn integration_train_and_predict_pipelines() {
 
     assert_eq!(train_summary.contigs, 2);
     assert_eq!(train_summary.total_bp, 32);
+    assert_eq!(train_summary.plus_sites, 30);
     assert_eq!(train_summary.plus_donors, 1);
     assert_eq!(train_summary.plus_acceptors, 1);
     assert_eq!(train_summary.window, 4);
@@ -101,7 +101,6 @@ fn integration_cli_train_and_predict_modes() {
         .arg("3,4")
         .arg("-m")
         .arg("MK")
-        .arg("-v")
         .output()
         .unwrap();
     assert!(
@@ -109,12 +108,7 @@ fn integration_cli_train_and_predict_modes() {
         "stderr={}",
         String::from_utf8_lossy(&train_out.stderr)
     );
-    let train_stderr = String::from_utf8_lossy(&train_out.stderr);
-    assert!(
-        train_stderr
-            .contains("mode=train contigs=1 bp=16 plus_donors=1 plus_acceptors=1 window=4 dim=4"),
-        "unexpected train stderr: {train_stderr}"
-    );
+    assert!(train_out.stderr.is_empty());
 
     let predict_out = Command::new(env!("CARGO_BIN_EXE_surf"))
         .arg(&fasta_path)
@@ -126,7 +120,6 @@ fn integration_cli_train_and_predict_modes() {
         .arg("3,4")
         .arg("-m")
         .arg("MK")
-        .arg("-v")
         .output()
         .unwrap();
     assert!(
@@ -134,13 +127,7 @@ fn integration_cli_train_and_predict_modes() {
         "stderr={}",
         String::from_utf8_lossy(&predict_out.stderr)
     );
-    let predict_stderr = String::from_utf8_lossy(&predict_out.stderr);
-    assert!(
-        predict_stderr.contains(
-            "mode=predict contigs=1 bp=16 scanned_sites=30 window=4 dim=4 predicted=0 (donor=0, acceptor=0)"
-        ),
-        "unexpected predict stderr: {predict_stderr}"
-    );
+    assert!(predict_out.stderr.is_empty());
     assert_eq!(
         std::fs::read_to_string(&out_path).unwrap(),
         "##gff-version 3\n"
