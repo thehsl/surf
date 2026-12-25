@@ -101,7 +101,9 @@ class WaveletSpec:
                 raise ValueError(f"cycle must be >= 0: {m}")
         pairs = self.valid_pairs()
         if not pairs:
-            raise ValueError("no valid (scale, cycle) pair satisfies cycle <= scale // 2")
+            raise ValueError(
+                "no valid (scale, cycle) pair satisfies cycle <= scale // 2"
+            )
         for w, m in pairs:
             cycle_wavelet(w, m)
 

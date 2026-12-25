@@ -113,7 +113,11 @@ struct RawCli {
     )]
     gff: Option<PathBuf>,
 
-    #[arg(long = "model", conflicts_with = "train")]
+    #[arg(
+        long = "model",
+        conflicts_with = "train",
+        required_unless_present("train")
+    )]
     model: Option<PathBuf>,
 
     #[arg(short = 'o', long = "output")]
@@ -128,8 +132,61 @@ struct RawCli {
     #[arg(long = "cycles")]
     cycles: Option<String>,
 
-    #[arg(short = 'm', long = "mapping", default_value = "ortho")]
-    mapping: String,
+    #[arg(short = 'm', long = "mapping")]
+    mapping: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaveletOverrides {
+    pub scales: Option<Vec<usize>>,
+    pub cycles: Option<Vec<usize>>,
+    pub mapping: Option<MappingMode>,
+}
+
+impl WaveletOverrides {
+    pub fn apply_or_default(&self) -> Result<WaveletConfig, String> {
+        let mut cfg = WaveletConfig::default();
+        if let Some(ref s) = self.scales {
+            cfg.scales.clone_from(s);
+        }
+        if let Some(ref c) = self.cycles {
+            cfg.cycles.clone_from(c);
+        }
+        if let Some(m) = self.mapping {
+            cfg.mapping = m;
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn resolve_for_model(
+        &self,
+        model_cfg: Option<&WaveletConfig>,
+    ) -> Result<WaveletConfig, String> {
+        match model_cfg {
+            Some(mc) => {
+                if let Some(ref s) = self.scales
+                    && s != &mc.scales
+                {
+                    return Err("CLI --scales/-w does not match trained model scales".into());
+                }
+                if let Some(ref c) = self.cycles
+                    && c != &mc.cycles
+                {
+                    return Err("CLI --cycles does not match trained model cycles".into());
+                }
+                if let Some(m) = self.mapping
+                    && m != mc.mapping
+                {
+                    return Err("CLI --mapping does not match trained model mapping".into());
+                }
+                let cfg = mc.clone();
+                cfg.validate()?;
+                Ok(cfg)
+            }
+            None => self.apply_or_default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,9 +200,9 @@ pub struct TrainArgs {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PredictArgs {
     pub fasta: PathBuf,
-    pub model: Option<PathBuf>,
+    pub model: PathBuf,
     pub output: Option<PathBuf>,
-    pub wavelet: WaveletConfig,
+    pub overrides: WaveletOverrides,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,22 +227,31 @@ fn parse_usize_list(raw: &str, name: &str) -> Result<Vec<usize>, String> {
 }
 
 fn build_cli_command(raw: RawCli) -> Result<CliCommand, String> {
-    let mut wavelet = WaveletConfig::default();
-    if let Some(scales_raw) = raw.scales {
-        wavelet.scales = parse_usize_list(&scales_raw, "scales")?;
-    } else if let Some(w) = raw.window {
-        wavelet.scales = vec![w];
-    }
-    if let Some(cycles_raw) = raw.cycles {
-        wavelet.cycles = parse_usize_list(&cycles_raw, "cycles")?;
-    }
-    wavelet.mapping = MappingMode::parse(&raw.mapping).ok_or_else(|| {
-        format!(
-            "invalid mapping '{}' (expected ortho, MK, WS, or RY)",
-            raw.mapping
-        )
-    })?;
-    wavelet.validate()?;
+    let scales = if let Some(scales_raw) = raw.scales {
+        Some(parse_usize_list(&scales_raw, "scales")?)
+    } else {
+        raw.window.map(|w| vec![w])
+    };
+    let cycles = match raw.cycles {
+        Some(cycles_raw) => Some(parse_usize_list(&cycles_raw, "cycles")?),
+        None => None,
+    };
+    let mapping = match raw.mapping {
+        Some(ref m_raw) => Some(MappingMode::parse(m_raw).ok_or_else(|| {
+            format!(
+                "invalid mapping '{}' (expected ortho, MK, WS, or RY)",
+                m_raw
+            )
+        })?),
+        None => None,
+    };
+    let overrides = WaveletOverrides {
+        scales,
+        cycles,
+        mapping,
+    };
+    let validated_wavelet = overrides.apply_or_default()?;
+
     if raw.train {
         let gff = raw
             .gff
@@ -194,14 +260,20 @@ fn build_cli_command(raw: RawCli) -> Result<CliCommand, String> {
             fasta: raw.fasta,
             gff,
             output: raw.output,
-            wavelet,
+            wavelet: validated_wavelet,
         }))
     } else {
+        if raw.gff.is_some() {
+            return Err("argument --gff requires --train".into());
+        }
+        let model = raw
+            .model
+            .ok_or_else(|| "argument --model is required for prediction".to_owned())?;
         Ok(CliCommand::Predict(PredictArgs {
             fasta: raw.fasta,
-            model: raw.model,
+            model,
             output: raw.output,
-            wavelet,
+            overrides,
         }))
     }
 }

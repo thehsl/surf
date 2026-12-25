@@ -99,9 +99,15 @@ class TestWaveletSignalUnit(unittest.TestCase):
         self.assertEqual(spec_def.cycles, wavelet_signal.DEFAULT_CYCLES)
         self.assertEqual(spec_def.max_window(), max(wavelet_signal.DEFAULT_SCALES))
         self.assertEqual(spec_def.n_channels(), 3)
+        expected_pairs = sum(
+            1
+            for w in wavelet_signal.DEFAULT_SCALES
+            for m in wavelet_signal.DEFAULT_CYCLES
+            if 0 <= m <= w // 2
+        )
         self.assertEqual(
             spec_def.feature_dim(),
-            len(wavelet_signal.DEFAULT_SCALES) * len(wavelet_signal.DEFAULT_CYCLES) * 6,
+            expected_pairs * 6,
         )
 
         spec_mk = wavelet_signal.WaveletSpec(

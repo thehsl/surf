@@ -4,13 +4,18 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use ndarray::arr2;
 use num_complex::Complex64;
-use surf::annotate::{
-    ModelStore, PlaceholderModel, PlaceholderModelStore, PlaceholderTrainer, SpliceModel,
-    SpliceTrainer, TrainingContig,
-};
+use surf::annotate::{ModelStore, SpliceModel, SpliceTrainer, TrainingContig};
 use surf::gff3::{read_plus_splice_sites, read_plus_splice_sites_from, write_gff3, write_gff3_to};
-use surf::io::{CliCommand, TextReader, TextWriter, default_output, parse_cli_from};
+use surf::glm::{
+    FeatureStandardizer, GlmHead, GlmModel, GlmModelStore, GlmTrainer, MatrixSource,
+    StandardizedSource, binary_cross_entropy, f1_optimal_threshold, fit_head_from_source,
+    fit_head_matrix, sigmoid,
+};
+use surf::io::{
+    CliCommand, TextReader, TextWriter, WaveletOverrides, default_output, parse_cli_from,
+};
 use surf::mapping::{ComplexMapping, MappingMode, ortho_base};
 use surf::pipeline::{PredictPipeline, TrainPipeline};
 use surf::seq::{
@@ -158,6 +163,10 @@ fn unit_mapping_mode_and_ortho_base() {
 
     assert_eq!(MappingMode::Mk.channels(), 1);
     assert_eq!(MappingMode::Ortho.channels(), 3);
+    assert_eq!(MappingMode::Mk.as_str(), "MK");
+    assert_eq!(MappingMode::Ws.as_str(), "WS");
+    assert_eq!(MappingMode::Ry.as_str(), "RY");
+    assert_eq!(MappingMode::Ortho.as_str(), "ortho");
 
     assert_eq!(ortho_base(0), [FRAC_1_SQRT_2, 0.0, 0.5]);
     assert_eq!(ortho_base(1), [0.0, FRAC_1_SQRT_2, -0.5]);
@@ -174,10 +183,11 @@ fn unit_wavelet_config() {
     assert_eq!(def.cycles, DEFAULT_CYCLES.to_vec());
     assert_eq!(def.max_window(), *DEFAULT_SCALES.iter().max().unwrap());
     assert_eq!(def.mapping, MappingMode::Ortho);
-    assert_eq!(
-        def.valid_pairs().len(),
-        DEFAULT_SCALES.len() * DEFAULT_CYCLES.len()
-    );
+    let expected_pairs = DEFAULT_SCALES
+        .iter()
+        .flat_map(|&w| DEFAULT_CYCLES.iter().filter(move |&&m| m <= w / 2))
+        .count();
+    assert_eq!(def.valid_pairs().len(), expected_pairs);
     assert!(def.validate().is_ok());
 
     let mixed = WaveletConfig {
@@ -294,11 +304,10 @@ fn unit_site_features_accessors() {
 
 #[test]
 fn unit_wavelet_extractor_hand_calculated() {
-    let def_ext = WaveletExtractor::new(WaveletConfig::default()).unwrap();
-    assert_eq!(
-        def_ext.dim(),
-        DEFAULT_SCALES.len() * DEFAULT_CYCLES.len() * 6
-    );
+    let def_cfg = WaveletConfig::default();
+    let expected_def_dim = def_cfg.valid_pairs().len() * 6;
+    let def_ext = WaveletExtractor::new(def_cfg).unwrap();
+    assert_eq!(def_ext.dim(), expected_def_dim);
 
     let mk_ext = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
@@ -433,16 +442,136 @@ fn unit_read_plus_splice_sites_from_and_file() {
 }
 
 #[test]
-fn unit_placeholder_trainer_model_and_store() {
-    let ext = WaveletExtractor::new(WaveletConfig {
-        scales: vec![4],
-        cycles: vec![1],
-        mapping: MappingMode::Mk,
-    })
-    .unwrap();
-    let seq = PackedSeq::from_codes(&[0, 1, 2, 3]);
-    let labels = PlusStrandLabels::default();
-    let model = PlaceholderTrainer.train(
+fn unit_math_primitives_hand_calculated() {
+    assert!((sigmoid(0.0) - 0.5).abs() < 1e-12);
+    assert!((sigmoid(3.0_f64.ln()) - 0.75).abs() < 1e-12);
+    assert!((sigmoid(-(3.0_f64.ln())) - 0.25).abs() < 1e-12);
+    assert!((sigmoid(100.0) - 1.0).abs() < 1e-12);
+    assert!(sigmoid(-100.0) >= 0.0 && sigmoid(-100.0) < 1e-12);
+
+    assert!((binary_cross_entropy(0.0, true) - 2.0_f64.ln()).abs() < 1e-12);
+    assert!((binary_cross_entropy(0.0, false) - 2.0_f64.ln()).abs() < 1e-12);
+    assert!((binary_cross_entropy(3.0_f64.ln(), false) - 4.0_f64.ln()).abs() < 1e-12);
+    assert!(binary_cross_entropy(100.0, true).abs() < 1e-12);
+    assert!((binary_cross_entropy(-100.0, true) - 100.0).abs() < 1e-9);
+
+    let probs = [0.9, 0.8, 0.7, 0.4, 0.1];
+    let labels = [true, false, true, false, false];
+    assert!((f1_optimal_threshold(&probs, &labels) - 0.7).abs() < 1e-12);
+
+    let tied_probs = [0.8, 0.8, 0.3];
+    let tied_labels = [true, false, true];
+    assert!((f1_optimal_threshold(&tied_probs, &tied_labels) - 0.3).abs() < 1e-12);
+
+    let no_pos = [0.9, 0.2];
+    let no_pos_labels = [false, false];
+    assert!((f1_optimal_threshold(&no_pos, &no_pos_labels) - 0.5).abs() < 1e-12);
+}
+
+#[test]
+fn unit_feature_standardizer_hand_calculated() {
+    let raw = arr2(&[[-1.0, 5.0, 0.0], [1.0, 5.0, 4.0]]);
+    let std = FeatureStandardizer::from_matrix(raw.view());
+    assert_eq!(std.input_dim(), 3);
+    assert_eq!(std.active_dim(), 2);
+    assert_eq!(std.active_cols(), &[0, 2]);
+    assert!((std.means()[0] - 0.0).abs() < 1e-12);
+    assert!((std.means()[1] - 2.0).abs() < 1e-12);
+    assert!((std.inv_stds()[0] - 1.0).abs() < 1e-12);
+    assert!((std.inv_stds()[1] - 0.5).abs() < 1e-12);
+
+    let z = std.transform_batch(raw.view());
+    assert_eq!(z.dim(), (2, 2));
+    assert!((z[(0, 0)] - (-1.0)).abs() < 1e-12);
+    assert!((z[(0, 1)] - (-1.0)).abs() < 1e-12);
+    assert!((z[(1, 0)] - 1.0).abs() < 1e-12);
+    assert!((z[(1, 1)] - 1.0).abs() < 1e-12);
+
+    assert!(FeatureStandardizer::new(3, vec![0], vec![0.0, 1.0], vec![1.0]).is_err());
+    assert!(FeatureStandardizer::new(3, vec![3], vec![0.0], vec![1.0]).is_err());
+    assert!(FeatureStandardizer::new(3, vec![2, 1], vec![0.0, 0.0], vec![1.0, 1.0]).is_err());
+    assert!(FeatureStandardizer::new(3, vec![0], vec![0.0], vec![0.0]).is_err());
+}
+
+#[test]
+fn unit_glm_head_hand_calculated() {
+    let params = [0.5, 2.0, -1.0];
+    let head = GlmHead::from_params(2, &params, 0.4).unwrap();
+    assert_eq!(head.active_dim(), 2);
+    assert!((head.bias() - 0.5).abs() < 1e-12);
+    assert!((head.threshold() - 0.4).abs() < 1e-12);
+    assert_eq!(head.to_params(), params);
+
+    let z1 = arr2(&[[1.0, 3.0]]);
+    let logits1 = head.logits_batch(z1.view());
+    assert!((logits1[0] - (-0.5)).abs() < 1e-12);
+    let probs1 = head.probs_batch(z1.view());
+    assert!((probs1[0] - sigmoid(-0.5)).abs() < 1e-12);
+
+    let z_batch = arr2(&[[1.2, -0.7], [-0.5, 1.5], [0.3, 0.4]]);
+    let labels = [true, false, true];
+    let eps = 1e-6;
+    let base_params = vec![-0.3, 0.8, -0.4];
+    let (_, grad) = GlmHead::loss_and_grad_batch(2, &base_params, z_batch.view(), &labels);
+    for k in 0..base_params.len() {
+        let mut p_plus = base_params.clone();
+        let mut p_minus = base_params.clone();
+        p_plus[k] += eps;
+        p_minus[k] -= eps;
+        let (l_plus, _) = GlmHead::loss_and_grad_batch(2, &p_plus, z_batch.view(), &labels);
+        let (l_minus, _) = GlmHead::loss_and_grad_batch(2, &p_minus, z_batch.view(), &labels);
+        let num_grad = (l_plus - l_minus) / (2.0 * eps);
+        assert!(
+            (grad[k] - num_grad).abs() < 1e-7,
+            "grad[{k}]={} vs num={num_grad}",
+            grad[k]
+        );
+    }
+
+    assert!(GlmHead::from_params(2, &[0.0, 1.0], 0.5).is_err());
+    assert!(GlmHead::from_params(1, &[0.0, f64::NAN], 0.5).is_err());
+}
+
+#[test]
+fn unit_fit_head_linear_separable_and_degenerate() {
+    let z_lin = arr2(&[[-2.0], [-1.5], [-1.0], [1.0], [1.5], [2.0]]);
+    let y_lin = [false, false, false, true, true, true];
+    let src = MatrixSource::new(z_lin.view(), &y_lin);
+    assert_eq!(src.total_sites(), 6);
+    assert_eq!(src.num_positives(), 3);
+    let head = fit_head_from_source(1, &src, 100);
+    let probs = head.probs_batch(z_lin.view());
+    for (i, &expected) in y_lin.iter().enumerate() {
+        assert_eq!(probs[i] >= head.threshold(), expected);
+    }
+
+    let head_zero = fit_head_matrix(z_lin.view(), &[false; 6], 50);
+    for p in head_zero.probs_batch(z_lin.view()) {
+        assert!(p < head_zero.threshold());
+    }
+    let head_all = fit_head_matrix(z_lin.view(), &[true; 6], 50);
+    for p in head_all.probs_batch(z_lin.view()) {
+        assert!(p >= head_all.threshold());
+    }
+}
+
+#[test]
+fn unit_glm_trainer_model_and_store() {
+    let cfg = WaveletConfig {
+        scales: vec![4, 6],
+        cycles: vec![0, 1, 2],
+        mapping: MappingMode::Ortho,
+    };
+    let ext = WaveletExtractor::new(cfg.clone()).unwrap();
+    let dna = b"CCGCCGGTAAGTTTTTTTTTTTCAGCCGCCG";
+    let codes: Vec<u8> = dna.iter().map(|&b| base_code(b)).collect();
+    let seq = PackedSeq::from_codes(&codes);
+    let labels = PlusStrandLabels {
+        donors: vec![6],
+        acceptors: vec![23],
+    };
+    let trainer = GlmTrainer::with_max_iters(120);
+    let model = trainer.train(
         &[TrainingContig {
             seqid: "chr1",
             seq: &seq,
@@ -450,35 +579,58 @@ fn unit_placeholder_trainer_model_and_store() {
         }],
         &ext,
     );
+    assert_eq!(model.wavelet_config(), Some(&cfg));
+    let plus_sites = model.predict_strand("chr1", &seq, Strand::Plus, &ext);
     assert!(
-        model
-            .predict_strand("chr1", &seq, Strand::Plus, &ext)
-            .is_empty()
+        plus_sites
+            .iter()
+            .any(|s| s.kind == SpliceSiteKind::Donor && s.pos == 6)
     );
     assert!(
-        model
-            .predict_strand("chr1", &seq, Strand::Minus, &ext)
-            .is_empty()
-    );
-    assert!(
-        PlaceholderModel
-            .predict_strand("chr1", &seq, Strand::Plus, &ext)
-            .is_empty()
+        plus_sites
+            .iter()
+            .any(|s| s.kind == SpliceSiteKind::Acceptor && s.pos == 23)
     );
 
-    let model_path = temp_path("placeholder.surf.model");
-    PlaceholderModelStore
-        .save(model.as_ref(), &model_path)
-        .unwrap();
-    let loaded = PlaceholderModelStore.load(&model_path).unwrap();
+    let rc_codes: Vec<u8> = codes.iter().rev().map(|&c| complement_code(c)).collect();
+    let rc_seq = PackedSeq::from_codes(&rc_codes);
+    let minus_sites = model.predict_strand("chr1", &rc_seq, Strand::Minus, &ext);
+    let expected_minus_donor = dna.len() - 2 - 6;
+    let expected_minus_acc = dna.len() - 2 - 23;
     assert!(
-        loaded
-            .predict_strand("chr1", &seq, Strand::Plus, &ext)
-            .is_empty()
+        minus_sites
+            .iter()
+            .any(|s| s.kind == SpliceSiteKind::Donor && s.pos == expected_minus_donor)
     );
-    std::fs::write(&model_path, "corrupt").unwrap();
-    assert!(PlaceholderModelStore.load(&model_path).is_err());
-    let _ = std::fs::remove_file(&model_path);
+    assert!(
+        minus_sites
+            .iter()
+            .any(|s| s.kind == SpliceSiteKind::Acceptor && s.pos == expected_minus_acc)
+    );
+
+    for suffix in ["glm.surf.model", "glm.surf.model.gz"] {
+        let model_path = temp_path(suffix);
+        GlmModelStore.save(model.as_ref(), &model_path).unwrap();
+        let loaded = GlmModelStore.load(&model_path).unwrap();
+        let _ = std::fs::remove_file(&model_path);
+        assert_eq!(loaded.wavelet_config(), Some(&cfg));
+        let loaded_sites = loaded.predict_strand("chr1", &seq, Strand::Plus, &ext);
+        assert_eq!(loaded_sites, plus_sites);
+    }
+
+    let bad_path = temp_path("corrupt.surf.model");
+    std::fs::write(&bad_path, "corrupt\n").unwrap();
+    assert!(GlmModelStore.load(&bad_path).is_err());
+    let _ = std::fs::remove_file(&bad_path);
+    assert!(
+        GlmModelStore
+            .load_from(&mut Cursor::new(&b"surf-glm-v1\nscales=4\n"[..]), "mem")
+            .is_err()
+    );
+
+    let bad_std = FeatureStandardizer::new(2, vec![0], vec![0.0], vec![1.0]).unwrap();
+    let h = GlmHead::from_params(1, &[0.0, 1.0], 0.5).unwrap();
+    assert!(GlmModel::new(cfg, bad_std, h.clone(), h).is_err());
 }
 
 #[test]
@@ -566,6 +718,16 @@ fn unit_parse_cli_from_and_default_output() {
         CliCommand::Predict(_) => panic!("expected train command"),
     }
 
+    let train_def = parse_cli_from(["surf", "--train", "genome.fa", "-g", "truth.gff3"]).unwrap();
+    match train_def {
+        CliCommand::Train(args) => {
+            assert_eq!(args.wavelet.scales, DEFAULT_SCALES.to_vec());
+            assert_eq!(args.wavelet.cycles, DEFAULT_CYCLES.to_vec());
+            assert_eq!(args.wavelet.mapping, MappingMode::Ortho);
+        }
+        CliCommand::Predict(_) => panic!("expected train command"),
+    }
+
     let predict = parse_cli_from([
         "surf",
         "genome.fa",
@@ -579,43 +741,64 @@ fn unit_parse_cli_from_and_default_output() {
     match predict {
         CliCommand::Predict(args) => {
             assert_eq!(args.fasta, PathBuf::from("genome.fa"));
-            assert_eq!(args.model, Some(PathBuf::from("out.model")));
+            assert_eq!(args.model, PathBuf::from("out.model"));
             assert_eq!(args.output, Some(PathBuf::from("out.gff3")));
-            assert_eq!(args.wavelet.scales, vec![8]);
-            assert_eq!(args.wavelet.cycles, DEFAULT_CYCLES.to_vec());
-            assert_eq!(args.wavelet.mapping, MappingMode::Ortho);
+            assert_eq!(args.overrides.scales, Some(vec![8]));
+            assert_eq!(args.overrides.cycles, None);
+            assert_eq!(args.overrides.mapping, None);
         }
         CliCommand::Train(_) => panic!("expected predict command"),
     }
 
-    let predict_default = parse_cli_from(["surf", "genome.fa"]).unwrap();
-    match predict_default {
-        CliCommand::Predict(args) => {
-            assert_eq!(args.fasta, PathBuf::from("genome.fa"));
-            assert_eq!(args.model, None);
-            assert_eq!(args.output, None);
-            assert_eq!(args.wavelet.scales, DEFAULT_SCALES.to_vec());
-            assert_eq!(args.wavelet.cycles, DEFAULT_CYCLES.to_vec());
-            assert_eq!(args.wavelet.mapping, MappingMode::Ortho);
+    let model_cfg = WaveletConfig {
+        scales: vec![4, 8],
+        cycles: vec![0, 1],
+        mapping: MappingMode::Mk,
+    };
+    assert_eq!(
+        WaveletOverrides::default()
+            .resolve_for_model(Some(&model_cfg))
+            .unwrap(),
+        model_cfg
+    );
+    assert!(
+        WaveletOverrides {
+            scales: Some(vec![8]),
+            cycles: None,
+            mapping: None,
         }
-        CliCommand::Train(_) => panic!("expected predict command"),
-    }
+        .resolve_for_model(Some(&model_cfg))
+        .is_err()
+    );
+    assert!(
+        WaveletOverrides {
+            scales: None,
+            cycles: None,
+            mapping: Some(MappingMode::Ortho),
+        }
+        .resolve_for_model(Some(&model_cfg))
+        .is_err()
+    );
 
     assert!(parse_cli_from(["surf"]).is_err());
+    assert!(parse_cli_from(["surf", "genome.fa"]).is_err());
     assert!(parse_cli_from(["surf", "--train", "a.fa"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "-g", "truth.gff3"]).is_err());
     assert!(parse_cli_from(["surf", "--train", "a.fa", "-g", "t.gff3", "--model", "m"]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "--scales", "3,4", "-w", "8"]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "-w", "2"]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "--scales", "2,4"]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "--scales", ""]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "--cycles", ""]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "-w", "4", "--cycles", "3"]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "--window-fn", "hann"]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "-m", "all"]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "-m", "BAD"]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "-v"]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "--unknown"]).is_err());
+    assert!(parse_cli_from(["surf", "--train", "a.fa", "-g", "t.gff3", "--degree", "2"]).is_err());
+    assert!(
+        parse_cli_from(["surf", "a.fa", "--model", "m", "--scales", "3,4", "-w", "8"]).is_err()
+    );
+    assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "-w", "2"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "--scales", "2,4"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "--scales", ""]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "--cycles", ""]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "-w", "4", "--cycles", "3"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "--window-fn", "hann"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "-m", "all"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "-m", "BAD"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "-v"]).is_err());
+    assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "--unknown"]).is_err());
 
     assert_eq!(
         default_output(Path::new("/tmp/test.fasta.gz"), ".surf.gff3"),
@@ -677,6 +860,18 @@ fn unit_train_and_predict_pipelines_run_genome() {
         }
     }
 
+    struct DummyStore;
+
+    impl ModelStore for DummyStore {
+        fn save(&self, _model: &dyn SpliceModel, _path: &Path) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn load(&self, _path: &Path) -> Result<Box<dyn SpliceModel>, String> {
+            Ok(Box::new(StubModel))
+        }
+    }
+
     let extractor = WaveletExtractor::new(WaveletConfig {
         scales: vec![4],
         cycles: vec![1],
@@ -686,7 +881,7 @@ fn unit_train_and_predict_pipelines_run_genome() {
     let trainer = RecordingTrainer {
         seen: Mutex::new(Vec::new()),
     };
-    let store = PlaceholderModelStore;
+    let store = DummyStore;
     let train_pipeline = TrainPipeline::new(&extractor, &trainer, &store);
 
     let mut genome = Genome::new();

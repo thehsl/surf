@@ -1,8 +1,7 @@
 use std::process::ExitCode;
 
-use surf::annotate::{
-    ModelStore, PlaceholderModel, PlaceholderModelStore, PlaceholderTrainer, SpliceModel,
-};
+use surf::annotate::ModelStore;
+use surf::glm::{GlmModelStore, GlmTrainer};
 use surf::io::{CliCommand, default_output, parse_cli};
 use surf::pipeline::{PredictPipeline, TrainPipeline};
 use surf::wavelet::WaveletExtractor;
@@ -18,7 +17,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let store = PlaceholderModelStore;
+    let store = GlmModelStore;
     match cmd {
         CliCommand::Train(args) => {
             let extractor = match WaveletExtractor::new(args.wavelet) {
@@ -28,7 +27,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let trainer = PlaceholderTrainer;
+            let trainer = GlmTrainer::new();
             let pipeline = TrainPipeline::new(&extractor, &trainer, &store);
             let out_path = args
                 .output
@@ -42,22 +41,26 @@ fn main() -> ExitCode {
             }
         }
         CliCommand::Predict(args) => {
-            let extractor = match WaveletExtractor::new(args.wavelet) {
-                Ok(e) => e,
+            let model = match store.load(&args.model) {
+                Ok(m) => m,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let wavelet_cfg = match args.overrides.resolve_for_model(model.wavelet_config()) {
+                Ok(cfg) => cfg,
                 Err(err) => {
                     eprintln!("error: {err}");
                     return ExitCode::from(2);
                 }
             };
-            let model: Box<dyn SpliceModel> = match args.model {
-                Some(ref model_path) => match store.load(model_path) {
-                    Ok(m) => m,
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => Box::new(PlaceholderModel),
+            let extractor = match WaveletExtractor::new(wavelet_cfg) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
             };
             let pipeline = PredictPipeline::new(&extractor, model.as_ref());
             let out_path = args

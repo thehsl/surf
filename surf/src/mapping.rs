@@ -56,6 +56,16 @@ impl MappingMode {
     }
 
     #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mk => "MK",
+            Self::Ws => "WS",
+            Self::Ry => "RY",
+            Self::Ortho => "ortho",
+        }
+    }
+
+    #[inline]
     pub const fn as_complex(self) -> Option<ComplexMapping> {
         match self {
             Self::Mk => Some(ComplexMapping::Mk),

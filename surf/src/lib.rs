@@ -1,5 +1,6 @@
 pub mod annotate;
 pub mod gff3;
+pub mod glm;
 pub mod io;
 pub mod mapping;
 pub mod pipeline;
