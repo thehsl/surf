@@ -254,7 +254,7 @@ def read_splice_sites(
             if not t or t.startswith("#"):
                 continue
             cols = t.split("\t")
-            if len(cols) != 9 or cols[2] != "CDS" or cols[6] not in ("+", "-"):
+            if len(cols) != 9 or cols[2] != "exon" or cols[6] not in ("+", "-"):
                 continue
             cid = name_to_id.get(cols[0])
             if cid is None:
@@ -269,14 +269,14 @@ def read_splice_sites(
                     txs.setdefault((p, strand), (cid, []))[1].append((a, b))
 
     sets: list[set[Site]] = [set(), set(), set(), set()]
-    for (_, strand), (cid, cds) in txs.items():
-        if len(cds) < 2:
+    for (_, strand), (cid, exons) in txs.items():
+        if len(exons) < 2:
             continue
         n = len(genome[names[cid]])
         if n < 2:
             continue
-        cds.sort()
-        for (_, a_end), (b_start, _) in pairwise(cds):
+        exons.sort()
+        for (_, a_end), (b_start, _) in pairwise(exons):
             if b_start < a_end + 3 or b_start - 1 > n:
                 continue
             if strand == 0:

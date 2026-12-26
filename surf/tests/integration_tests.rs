@@ -21,10 +21,10 @@ fn synthetic_dataset() -> (String, String) {
     let fasta = format!(">chr_plus\n{plus_gene}\n>chr_minus\n{minus_gene}\n");
     let gff = concat!(
         "##gff-version 3\n",
-        "chr_plus\tsrc\tCDS\t6\t14\t.\t+\t0\tID=c1;Parent=t1\n",
-        "chr_plus\tsrc\tCDS\t38\t46\t.\t+\t0\tID=c2;Parent=t1\n",
-        "chr_minus\tsrc\tCDS\t6\t14\t.\t-\t0\tID=c3;Parent=t2\n",
-        "chr_minus\tsrc\tCDS\t38\t46\t.\t-\t0\tID=c4;Parent=t2\n",
+        "chr_plus\tsrc\texon\t6\t14\t.\t+\t.\tID=c1;Parent=t1\n",
+        "chr_plus\tsrc\texon\t38\t46\t.\t+\t.\tID=c2;Parent=t1\n",
+        "chr_minus\tsrc\texon\t6\t14\t.\t-\t.\tID=c3;Parent=t2\n",
+        "chr_minus\tsrc\texon\t38\t46\t.\t-\t.\tID=c4;Parent=t2\n",
     )
     .to_owned();
     (fasta, gff)

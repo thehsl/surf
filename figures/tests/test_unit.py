@@ -119,10 +119,10 @@ class TestWaveletSignalUnit(unittest.TestCase):
             gff = root / "a.gff3"
             gff.write_text(
                 "##gff-version 3\n"
-                "c1\tsrc\tCDS\t1\t4\t.\t+\t0\tParent=t1\n"
-                "c1\tsrc\tCDS\t11\t14\t.\t+\t0\tParent=t1\n"
-                "c1\tsrc\tCDS\t2\t5\t.\t-\t0\tParent=t2\n"
-                "c1\tsrc\tCDS\t12\t15\t.\t-\t0\tParent=t2\n",
+                "c1\tsrc\texon\t1\t4\t.\t+\t.\tParent=t1\n"
+                "c1\tsrc\texon\t11\t14\t.\t+\t.\tParent=t1\n"
+                "c1\tsrc\texon\t2\t5\t.\t-\t.\tParent=t2\n"
+                "c1\tsrc\texon\t12\t15\t.\t-\t.\tParent=t2\n",
                 encoding="utf-8",
             )
             pd, pa, md, ma = wavelet_signal.read_splice_sites(gff, ["c1"], genome)
@@ -177,7 +177,9 @@ class TestWaveletSignalUnit(unittest.TestCase):
     def test_mlp_unit(self) -> None:
         z = np.array([-1.0, 0.0, 1.0], dtype=np.float64)
         np.testing.assert_allclose(roc_ss_plots.sigmoid(np.array([0.0])), [0.5])
-        np.testing.assert_allclose(roc_ss_plots.gelu(np.array([0.0])), [0.0], atol=1e-12)
+        np.testing.assert_allclose(
+            roc_ss_plots.gelu(np.array([0.0])), [0.0], atol=1e-12
+        )
         eps = 1e-6
         fd = (roc_ss_plots.gelu(z + eps) - roc_ss_plots.gelu(z - eps)) / (2.0 * eps)
         np.testing.assert_allclose(roc_ss_plots.gelu_grad(z), fd, atol=1e-5)

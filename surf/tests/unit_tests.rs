@@ -68,10 +68,10 @@ fn unit_read_fasta() {
 fn unit_read_gff3() {
     let raw = concat!(
         "##gff-version 3\n",
-        "c1\tsrc\tCDS\t10\t20\t.\t+\t0\tID=a;Parent=t1\n",
-        "c1\tsrc\tCDS\t31\t40\t.\t+\t0\tID=b;Parent=t1\n",
-        "c1\tsrc\tCDS\t10\t20\t.\t-\t0\tID=c;Parent=t2\n",
-        "c1\tsrc\tCDS\t31\t40\t.\t-\t0\tID=d;Parent=t2\n",
+        "c1\tsrc\texon\t10\t20\t.\t+\t.\tID=a;Parent=t1\n",
+        "c1\tsrc\texon\t31\t40\t.\t+\t.\tID=b;Parent=t1\n",
+        "c1\tsrc\texon\t10\t20\t.\t-\t.\tID=c;Parent=t2\n",
+        "c1\tsrc\texon\t31\t40\t.\t-\t.\tID=d;Parent=t2\n",
     );
     let labels = read_splice_sites_from(&mut Cursor::new(raw.as_bytes()), "mem").unwrap();
     let mut exp = HashMap::new();

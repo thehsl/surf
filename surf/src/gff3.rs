@@ -44,7 +44,7 @@ pub fn read_splice_sites_from<R: BufRead + ?Sized>(
         }
         if !t.is_empty() && !t.starts_with('#') {
             let cols: Vec<&str> = t.split('\t').collect();
-            let strand = (cols.len() == 9 && cols[2] == "CDS").then(|| match cols[6] {
+            let strand = (cols.len() == 9 && cols[2] == "exon").then(|| match cols[6] {
                 "+" => Some(Strand::Plus),
                 "-" => Some(Strand::Minus),
                 _ => None,
@@ -69,13 +69,13 @@ pub fn read_splice_sites_from<R: BufRead + ?Sized>(
         line.clear();
     }
     let mut out: HashMap<(String, Strand), SiteLabels> = HashMap::new();
-    for ((_, strand), (seqid, mut cds)) in txs {
-        if cds.len() < 2 {
+    for ((_, strand), (seqid, mut exons)) in txs {
+        if exons.len() < 2 {
             continue;
         }
-        cds.sort_unstable();
+        exons.sort_unstable();
         let entry = out.entry((seqid, strand)).or_default();
-        for w in cds.windows(2) {
+        for w in exons.windows(2) {
             let ((_, a_end), (b_start, _)) = (w[0], w[1]);
             if b_start >= a_end + 3 {
                 let (d, a) = match strand {

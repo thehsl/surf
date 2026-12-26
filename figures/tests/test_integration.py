@@ -42,8 +42,12 @@ def build_synthetic_dataset(root: Path) -> tuple[str, str, str, str, str]:
         e1_e = e1_s + len(ex1) - 1
         e2_s = e1_e + len(intron) + 1
         e2_e = e2_s + len(ex2) - 1
-        gff_lines.append(f"c1\tsrc\tCDS\t{e1_s}\t{e1_e}\t.\t{strand}\t0\tParent=t{idx}")
-        gff_lines.append(f"c1\tsrc\tCDS\t{e2_s}\t{e2_e}\t.\t{strand}\t0\tParent=t{idx}")
+        gff_lines.append(
+            f"c1\tsrc\texon\t{e1_s}\t{e1_e}\t.\t{strand}\t.\tParent=t{idx}"
+        )
+        gff_lines.append(
+            f"c1\tsrc\texon\t{e2_s}\t{e2_e}\t.\t{strand}\t.\tParent=t{idx}"
+        )
         seq_parts.append(block)
         pos += len(block)
     fa.write_text(">c1\n" + "".join(seq_parts) + "\n", encoding="utf-8")
