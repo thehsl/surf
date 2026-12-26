@@ -1,9 +1,9 @@
 pub mod annotate;
 pub mod bed;
 pub mod gff3;
-pub mod glm;
 pub mod io;
 pub mod mapping;
+pub mod mlp;
 pub mod pipeline;
 pub mod seq;
 pub mod site;

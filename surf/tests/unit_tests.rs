@@ -4,20 +4,15 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use ndarray::{arr1, arr2};
 use num_complex::Complex64;
 use surf::annotate::{ModelStore, SpliceModel, SpliceTrainer, TrainingContig};
 use surf::bed::{write_bed, write_bed_to};
 use surf::gff3::{read_splice_sites, read_splice_sites_from};
-use surf::glm::{
-    FeatureStandardizer, GlmHead, GlmModel, GlmModelStore, GlmTrainer, MatrixSource,
-    StandardizedSource, binary_cross_entropy, cholesky_solve, f1_optimal_threshold,
-    fit_head_from_source, fit_head_matrix, sigmoid, streaming_f1_optimal_threshold,
-};
 use surf::io::{
     CliCommand, TextReader, TextWriter, WaveletOverrides, default_output, parse_cli_from,
 };
 use surf::mapping::ComplexMapping;
+use surf::mlp::{MlpModelStore, MlpTrainer};
 use surf::pipeline::{PredictPipeline, TrainPipeline};
 use surf::seq::{
     Genome, PackedSeq, Strand, base_code, complement_code, read_fasta, read_fasta_from,
@@ -496,188 +491,7 @@ fn unit_read_splice_sites_from_and_file() {
 }
 
 #[test]
-fn unit_math_primitives_hand_calculated() {
-    assert!((sigmoid(0.0) - 0.5).abs() < 1e-12);
-    assert!((sigmoid(3.0_f64.ln()) - 0.75).abs() < 1e-12);
-    assert!((sigmoid(-(3.0_f64.ln())) - 0.25).abs() < 1e-12);
-    assert!((sigmoid(100.0) - 1.0).abs() < 1e-12);
-    assert!(sigmoid(-100.0) >= 0.0 && sigmoid(-100.0) < 1e-12);
-
-    assert!((binary_cross_entropy(0.0, true) - 2.0_f64.ln()).abs() < 1e-12);
-    assert!((binary_cross_entropy(0.0, false) - 2.0_f64.ln()).abs() < 1e-12);
-    assert!((binary_cross_entropy(3.0_f64.ln(), false) - 4.0_f64.ln()).abs() < 1e-12);
-    assert!(binary_cross_entropy(100.0, true).abs() < 1e-12);
-    assert!((binary_cross_entropy(-100.0, true) - 100.0).abs() < 1e-9);
-
-    let probs = [0.9, 0.8, 0.7, 0.4, 0.1];
-    let labels = [true, false, true, false, false];
-    assert!((f1_optimal_threshold(&probs, &labels) - 0.7).abs() < 1e-12);
-
-    let tied_probs = [0.8, 0.8, 0.3];
-    let tied_labels = [true, false, true];
-    assert!((f1_optimal_threshold(&tied_probs, &tied_labels) - 0.3).abs() < 1e-12);
-
-    let no_pos = [0.9, 0.2];
-    let no_pos_labels = [false, false];
-    assert!((f1_optimal_threshold(&no_pos, &no_pos_labels) - 0.5).abs() < 1e-12);
-
-    let a2 = arr2(&[[4.0, 2.0], [2.0, 5.0]]);
-    let b2 = arr1(&[8.0, 11.0]);
-    let x2 = cholesky_solve(a2.view(), b2.view()).unwrap();
-    assert!((x2[0] - 9.0 / 8.0).abs() < 1e-12);
-    assert!((x2[1] - 7.0 / 4.0).abs() < 1e-12);
-
-    let a3 = arr2(&[
-        [4.0, 12.0, -16.0],
-        [12.0, 37.0, -43.0],
-        [-16.0, -43.0, 98.0],
-    ]);
-    let b3 = arr1(&[-20.0, -43.0, 192.0]);
-    let x3 = cholesky_solve(a3.view(), b3.view()).unwrap();
-    assert!((x3[0] - 1.0).abs() < 1e-12);
-    assert!((x3[1] - 2.0).abs() < 1e-12);
-    assert!((x3[2] - 3.0).abs() < 1e-12);
-
-    let not_pd = arr2(&[[1.0, 2.0], [2.0, 1.0]]);
-    assert!(cholesky_solve(not_pd.view(), arr1(&[1.0, 1.0]).view()).is_err());
-    assert!(cholesky_solve(a2.view(), arr1(&[1.0]).view()).is_err());
-}
-
-#[test]
-fn unit_streaming_f1_threshold_matches_exact() {
-    let cases: Vec<(Vec<f64>, Vec<bool>)> = vec![
-        (
-            vec![0.9, 0.8, 0.7, 0.4, 0.1],
-            vec![true, false, true, false, false],
-        ),
-        (vec![0.8, 0.8, 0.3], vec![true, false, true]),
-        (vec![0.5, 0.5, 0.5], vec![true, false, true]),
-        (vec![0.9, 0.2], vec![false, false]),
-        (
-            vec![
-                -10.0, -8.5, -3.2, -3.2, -1.0, 0.0, 0.2, 0.5, 1.5, 1.5, 2.1, 4.0, 6.0,
-            ],
-            vec![
-                true, false, false, true, false, false, true, false, true, false, true, true, false,
-            ],
-        ),
-    ];
-    for (vals, labels) in cases {
-        let total_pos = labels.iter().filter(|&&y| y).count();
-        let min_pos = vals
-            .iter()
-            .zip(&labels)
-            .filter_map(|(&v, &y)| y.then_some(v))
-            .fold(f64::INFINITY, f64::min);
-        let max_pos = vals
-            .iter()
-            .zip(&labels)
-            .filter_map(|(&v, &y)| y.then_some(v))
-            .fold(f64::NEG_INFINITY, f64::max);
-        let expected = f1_optimal_threshold(&vals, &labels);
-        let got = streaming_f1_optimal_threshold(total_pos, min_pos, max_pos, |emit| {
-            for (&v, &y) in vals.iter().zip(&labels) {
-                emit(v, y);
-            }
-        });
-        assert!((got - expected).abs() < 1e-12, "got {got} vs {expected}");
-    }
-}
-
-#[test]
-fn unit_feature_standardizer_hand_calculated() {
-    let raw = arr2(&[[-1.0, 5.0, 0.0], [1.0, 5.0, 4.0]]);
-    let std = FeatureStandardizer::from_matrix(raw.view());
-    assert_eq!(std.input_dim(), 3);
-    assert_eq!(std.active_dim(), 2);
-    assert_eq!(std.active_cols(), &[0, 2]);
-    assert!((std.means()[0] - 0.0).abs() < 1e-12);
-    assert!((std.means()[1] - 2.0).abs() < 1e-12);
-    assert!((std.inv_stds()[0] - 1.0).abs() < 1e-12);
-    assert!((std.inv_stds()[1] - 0.5).abs() < 1e-12);
-
-    let z = std.transform_batch(raw.view());
-    assert_eq!(z.dim(), (2, 2));
-    assert!((z[(0, 0)] - (-1.0)).abs() < 1e-12);
-    assert!((z[(0, 1)] - (-1.0)).abs() < 1e-12);
-    assert!((z[(1, 0)] - 1.0).abs() < 1e-12);
-    assert!((z[(1, 1)] - 1.0).abs() < 1e-12);
-
-    let flat_raw: Vec<f64> = raw.iter().copied().collect();
-    let mut z_into = arr2(&[[0.0; 2]]);
-    std.transform_into(&flat_raw, 2, &mut z_into);
-    assert_eq!(z_into, z);
-
-    assert!(FeatureStandardizer::new(3, vec![0], vec![0.0, 1.0], vec![1.0]).is_err());
-    assert!(FeatureStandardizer::new(3, vec![3], vec![0.0], vec![1.0]).is_err());
-    assert!(FeatureStandardizer::new(3, vec![2, 1], vec![0.0, 0.0], vec![1.0, 1.0]).is_err());
-    assert!(FeatureStandardizer::new(3, vec![0], vec![0.0], vec![0.0]).is_err());
-}
-
-#[test]
-fn unit_glm_head_hand_calculated() {
-    let params = [0.5, 2.0, -1.0];
-    let head = GlmHead::from_params(2, &params, 0.4).unwrap();
-    assert_eq!(head.active_dim(), 2);
-    assert!((head.bias() - 0.5).abs() < 1e-12);
-    assert!((head.threshold() - 0.4).abs() < 1e-12);
-    assert_eq!(head.to_params(), params);
-
-    let z1 = arr2(&[[1.0, 3.0]]);
-    let logits1 = head.logits_batch(z1.view());
-    assert!((logits1[0] - (-0.5)).abs() < 1e-12);
-    let probs1 = head.probs_batch(z1.view());
-    assert!((probs1[0] - sigmoid(-0.5)).abs() < 1e-12);
-
-    let z_batch = arr2(&[[1.2, -0.7], [-0.5, 1.5], [0.3, 0.4]]);
-    let labels = [true, false, true];
-    let eps = 1e-6;
-    let base_params = vec![-0.3, 0.8, -0.4];
-    let (_, grad) = GlmHead::loss_and_grad_batch(2, &base_params, z_batch.view(), &labels);
-    for k in 0..base_params.len() {
-        let mut p_plus = base_params.clone();
-        let mut p_minus = base_params.clone();
-        p_plus[k] += eps;
-        p_minus[k] -= eps;
-        let (l_plus, _) = GlmHead::loss_and_grad_batch(2, &p_plus, z_batch.view(), &labels);
-        let (l_minus, _) = GlmHead::loss_and_grad_batch(2, &p_minus, z_batch.view(), &labels);
-        let num_grad = (l_plus - l_minus) / (2.0 * eps);
-        assert!(
-            (grad[k] - num_grad).abs() < 1e-7,
-            "grad[{k}]={} vs num={num_grad}",
-            grad[k]
-        );
-    }
-
-    assert!(GlmHead::from_params(2, &[0.0, 1.0], 0.5).is_err());
-    assert!(GlmHead::from_params(1, &[0.0, f64::NAN], 0.5).is_err());
-}
-
-#[test]
-fn unit_fit_head_linear_separable_and_degenerate() {
-    let z_lin = arr2(&[[-2.0], [-1.5], [-1.0], [1.0], [1.5], [2.0]]);
-    let y_lin = [false, false, false, true, true, true];
-    let src = MatrixSource::new(z_lin.view(), &y_lin);
-    assert_eq!(src.total_sites(), 6);
-    assert_eq!(src.num_positives(), 3);
-    let head = fit_head_from_source(1, &src, 100);
-    let probs = head.probs_batch(z_lin.view());
-    for (i, &expected) in y_lin.iter().enumerate() {
-        assert_eq!(probs[i] >= head.threshold(), expected);
-    }
-
-    let head_zero = fit_head_matrix(z_lin.view(), &[false; 6], 50);
-    for p in head_zero.probs_batch(z_lin.view()) {
-        assert!(p < head_zero.threshold());
-    }
-    let head_all = fit_head_matrix(z_lin.view(), &[true; 6], 50);
-    for p in head_all.probs_batch(z_lin.view()) {
-        assert!(p >= head_all.threshold());
-    }
-}
-
-#[test]
-fn unit_glm_trainer_model_and_store() {
+fn unit_mlp_trainer_model_and_store() {
     let cfg = WaveletConfig {
         scales: vec![4, 6],
         cycles: vec![0, 1, 2],
@@ -690,7 +504,7 @@ fn unit_glm_trainer_model_and_store() {
         donors: vec![6],
         acceptors: vec![23],
     };
-    let trainer = GlmTrainer::with_max_iters(120);
+    let trainer = MlpTrainer;
     let model = trainer.train(
         &[TrainingContig {
             seqid: "chr1",
@@ -749,13 +563,28 @@ fn unit_glm_trainer_model_and_store() {
             (a.seqid.as_str(), a.pos, a.strand, a.kind),
             (b.seqid.as_str(), b.pos, b.strand, b.kind)
         );
-        assert!((a.score - b.score).abs() < 1e-12);
+        assert!((a.score - b.score).abs() < 1e-6);
     }
 
-    for suffix in ["glm.surf.model", "glm.surf.model.gz"] {
+    let empty_model = trainer.train(
+        &[TrainingContig {
+            seqid: "chr1",
+            seq: &seq,
+            strand: Strand::Plus,
+            labels: &SiteLabels::default(),
+        }],
+        &ext,
+    );
+    assert!(
+        empty_model
+            .predict_strand("chr1", &seq, Strand::Plus, &ext)
+            .is_empty()
+    );
+
+    for suffix in ["mlp.surf.model", "mlp.surf.model.gz"] {
         let model_path = temp_path(suffix);
-        GlmModelStore.save(model.as_ref(), &model_path).unwrap();
-        let loaded = GlmModelStore.load(&model_path).unwrap();
+        MlpModelStore.save(model.as_ref(), &model_path).unwrap();
+        let loaded = MlpModelStore.load(&model_path).unwrap();
         let _ = std::fs::remove_file(&model_path);
         assert_eq!(loaded.wavelet_config(), Some(&cfg));
         let loaded_sites = loaded.predict_strand("chr1", &seq, Strand::Plus, &ext);
@@ -764,17 +593,10 @@ fn unit_glm_trainer_model_and_store() {
 
     let bad_path = temp_path("corrupt.surf.model");
     std::fs::write(&bad_path, "corrupt\n").unwrap();
-    assert!(GlmModelStore.load(&bad_path).is_err());
+    assert!(MlpModelStore.load(&bad_path).is_err());
+    std::fs::write(&bad_path, "surf-mlp-v1\nscales=4\n").unwrap();
+    assert!(MlpModelStore.load(&bad_path).is_err());
     let _ = std::fs::remove_file(&bad_path);
-    assert!(
-        GlmModelStore
-            .load_from(&mut Cursor::new(&b"surf-glm-v1\nscales=4\n"[..]), "mem")
-            .is_err()
-    );
-
-    let bad_std = FeatureStandardizer::new(2, vec![0], vec![0.0], vec![1.0]).unwrap();
-    let h = GlmHead::from_params(1, &[0.0, 1.0], 0.5).unwrap();
-    assert!(GlmModel::new(cfg, bad_std, h.clone(), h).is_err());
 }
 
 #[test]

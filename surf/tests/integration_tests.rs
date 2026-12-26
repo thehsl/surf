@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use surf::annotate::ModelStore;
-use surf::glm::{GlmModelStore, GlmTrainer};
+use surf::mlp::{MlpModelStore, MlpTrainer};
 use surf::pipeline::{PredictPipeline, TrainPipeline};
 use surf::seq::{base_code, complement_code};
 use surf::wavelet::{WaveletConfig, WaveletExtractor};
@@ -49,8 +49,8 @@ fn integration_train_and_predict_pipelines() {
         cycles: vec![0, 1, 2],
     })
     .unwrap();
-    let store = GlmModelStore;
-    let trainer = GlmTrainer::new();
+    let store = MlpModelStore;
+    let trainer = MlpTrainer;
     let train_pipeline = TrainPipeline::new(&extractor, &trainer, &store);
     let train_summary = train_pipeline
         .run_files(&fasta_path, &gff_path, &model_path)

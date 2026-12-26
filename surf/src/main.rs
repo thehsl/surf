@@ -1,8 +1,8 @@
 use std::process::ExitCode;
 
 use surf::annotate::ModelStore;
-use surf::glm::{GlmModelStore, GlmTrainer};
 use surf::io::{CliCommand, default_output, parse_cli};
+use surf::mlp::{MlpModelStore, MlpTrainer};
 use surf::pipeline::{PredictPipeline, TrainPipeline};
 use surf::wavelet::{WaveletConfig, WaveletExtractor};
 
@@ -24,13 +24,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let store = GlmModelStore;
+    let store = MlpModelStore;
     match cmd {
         CliCommand::Train(args) => {
             let Ok(extractor) = build_extractor(args.wavelet) else {
                 return ExitCode::from(2);
             };
-            let trainer = GlmTrainer::new();
+            let trainer = MlpTrainer;
             let pipeline = TrainPipeline::new(&extractor, &trainer, &store);
             let out_path = args
                 .output
