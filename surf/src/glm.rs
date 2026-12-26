@@ -1150,7 +1150,7 @@ impl GlmModel {
         acceptor: GlmHead,
     ) -> Result<Self, String> {
         config.validate()?;
-        let expected_dim = config.valid_pairs().len() * 2;
+        let expected_dim = config.valid_pairs().len() * 2 * ComplexMapping::ALL.len();
         if standardizer.input_dim() != expected_dim {
             return Err(format!(
                 "standardizer input_dim {} != wavelet dim {expected_dim}",
@@ -1478,7 +1478,6 @@ impl GlmModelStore {
             MODEL_MAGIC.to_owned(),
             format!("scales={}", join_vals(&model.config.scales)),
             format!("cycles={}", join_vals(&model.config.cycles)),
-            format!("mapping={}", model.config.mapping.as_str()),
             format!("input_dim={}", model.standardizer.input_dim()),
             format!(
                 "active_cols={}",
@@ -1533,8 +1532,6 @@ impl GlmModelStore {
         };
         let scales = parse_csv(get("scales")?, false, "scales", |s| p_usize(s, "scales"))?;
         let cycles = parse_csv(get("cycles")?, false, "cycles", |s| p_usize(s, "cycles"))?;
-        let mapping = ComplexMapping::parse(get("mapping")?)
-            .ok_or_else(|| format!("{label}: invalid mapping"))?;
         let input_dim = p_usize(get("input_dim")?, "input_dim")?;
         let active_cols = parse_csv(get("active_cols")?, true, "active_cols", |s| {
             p_usize(s, "active_cols")
@@ -1556,17 +1553,8 @@ impl GlmModelStore {
         })?;
         let donor = GlmHead::from_params(k, &dp, dt).map_err(|e| format!("{label}: {e}"))?;
         let acceptor = GlmHead::from_params(k, &ap, at).map_err(|e| format!("{label}: {e}"))?;
-        GlmModel::new(
-            WaveletConfig {
-                scales,
-                cycles,
-                mapping,
-            },
-            std,
-            donor,
-            acceptor,
-        )
-        .map_err(|e| format!("{label}: {e}"))
+        GlmModel::new(WaveletConfig { scales, cycles }, std, donor, acceptor)
+            .map_err(|e| format!("{label}: {e}"))
     }
 }
 

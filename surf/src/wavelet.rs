@@ -18,7 +18,6 @@ const CHUNK_SITES: usize = 2048;
 pub struct WaveletConfig {
     pub scales: Vec<usize>,
     pub cycles: Vec<usize>,
-    pub mapping: ComplexMapping,
 }
 
 impl Default for WaveletConfig {
@@ -26,7 +25,6 @@ impl Default for WaveletConfig {
         Self {
             scales: DEFAULT_SCALES.to_vec(),
             cycles: DEFAULT_CYCLES.to_vec(),
-            mapping: ComplexMapping::Ws,
         }
     }
 }
@@ -285,7 +283,7 @@ impl WaveletExtractor {
             cfg,
             max_left_shift,
             max_right_extend,
-            dim: n_pairs * stride,
+            dim: n_pairs * stride * ComplexMapping::ALL.len(),
             carriers,
         })
     }
@@ -295,70 +293,74 @@ impl WaveletExtractor {
         let buf_len = codes.len();
         let buf_len_i = buf_len as isize;
         let dim = self.dim;
+        let map_dim = dim / ComplexMapping::ALL.len();
         let pref = &mut scratch.pref;
         let pref_len = (buf_len + 1) * 2;
 
-        for carrier in &self.carriers {
-            pref.clear();
-            pref.resize(pref_len, 0.0);
-            let mut acc = [0.0f64; 2];
-            let den = carrier.fwd.len();
-            let mut phase = 0usize;
-            for (u, &code) in codes.iter().enumerate() {
-                if code < 4 {
-                    let z = self.cfg.mapping.map_base(code);
-                    if carrier.is_dc {
-                        acc[0] += z.re;
-                        acc[1] += z.im;
-                    } else {
-                        let f = carrier.fwd[phase];
-                        acc[0] += z.re * f[0] - z.im * f[1];
-                        acc[1] += z.re * f[1] + z.im * f[0];
-                    }
-                }
-                let base_off = (u + 1) * 2;
-                pref[base_off] = acc[0];
-                pref[base_off + 1] = acc[1];
-                if !carrier.is_dc {
-                    phase += 1;
-                    if phase == den {
-                        phase = 0;
-                    }
-                }
-            }
-            for kp in &carrier.kernels {
-                let w = kp.w;
-                let w_i = w as isize;
-                let mut local_l = span.local_l0(kp.left_shift);
-                let mut tw_idx = if carrier.is_dc {
-                    0
-                } else {
-                    local_l.rem_euclid(w_i) as usize
-                };
-                for r in 0..span.len {
-                    let a_off = (local_l.clamp(0, buf_len_i) as usize) * 2;
-                    let b_off = ((local_l + w_i).clamp(0, buf_len_i) as usize) * 2;
-                    let tw = if carrier.is_dc {
-                        [kp.inv_sqrt_w, 0.0]
-                    } else {
-                        kp.twiddle[tw_idx]
-                    };
-                    let out_off = r * dim + kp.col_off;
-                    let dr = pref[b_off] - pref[a_off];
-                    let di = pref[b_off + 1] - pref[a_off + 1];
-                    out[out_off] = dr * tw[0] - di * tw[1];
-                    out[out_off + 1] = dr * tw[1] + di * tw[0];
-                    match span.strand {
-                        Strand::Plus => {
-                            local_l += 1;
-                            if !carrier.is_dc {
-                                tw_idx = if tw_idx + 1 == w { 0 } else { tw_idx + 1 };
-                            }
+        for (m_idx, &mapping) in ComplexMapping::ALL.iter().enumerate() {
+            let map_off = m_idx * map_dim;
+            for carrier in &self.carriers {
+                pref.clear();
+                pref.resize(pref_len, 0.0);
+                let mut acc = [0.0f64; 2];
+                let den = carrier.fwd.len();
+                let mut phase = 0usize;
+                for (u, &code) in codes.iter().enumerate() {
+                    if code < 4 {
+                        let z = mapping.map_base(code);
+                        if carrier.is_dc {
+                            acc[0] += z.re;
+                            acc[1] += z.im;
+                        } else {
+                            let f = carrier.fwd[phase];
+                            acc[0] += z.re * f[0] - z.im * f[1];
+                            acc[1] += z.re * f[1] + z.im * f[0];
                         }
-                        Strand::Minus => {
-                            local_l -= 1;
-                            if !carrier.is_dc {
-                                tw_idx = if tw_idx == 0 { w - 1 } else { tw_idx - 1 };
+                    }
+                    let base_off = (u + 1) * 2;
+                    pref[base_off] = acc[0];
+                    pref[base_off + 1] = acc[1];
+                    if !carrier.is_dc {
+                        phase += 1;
+                        if phase == den {
+                            phase = 0;
+                        }
+                    }
+                }
+                for kp in &carrier.kernels {
+                    let w = kp.w;
+                    let w_i = w as isize;
+                    let mut local_l = span.local_l0(kp.left_shift);
+                    let mut tw_idx = if carrier.is_dc {
+                        0
+                    } else {
+                        local_l.rem_euclid(w_i) as usize
+                    };
+                    for r in 0..span.len {
+                        let a_off = (local_l.clamp(0, buf_len_i) as usize) * 2;
+                        let b_off = ((local_l + w_i).clamp(0, buf_len_i) as usize) * 2;
+                        let tw = if carrier.is_dc {
+                            [kp.inv_sqrt_w, 0.0]
+                        } else {
+                            kp.twiddle[tw_idx]
+                        };
+                        let out_off = r * dim + map_off + kp.col_off;
+                        let dr = pref[b_off] - pref[a_off];
+                        let di = pref[b_off + 1] - pref[a_off + 1];
+                        out[out_off] = dr * tw[0] - di * tw[1];
+                        out[out_off + 1] = dr * tw[1] + di * tw[0];
+                        match span.strand {
+                            Strand::Plus => {
+                                local_l += 1;
+                                if !carrier.is_dc {
+                                    tw_idx = if tw_idx + 1 == w { 0 } else { tw_idx + 1 };
+                                }
+                            }
+                            Strand::Minus => {
+                                local_l -= 1;
+                                if !carrier.is_dc {
+                                    tw_idx = if tw_idx == 0 { w - 1 } else { tw_idx - 1 };
+                                }
                             }
                         }
                     }

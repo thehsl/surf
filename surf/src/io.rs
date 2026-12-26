@@ -6,7 +6,6 @@ use std::process::{Child, Command, Stdio};
 
 use clap::Parser;
 
-use crate::mapping::ComplexMapping;
 use crate::wavelet::WaveletConfig;
 
 const IO_BUF: usize = 1 << 20;
@@ -152,16 +151,12 @@ struct RawCli {
 
     #[arg(long = "cycles")]
     cycles: Option<String>,
-
-    #[arg(short = 'm', long = "mapping")]
-    mapping: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WaveletOverrides {
     pub scales: Option<Vec<usize>>,
     pub cycles: Option<Vec<usize>>,
-    pub mapping: Option<ComplexMapping>,
 }
 
 impl WaveletOverrides {
@@ -172,9 +167,6 @@ impl WaveletOverrides {
         }
         if let Some(ref c) = self.cycles {
             cfg.cycles.clone_from(c);
-        }
-        if let Some(m) = self.mapping {
-            cfg.mapping = m;
         }
         cfg.validate()?;
         Ok(cfg)
@@ -195,11 +187,6 @@ impl WaveletOverrides {
                     && c != &mc.cycles
                 {
                     return Err("CLI --cycles does not match trained model cycles".into());
-                }
-                if let Some(m) = self.mapping
-                    && m != mc.mapping
-                {
-                    return Err("CLI --mapping does not match trained model mapping".into());
                 }
                 let cfg = mc.clone();
                 cfg.validate()?;
@@ -257,18 +244,7 @@ fn build_cli_command(raw: RawCli) -> Result<CliCommand, String> {
         Some(cycles_raw) => Some(parse_usize_list(&cycles_raw, "cycles")?),
         None => None,
     };
-    let mapping = match raw.mapping {
-        Some(ref m_raw) => Some(
-            ComplexMapping::parse(m_raw)
-                .ok_or_else(|| format!("invalid mapping '{}' (expected MK, WS, or RY)", m_raw))?,
-        ),
-        None => None,
-    };
-    let overrides = WaveletOverrides {
-        scales,
-        cycles,
-        mapping,
-    };
+    let overrides = WaveletOverrides { scales, cycles };
     let validated_wavelet = overrides.apply_or_default()?;
 
     if raw.train {

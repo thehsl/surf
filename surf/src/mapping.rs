@@ -8,23 +8,7 @@ pub enum ComplexMapping {
 }
 
 impl ComplexMapping {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.to_ascii_uppercase().as_str() {
-            "MK" => Some(Self::Mk),
-            "WS" => Some(Self::Ws),
-            "RY" => Some(Self::Ry),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Mk => "MK",
-            Self::Ws => "WS",
-            Self::Ry => "RY",
-        }
-    }
+    pub const ALL: [Self; 3] = [Self::Mk, Self::Ws, Self::Ry];
 
     #[inline]
     pub const fn map_base(self, code: u8) -> Complex64 {
