@@ -15,6 +15,7 @@ from numpy.typing import NDArray
 
 PathInput: TypeAlias = str | PathLike[str]
 ComplexMapping: TypeAlias = Literal["MK", "WS", "RY"]
+ALL_MAPPINGS: tuple[ComplexMapping, ...] = ("MK", "WS", "RY")
 
 DEFAULT_SCALES: tuple[int, ...] = (3, 4, 5, 6, 16, 64)
 DEFAULT_CYCLES: tuple[int, ...] = (0, 1, 2)
@@ -66,7 +67,6 @@ def cycle_wavelet(w: int, cycles: int = 1) -> NDArray[np.complex128]:
 class WaveletSpec:
     scales: tuple[int, ...] = DEFAULT_SCALES
     cycles: tuple[int, ...] = DEFAULT_CYCLES
-    mapping: ComplexMapping = "WS"
 
     def max_window(self) -> int:
         if not self.scales:
@@ -99,7 +99,7 @@ class WaveletSpec:
 
     def feature_dim(self) -> int:
         self.validate()
-        return len(self.valid_pairs()) * 2
+        return len(self.valid_pairs()) * 2 * len(ALL_MAPPINGS)
 
     def component_layout(
         self,
@@ -109,12 +109,13 @@ class WaveletSpec:
         s_list: list[int] = []
         c_list: list[int] = []
         p_list: list[int] = []
-        for w, _m in self.valid_pairs():
-            si = scale_pos[w]
-            for part in (0, 1):
-                s_list.append(si)
-                c_list.append(0)
-                p_list.append(part)
+        for mi, _mapping in enumerate(ALL_MAPPINGS):
+            for w, _m in self.valid_pairs():
+                si = scale_pos[w]
+                for part in (0, 1):
+                    s_list.append(si)
+                    c_list.append(mi)
+                    p_list.append(part)
         return (
             np.asarray(s_list, dtype=np.int64),
             np.asarray(c_list, dtype=np.int64),
@@ -215,12 +216,13 @@ def wavelet_features(
         return np.empty((0, dim), dtype=np.float32)
     max_w = spec.max_window()
     win = extract_centered_windows(codes, t, max_w)
-    sig = map_table(spec.mapping)[win]
     blocks: list[NDArray[np.float64]] = []
-    for w, m in spec.valid_pairs():
-        off = (max_w - w) // 2
-        coeff = sig[:, off : off + w] @ cycle_wavelet(w, m).conj()
-        blocks.append(np.stack((coeff.real, coeff.imag), axis=-1))
+    for mapping in ALL_MAPPINGS:
+        sig = map_table(mapping)[win]
+        for w, m in spec.valid_pairs():
+            off = (max_w - w) // 2
+            coeff = sig[:, off : off + w] @ cycle_wavelet(w, m).conj()
+            blocks.append(np.stack((coeff.real, coeff.imag), axis=-1))
     return np.hstack(blocks).astype(np.float32)
 
 

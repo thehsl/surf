@@ -78,14 +78,12 @@ def add_wavelet_args(
         "--cycles",
         default=",".join(str(m) for m in default_cycles),
     )
-    parser.add_argument("-m", "--mapping", choices=("MK", "WS", "RY"), default="WS")
 
 
 def spec_from_args(args: argparse.Namespace) -> wavelet_signal.WaveletSpec:
     spec = wavelet_signal.WaveletSpec(
         scales=wavelet_signal.parse_scales(args.scales),
         cycles=wavelet_signal.parse_cycles(args.cycles),
-        mapping=wavelet_signal.normalize_mapping(args.mapping),
     )
     spec.validate()
     return spec

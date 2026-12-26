@@ -98,7 +98,6 @@ class TestWaveletSignalUnit(unittest.TestCase):
         self.assertEqual(spec_def.scales, wavelet_signal.DEFAULT_SCALES)
         self.assertEqual(spec_def.cycles, wavelet_signal.DEFAULT_CYCLES)
         self.assertEqual(spec_def.max_window(), max(wavelet_signal.DEFAULT_SCALES))
-        self.assertEqual(spec_def.mapping, "WS")
         expected_pairs = sum(
             1
             for w in wavelet_signal.DEFAULT_SCALES
@@ -107,17 +106,15 @@ class TestWaveletSignalUnit(unittest.TestCase):
         )
         self.assertEqual(
             spec_def.feature_dim(),
-            expected_pairs * 2,
+            expected_pairs * 2 * len(wavelet_signal.ALL_MAPPINGS),
         )
 
-        spec_mk = wavelet_signal.WaveletSpec(
-            scales=(3, 4), cycles=(0, 1, 2), mapping="MK"
-        )
-        self.assertEqual(spec_mk.max_window(), 4)
+        spec_small = wavelet_signal.WaveletSpec(scales=(3, 4), cycles=(0, 1, 2))
+        self.assertEqual(spec_small.max_window(), 4)
         self.assertEqual(
-            spec_mk.valid_pairs(), ((3, 0), (3, 1), (4, 0), (4, 1), (4, 2))
+            spec_small.valid_pairs(), ((3, 0), (3, 1), (4, 0), (4, 1), (4, 2))
         )
-        self.assertEqual(spec_mk.feature_dim(), 10)
+        self.assertEqual(spec_small.feature_dim(), 30)
 
         with self.assertRaises(ValueError):
             wavelet_signal.WaveletSpec(scales=()).validate()
@@ -144,54 +141,44 @@ class TestWaveletSignalUnit(unittest.TestCase):
     def test_wavelet_features_hand_calculated(self) -> None:
         inv_s2 = 1.0 / math.sqrt(2.0)
         _, acgt = wavelet_signal.encode_dna("ACGT")
-        spec_mk = wavelet_signal.WaveletSpec(
-            scales=(4,),
-            cycles=(1,),
-            mapping="MK",
-        )
-        feat = wavelet_signal.wavelet_features(acgt, [1], spec=spec_mk)
-        self.assertEqual(feat.shape, (1, 2))
+        spec_one = wavelet_signal.WaveletSpec(scales=(4,), cycles=(1,))
+        feat = wavelet_signal.wavelet_features(acgt, [1], spec=spec_one)
+        self.assertEqual(feat.shape, (1, 6))
         np.testing.assert_allclose(
-            feat[0], np.array([-inv_s2, inv_s2], dtype=np.float32), atol=1e-6
+            feat[0, :2], np.array([-inv_s2, inv_s2], dtype=np.float32), atol=1e-6
         )
 
-        spec_multi = wavelet_signal.WaveletSpec(
-            scales=(4,),
-            cycles=(0, 1, 2),
-            mapping="MK",
-        )
+        spec_multi = wavelet_signal.WaveletSpec(scales=(4,), cycles=(0, 1, 2))
         feat_multi = wavelet_signal.wavelet_features(acgt, [1], spec=spec_multi)
-        self.assertEqual(feat_multi.shape, (1, 6))
+        self.assertEqual(feat_multi.shape, (1, 18))
         np.testing.assert_allclose(
-            feat_multi[0],
+            feat_multi[0, :6],
             np.array([0.0, 0.0, -inv_s2, inv_s2, -1.0, 1.0], dtype=np.float32),
             atol=1e-6,
         )
 
         _, aacg = wavelet_signal.encode_dna("AACG")
-        spec_dc = wavelet_signal.WaveletSpec(
-            scales=(4,),
-            cycles=(0,),
-            mapping="MK",
-        )
+        spec_dc = wavelet_signal.WaveletSpec(scales=(4,), cycles=(0,))
         feat_dc = wavelet_signal.wavelet_features(aacg, [1], spec=spec_dc)
         np.testing.assert_allclose(
-            feat_dc[0], np.array([0.5, 0.5], dtype=np.float32), atol=1e-6
+            feat_dc[0, :2], np.array([0.5, 0.5], dtype=np.float32), atol=1e-6
         )
 
         _, agtc = wavelet_signal.encode_dna("AGTC")
-        feat_agtc = wavelet_signal.wavelet_features(agtc, [1], spec=spec_mk)
+        feat_agtc = wavelet_signal.wavelet_features(agtc, [1], spec=spec_one)
         self.assertFalse(np.allclose(feat[0], feat_agtc[0], atol=1e-6))
 
-        empty = wavelet_signal.wavelet_features(acgt, [], spec=spec_mk)
-        self.assertEqual(empty.shape, (0, 2))
+        empty = wavelet_signal.wavelet_features(acgt, [], spec=spec_one)
+        self.assertEqual(empty.shape, (0, 6))
 
     def test_component_layout(self) -> None:
-        spec_m = wavelet_signal.WaveletSpec(scales=(4, 8), cycles=(0, 1), mapping="MK")
+        spec_m = wavelet_signal.WaveletSpec(scales=(4, 8), cycles=(0, 1))
         s_m, c_m, p_m = spec_m.component_layout()
-        np.testing.assert_array_equal(s_m, np.array([0, 0, 0, 0, 1, 1, 1, 1]))
-        np.testing.assert_array_equal(c_m, np.array([0, 0, 0, 0, 0, 0, 0, 0]))
-        np.testing.assert_array_equal(p_m, np.array([0, 1, 0, 1, 0, 1, 0, 1]))
+        np.testing.assert_array_equal(s_m, np.tile([0, 0, 0, 0, 1, 1, 1, 1], 3))
+        np.testing.assert_array_equal(
+            c_m, np.repeat(np.array([0, 1, 2], dtype=np.int64), 8)
+        )
+        np.testing.assert_array_equal(p_m, np.tile([0, 1], 12))
 
     def test_open_text_and_read_fasta(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -279,7 +266,7 @@ class TestWaveletSignalUnit(unittest.TestCase):
                 "c1\tsrc\tCDS\t29\t32\t.\t-\t0\tParent=t2\n",
                 encoding="utf-8",
             )
-            spec = wavelet_signal.WaveletSpec(scales=(4, 8), mapping="MK")
+            spec = wavelet_signal.WaveletSpec(scales=(4, 8))
             genome = wavelet_signal.read_fasta(fa)
             x, y = wavelet_signal.extract_site_requests(
                 ["c1"], genome, [(0, 0, 4, 1)], spec
@@ -306,30 +293,28 @@ class TestWaveletSignalUnit(unittest.TestCase):
     def test_plot_helpers_unit(self) -> None:
         parser = argparse.ArgumentParser()
         _plot.add_wavelet_args(parser, default_scales=(4, 8, 16))
-        ns = parser.parse_args(["--scales", "8,16", "--cycles", "0,1", "-m", "MK"])
+        ns = parser.parse_args(["--scales", "8,16", "--cycles", "0,1"])
         spec = _plot.spec_from_args(ns)
         self.assertEqual(spec.scales, (8, 16))
         self.assertEqual(spec.cycles, (0, 1))
-        self.assertEqual(spec.mapping, "MK")
 
         ns_default = parser.parse_args([])
         spec_default = _plot.spec_from_args(ns_default)
         self.assertEqual(spec_default.scales, (4, 8, 16))
         self.assertEqual(spec_default.cycles, wavelet_signal.DEFAULT_CYCLES)
-        self.assertEqual(spec_default.mapping, "WS")
 
         labels = lda_ss_loadings_plots.format_scale_labels((4, 8, 16))
         self.assertEqual(labels, ["4", "8", "16"])
 
         groups = ablation_ss_plots.ablation_column_groups(
-            wavelet_signal.WaveletSpec(scales=(4, 8), cycles=(1,), mapping="MK")
+            wavelet_signal.WaveletSpec(scales=(4, 8), cycles=(1,))
         )
         self.assertEqual(
             groups,
             (
-                ("-Re", [1, 3]),
-                ("-Im", [0, 2]),
-                ("+", [0, 1, 2, 3]),
+                ("-Re", [1, 3, 5, 7, 9, 11]),
+                ("-Im", [0, 2, 4, 6, 8, 10]),
+                ("+", list(range(12))),
             ),
         )
 
