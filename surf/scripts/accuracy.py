@@ -19,6 +19,8 @@ SiteKey = tuple[str, str, str, int, int]
 SPLICE_FEATURE_TO_KIND: dict[str, str] = {
     "five_prime_cis_splice_site": "donor",
     "three_prime_cis_splice_site": "acceptor",
+    "donor": "donor",
+    "acceptor": "acceptor",
 }
 
 CANONICAL_DINUCS: dict[tuple[str, str], str] = {
@@ -122,6 +124,27 @@ def parse_splice_sites(
             if not line or line.startswith("#"):
                 continue
             fields = line.split("\t")
+            if len(fields) == 6:
+                seqid, start_s, end_s, name, score_s, strand = fields
+                if strand not in ("+", "-"):
+                    continue
+                kind = SPLICE_FEATURE_TO_KIND.get(name)
+                if kind is None:
+                    continue
+                try:
+                    bed_start, bed_end = int(start_s), int(end_s)
+                except ValueError:
+                    continue
+                if bed_start < 0 or bed_start >= bed_end:
+                    continue
+                key = (seqid, strand, kind, bed_start + 1, bed_end)
+                score = parse_score(score_s)
+                prev = sites.get(key)
+                if key not in sites or (
+                    score is not None and (prev is None or score > prev)
+                ):
+                    sites[key] = score
+                continue
             if len(fields) != 9:
                 continue
             seqid, _, feature, start_s, end_s, score_s, strand, _, attrs_text = fields

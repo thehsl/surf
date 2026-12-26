@@ -7,12 +7,14 @@ trap 'rm -rf "$TMPDIR"' EXIT
 
 BIN="$ROOT/surf/target/release/surf"
 MODEL="$TMPDIR/at.chr5.surf.model"
-PRED="$TMPDIR/rice.chr5.pred.gff3"
+PRED="$TMPDIR/rice.chr5.pred.bed"
 
 cargo build --release --manifest-path "$ROOT/surf/Cargo.toml"
 
 "$BIN" \
-  --train "$ROOT/data/truth.arabidopsis.chr5.fasta" \
+  --train \
+  --receive 3 \
+  "$ROOT/data/truth.arabidopsis.chr5.fasta" \
   -g "$ROOT/data/truth.arabidopsis.chr5.gff3" \
   -o "$MODEL"
 

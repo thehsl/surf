@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::annotate::{ModelStore, SpliceModel, SpliceTrainer, TrainingContig};
-use crate::gff3::{read_splice_sites, write_gff3};
+use crate::bed::write_bed;
+use crate::gff3::read_splice_sites;
 use crate::seq::{Genome, PackedSeq, Strand, read_fasta};
 use crate::site::{PredictedSpliceSite, SiteLabels, SpliceSiteKind, num_site_positions};
 use crate::wavelet::FeatureExtractor;
@@ -155,10 +156,10 @@ impl<'a> PredictPipeline<'a> {
         (sites, summary)
     }
 
-    pub fn run_files(&self, fasta: &Path, out_gff3: &Path) -> Result<PredictSummary, String> {
+    pub fn run_files(&self, fasta: &Path, out_bed: &Path) -> Result<PredictSummary, String> {
         let genome = read_fasta(fasta)?;
         let (sites, summary) = self.run_genome(&genome);
-        write_gff3(out_gff3, "surf", &sites)?;
+        write_bed(out_bed, &sites)?;
         Ok(summary)
     }
 }

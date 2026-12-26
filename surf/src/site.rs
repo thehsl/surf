@@ -8,10 +8,10 @@ pub enum SpliceSiteKind {
 
 impl SpliceSiteKind {
     #[inline]
-    pub const fn as_gff3_type(self) -> &'static str {
+    pub const fn as_bed_name(self) -> &'static str {
         match self {
-            Self::Donor => "five_prime_cis_splice_site",
-            Self::Acceptor => "three_prime_cis_splice_site",
+            Self::Donor => "donor",
+            Self::Acceptor => "acceptor",
         }
     }
 }

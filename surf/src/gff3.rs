@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::path::Path;
 
-use crate::io::{TextReader, TextWriter};
+use crate::io::TextReader;
 use crate::seq::Strand;
-use crate::site::{PredictedSpliceSite, SiteLabels};
+use crate::site::SiteLabels;
 
 fn parse_parent_ids(attrs: &str) -> Vec<&str> {
     for item in attrs.split(';') {
@@ -107,40 +107,4 @@ pub fn read_splice_sites_from<R: BufRead + ?Sized>(
 
 pub fn read_splice_sites(path: &Path) -> Result<HashMap<(String, Strand), SiteLabels>, String> {
     TextReader::with_reader(path, |r, label| read_splice_sites_from(r, label))
-}
-
-pub fn write_gff3_to<W: Write + ?Sized>(
-    writer: &mut W,
-    source: &str,
-    sites: &[PredictedSpliceSite],
-    label: &str,
-) -> Result<(), String> {
-    writeln!(writer, "##gff-version 3").map_err(|e| format!("{label}: {e}"))?;
-    for (idx, site) in sites.iter().enumerate() {
-        let start = site.pos + 1;
-        let end = site.pos + 2;
-        let feature = site.kind.as_gff3_type();
-        let st = site.strand.as_str();
-        let score = if site.score.is_finite() {
-            format!("{:.6}", site.score)
-        } else {
-            ".".to_owned()
-        };
-        writeln!(
-            writer,
-            "{}\t{source}\t{feature}\t{start}\t{end}\t{score}\t{st}\t.\tID=ss{}",
-            site.seqid,
-            idx + 1
-        )
-        .map_err(|e| format!("{label}: {e}"))?;
-    }
-    Ok(())
-}
-
-pub fn write_gff3(
-    out_path: &Path,
-    source: &str,
-    sites: &[PredictedSpliceSite],
-) -> Result<(), String> {
-    TextWriter::with_writer(out_path, |w, label| write_gff3_to(w, source, sites, label))
 }

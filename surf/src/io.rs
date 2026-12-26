@@ -155,6 +155,9 @@ struct RawCli {
 
     #[arg(short = 'm', long = "mapping")]
     mapping: Option<String>,
+
+    #[arg(long = "receive")]
+    receive: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -162,6 +165,7 @@ pub struct WaveletOverrides {
     pub scales: Option<Vec<usize>>,
     pub cycles: Option<Vec<usize>>,
     pub mapping: Option<ComplexMapping>,
+    pub receive: Option<usize>,
 }
 
 impl WaveletOverrides {
@@ -175,6 +179,9 @@ impl WaveletOverrides {
         }
         if let Some(m) = self.mapping {
             cfg.mapping = m;
+        }
+        if let Some(r) = self.receive {
+            cfg.receive = r;
         }
         cfg.validate()?;
         Ok(cfg)
@@ -200,6 +207,11 @@ impl WaveletOverrides {
                     && m != mc.mapping
                 {
                     return Err("CLI --mapping does not match trained model mapping".into());
+                }
+                if let Some(r) = self.receive
+                    && r != mc.receive
+                {
+                    return Err("CLI --receive does not match trained model receive".into());
                 }
                 let cfg = mc.clone();
                 cfg.validate()?;
@@ -268,6 +280,7 @@ fn build_cli_command(raw: RawCli) -> Result<CliCommand, String> {
         scales,
         cycles,
         mapping,
+        receive: raw.receive,
     };
     let validated_wavelet = overrides.apply_or_default()?;
 

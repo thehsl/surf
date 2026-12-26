@@ -64,7 +64,7 @@ fn main() -> ExitCode {
             let pipeline = PredictPipeline::new(&extractor, model.as_ref());
             let out_path = args
                 .output
-                .unwrap_or_else(|| default_output(&args.fasta, ".surf.gff3"));
+                .unwrap_or_else(|| default_output(&args.fasta, ".surf.bed"));
             match pipeline.run_files(&args.fasta, &out_path) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(err) => {

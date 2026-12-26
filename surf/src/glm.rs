@@ -11,7 +11,7 @@ use crate::io::{TextReader, TextWriter};
 use crate::mapping::ComplexMapping;
 use crate::seq::{PackedSeq, Strand};
 use crate::site::{PredictedSpliceSite, SpliceSiteKind, num_site_positions};
-use crate::wavelet::{FeatureExtractor, WaveletConfig};
+use crate::wavelet::{DEFAULT_RECEIVE, FeatureExtractor, WaveletConfig};
 
 const MODEL_MAGIC: &str = "surf-glm-v1";
 const CHUNK_SITES: usize = 2048;
@@ -1150,7 +1150,7 @@ impl GlmModel {
         acceptor: GlmHead,
     ) -> Result<Self, String> {
         config.validate()?;
-        let expected_dim = config.valid_pairs().len() * 2;
+        let expected_dim = config.dim();
         if standardizer.input_dim() != expected_dim {
             return Err(format!(
                 "standardizer input_dim {} != wavelet dim {expected_dim}",
@@ -1479,6 +1479,7 @@ impl GlmModelStore {
             format!("scales={}", join_vals(&model.config.scales)),
             format!("cycles={}", join_vals(&model.config.cycles)),
             format!("mapping={}", model.config.mapping.as_str()),
+            format!("receive={}", model.config.receive),
             format!("input_dim={}", model.standardizer.input_dim()),
             format!(
                 "active_cols={}",
@@ -1535,6 +1536,10 @@ impl GlmModelStore {
         let cycles = parse_csv(get("cycles")?, false, "cycles", |s| p_usize(s, "cycles"))?;
         let mapping = ComplexMapping::parse(get("mapping")?)
             .ok_or_else(|| format!("{label}: invalid mapping"))?;
+        let receive = match kv.get("receive") {
+            Some(v) => p_usize(v, "receive")?,
+            None => DEFAULT_RECEIVE,
+        };
         let input_dim = p_usize(get("input_dim")?, "input_dim")?;
         let active_cols = parse_csv(get("active_cols")?, true, "active_cols", |s| {
             p_usize(s, "active_cols")
@@ -1561,6 +1566,7 @@ impl GlmModelStore {
                 scales,
                 cycles,
                 mapping,
+                receive,
             },
             std,
             donor,

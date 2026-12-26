@@ -1,0 +1,41 @@
+Splice Site Prediction Benchmark on Unseen Non-Mammalian Species
+Protocol: Canonical transcript spans (SpliceAI 1 / Pangolin: threshold=0.5; SMsplice: 5-fold CV no-SRE / pretrained)
+Evaluated models: SpliceAI 1, Pangolin (max-tissue, mean-tissue), SMsplice
+Not evaluated: SpliceAI 2 (HF gated repo, no HF_TOKEN), AlphaGenome 1 & 2 (no ALPHAGENOME_API_KEY), Evo 2 (excluded)
+
+species	genes	model	metric	f1	precision	recall	tp	fp	fn	5ss_recall	3ss_recall
+arabidopsis.chr5	8456	SpliceAI 1	all-ss	0.662692	0.829485	0.551746	32009	6580	26005	NA	NA
+arabidopsis.chr5	8456	SpliceAI 1	5ss	0.681262	0.861929	0.563209	16337	2617	12670	NA	NA
+arabidopsis.chr5	8456	SpliceAI 1	3ss	0.644381	0.798167	0.540283	15672	3963	13335	NA	NA
+arabidopsis.chr5	8456	Pangolin (max-tissue)	all-ss	0.684156	0.826334	0.583721	33864	7117	24150	0.590651	0.576792
+arabidopsis.chr5	8456	Pangolin (mean-tissue)	all-ss	0.653229	0.857303	0.527631	30610	5095	27404	0.531182	0.524080
+arabidopsis.chr5	8456	SMsplice (5-fold CV, no-SRE)	all-ss	0.647205	0.678905	0.618334	35872	16966	22142	NA	NA
+arabidopsis.chr5	8456	SMsplice (5-fold CV, no-SRE)	5ss	0.660737	0.693100	0.631261	18311	8108	10696	NA	NA
+arabidopsis.chr5	8456	SMsplice (5-fold CV, no-SRE)	3ss	0.633674	0.664711	0.605406	17561	8858	11446	NA	NA
+arabidopsis.chr5	8456	SMsplice (pretrained)	all-ss	0.832514	0.798490	0.869566	50447	12731	7567	NA	NA
+arabidopsis.chr5	8456	SMsplice (pretrained)	5ss	0.844841	0.810314	0.882442	25597	5992	3410	NA	NA
+arabidopsis.chr5	8456	SMsplice (pretrained)	3ss	0.820186	0.786666	0.856690	24850	6739	4157	NA	NA
+rice.chr5	4599	SpliceAI 1	all-ss	0.564028	0.790715	0.438357	12978	3435	16628	NA	NA
+rice.chr5	4599	SpliceAI 1	5ss	0.578968	0.809663	0.450584	6670	1568	8133	NA	NA
+rice.chr5	4599	SpliceAI 1	3ss	0.549047	0.771621	0.426130	6308	1867	8495	NA	NA
+rice.chr5	4599	Pangolin (max-tissue)	all-ss	0.593088	0.775173	0.480274	14219	4124	15387	0.497602	0.462947
+rice.chr5	4599	Pangolin (mean-tissue)	all-ss	0.565348	0.809647	0.434304	12858	3023	16748	0.448490	0.420118
+rice.chr5	4599	SMsplice (5-fold CV, no-SRE)	all-ss	0.401633	0.532961	0.322232	9540	8360	20066	NA	NA
+rice.chr5	4599	SMsplice (5-fold CV, no-SRE)	5ss	0.413169	0.548268	0.331487	4907	4043	9896	NA	NA
+rice.chr5	4599	SMsplice (5-fold CV, no-SRE)	3ss	0.390098	0.517654	0.312977	4633	4317	10170	NA	NA
+tomato.chr5	2735	SpliceAI 1	all-ss	0.578551	0.766324	0.464688	9330	2845	10748	NA	NA
+tomato.chr5	2735	SpliceAI 1	5ss	0.588553	0.798328	0.466082	4679	1182	5360	NA	NA
+tomato.chr5	2735	SpliceAI 1	3ss	0.568825	0.736617	0.463293	4651	1663	5388	NA	NA
+tomato.chr5	2735	Pangolin (max-tissue)	all-ss	0.610898	0.738955	0.520669	10454	3693	9624	0.523259	0.518079
+tomato.chr5	2735	Pangolin (mean-tissue)	all-ss	0.580732	0.780609	0.462347	9283	2609	10795	0.458313	0.466381
+tomato.chr5	2735	SMsplice (5-fold CV, no-SRE)	all-ss	0.399520	0.523053	0.323190	6489	5917	13589	NA	NA
+tomato.chr5	2735	SMsplice (5-fold CV, no-SRE)	5ss	0.402290	0.526681	0.325431	3267	2936	6772	NA	NA
+tomato.chr5	2735	SMsplice (5-fold CV, no-SRE)	3ss	0.396749	0.519426	0.320948	3222	2981	6817	NA	NA
+elegans.chrI	4693	SpliceAI 1	all-ss	0.529622	0.858407	0.382947	21540	3553	34708	NA	NA
+elegans.chrI	4693	SpliceAI 1	5ss	0.544642	0.901429	0.390201	10974	1200	17150	NA	NA
+elegans.chrI	4693	SpliceAI 1	3ss	0.514875	0.817865	0.375693	10566	2353	17558	NA	NA
+elegans.chrI	4693	Pangolin (max-tissue)	all-ss	0.635725	0.876515	0.498720	28052	3952	28196	0.500924	0.496515
+elegans.chrI	4693	Pangolin (mean-tissue)	all-ss	0.594693	0.893375	0.445687	25069	2992	31179	0.449403	0.441971
+elegans.chrI	4693	SMsplice (5-fold CV, no-SRE)	all-ss	0.781347	0.826159	0.741146	41688	8772	14560	NA	NA
+elegans.chrI	4693	SMsplice (5-fold CV, no-SRE)	5ss	0.771189	0.815418	0.731510	20573	4657	7551	NA	NA
+elegans.chrI	4693	SMsplice (5-fold CV, no-SRE)	3ss	0.791506	0.836901	0.750782	21115	4115	7009	NA	NA

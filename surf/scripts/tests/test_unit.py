@@ -95,6 +95,25 @@ class TestAccuracyUnit(unittest.TestCase):
             self.assertEqual(meta_pc["acceptors"], 1)
             self.assertNotIn(("c1", "-", "donor", 59, 60), sites_pc)
 
+    def test_parse_splice_sites_bed6(self) -> None:
+        bed_text = (
+            "c1\t10\t12\tdonor\t0.400000\t+\n"
+            "c1\t10\t12\tdonor\t0.900000\t+\n"
+            "c1\t18\t20\tacceptor\t0.800000\t+\n"
+            "c1\t50\t52\tacceptor\t0.700000\t-\n"
+            "c1\t58\t60\tdonor\t.\t-\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sites.bed"
+            path.write_text(bed_text, encoding="utf-8")
+            sites, meta = accuracy.parse_splice_sites(path, protein_coding_only=True)
+            self.assertEqual(meta["donors"], 2)
+            self.assertEqual(meta["acceptors"], 2)
+            self.assertEqual(sites[("c1", "+", "donor", 11, 12)], 0.9)
+            self.assertEqual(sites[("c1", "+", "acceptor", 19, 20)], 0.8)
+            self.assertEqual(sites[("c1", "-", "acceptor", 51, 52)], 0.7)
+            self.assertIsNone(sites[("c1", "-", "donor", 59, 60)])
+
     def test_read_fasta_seqs_and_is_canonical_site(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fa_gz = Path(tmp) / "tiny.fa.gz"

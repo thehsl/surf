@@ -1,4 +1,5 @@
 pub mod annotate;
+pub mod bed;
 pub mod gff3;
 pub mod glm;
 pub mod io;
