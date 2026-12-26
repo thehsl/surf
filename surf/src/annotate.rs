@@ -1,8 +1,9 @@
 use std::any::Any;
 use std::path::Path;
 
+use crate::bed::PredictedSpliceSite;
+use crate::gff3::SiteLabels;
 use crate::seq::{PackedSeq, Strand};
-use crate::site::{PredictedSpliceSite, SiteLabels};
 use crate::wavelet::{FeatureExtractor, WaveletConfig};
 
 pub struct TrainingContig<'a> {
@@ -13,10 +14,7 @@ pub struct TrainingContig<'a> {
 }
 
 pub trait SpliceModel: Any + Sync {
-    fn wavelet_config(&self) -> Option<&WaveletConfig> {
-        None
-    }
-
+    fn wavelet_config(&self) -> Option<&WaveletConfig>;
     fn predict_strand(
         &self,
         seqid: &str,

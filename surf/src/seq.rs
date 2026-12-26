@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::Path;
 
-use crate::io::TextReader;
+use crate::io::with_reader;
 
 pub type Genome = HashMap<String, PackedSeq>;
 
@@ -24,20 +24,15 @@ pub fn complement_code(code: u8) -> u8 {
     COMP[usize::from(code.min(4))]
 }
 
+#[inline]
+pub const fn num_site_positions(seq_len: usize) -> usize {
+    seq_len.saturating_sub(1)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Strand {
     Plus = 0,
     Minus = 1,
-}
-
-impl Strand {
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Plus => "+",
-            Self::Minus => "-",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -79,20 +74,9 @@ impl PackedSeq {
         self.len == 0
     }
 
-    #[inline]
-    pub fn get(&self, idx: usize) -> u8 {
-        let b = self.data[idx >> 1];
-        if idx.is_multiple_of(2) {
-            b & 0x0f
-        } else {
-            b >> 4
-        }
-    }
-
     pub fn unpack_range(&self, start: usize, end: usize, dst: &mut Vec<u8>) {
         dst.clear();
-        let lo = start.min(self.len);
-        let hi = end.min(self.len);
+        let (lo, hi) = (start.min(self.len), end.min(self.len));
         if lo >= hi {
             return;
         }
@@ -103,23 +87,18 @@ impl PackedSeq {
             idx += 1;
         }
         let pair_end = hi & !1;
-        let mut byte_idx = idx >> 1;
-        let end_byte = pair_end >> 1;
-        while byte_idx < end_byte {
-            let b = self.data[byte_idx];
+        for b in &self.data[(idx >> 1)..(pair_end >> 1)] {
             dst.push(b & 0x0f);
             dst.push(b >> 4);
-            byte_idx += 1;
         }
         if pair_end < hi {
-            dst.push(self.data[byte_idx] & 0x0f);
+            dst.push(self.data[pair_end >> 1] & 0x0f);
         }
     }
 
     pub fn unpack_revcomp_range(&self, start: usize, end: usize, dst: &mut Vec<u8>) {
         dst.clear();
-        let lo = start.min(self.len);
-        let hi = end.min(self.len);
+        let (lo, hi) = (start.min(self.len), end.min(self.len));
         if lo >= hi {
             return;
         }
@@ -130,11 +109,7 @@ impl PackedSeq {
             dst.push(complement_code(self.data[idx >> 1] & 0x0f));
         }
         let pair_lo = (lo + 1) & !1;
-        let mut byte_idx = idx >> 1;
-        let lo_byte = pair_lo >> 1;
-        while byte_idx > lo_byte {
-            byte_idx -= 1;
-            let b = self.data[byte_idx];
+        for &b in self.data[(pair_lo >> 1)..(idx >> 1)].iter().rev() {
             dst.push(complement_code(b >> 4));
             dst.push(complement_code(b & 0x0f));
         }
@@ -142,48 +117,20 @@ impl PackedSeq {
             dst.push(complement_code(self.data[lo >> 1] >> 4));
         }
     }
-
-    #[inline]
-    pub fn site_window_code(
-        &self,
-        site_pos: usize,
-        center: usize,
-        win_idx: usize,
-        strand: Strand,
-    ) -> u8 {
-        let rel = win_idx as isize - center as isize;
-        let idx = match strand {
-            Strand::Plus => site_pos as isize + rel,
-            Strand::Minus => site_pos as isize + 1 - rel,
-        };
-        if idx < 0 || (idx as usize) >= self.len {
-            return 4;
-        }
-        let code = self.get(idx as usize);
-        match strand {
-            Strand::Plus => code,
-            Strand::Minus => complement_code(code),
-        }
-    }
-
-    pub fn shrink_to_fit(&mut self) {
-        self.data.shrink_to_fit();
-    }
 }
 
 pub fn read_fasta_from<R: BufRead + ?Sized>(
     reader: &mut R,
     source: &str,
 ) -> Result<Genome, String> {
-    let (mut seqs, mut current_id, mut bases) =
-        (Genome::new(), None::<String>, PackedSeq::default());
-    let flush = |name: &mut Option<String>, seq_bases: &mut PackedSeq, map: &mut Genome| {
-        let seqid = name.take().unwrap();
-        if seq_bases.is_empty() {
-            return Err(format!("{source}: empty FASTA record '{seqid}'"));
+    let (mut seqs, mut cur, mut bases) = (Genome::new(), None::<String>, PackedSeq::default());
+    let flush = |name: &mut Option<String>, b: &mut PackedSeq, m: &mut Genome| {
+        let id = name.take().unwrap();
+        if b.is_empty() {
+            return Err(format!("{source}: empty FASTA record '{id}'"));
         }
-        seq_bases.shrink_to_fit();
-        map.insert(seqid, std::mem::take(seq_bases));
+        b.data.shrink_to_fit();
+        m.insert(id, std::mem::take(b));
         Ok(())
     };
     let (mut line, mut line_no) = (String::new(), 0usize);
@@ -193,32 +140,32 @@ pub fn read_fasta_from<R: BufRead + ?Sized>(
         > 0
     {
         line_no += 1;
-        let trimmed = line.trim();
-        if let Some(header) = trimmed.strip_prefix('>') {
-            if current_id.is_some() {
-                flush(&mut current_id, &mut bases, &mut seqs)?;
+        let t = line.trim();
+        if let Some(h) = t.strip_prefix('>') {
+            if cur.is_some() {
+                flush(&mut cur, &mut bases, &mut seqs)?;
             }
-            match header.split_whitespace().next() {
-                Some(seqid) if !seqs.contains_key(seqid) => current_id = Some(seqid.to_owned()),
+            match h.split_whitespace().next() {
+                Some(id) if !seqs.contains_key(id) => cur = Some(id.to_owned()),
                 _ => return Err(format!("{source}:{line_no}: missing or duplicate FASTA ID")),
             }
-        } else if !trimmed.is_empty() {
-            if current_id.is_none() {
-                return Err(format!("{source}:{line_no}: expected a FASTA header"));
+        } else if !t.is_empty() {
+            if cur.is_none() {
+                return Err(format!("{source}:{line_no}: expected FASTA header"));
             }
-            for b in trimmed.bytes().filter(|b| !b.is_ascii_whitespace()) {
+            for b in t.bytes().filter(|b| !b.is_ascii_whitespace()) {
                 bases.push(base_code(b));
             }
         }
         line.clear();
     }
-    if current_id.is_none() {
+    if cur.is_none() {
         return Err(format!("{source}: no FASTA records"));
     }
-    flush(&mut current_id, &mut bases, &mut seqs)?;
+    flush(&mut cur, &mut bases, &mut seqs)?;
     Ok(seqs)
 }
 
 pub fn read_fasta(path: &Path) -> Result<Genome, String> {
-    TextReader::with_reader(path, |r, label| read_fasta_from(r, label))
+    with_reader(path, |r, label| read_fasta_from(r, label))
 }
