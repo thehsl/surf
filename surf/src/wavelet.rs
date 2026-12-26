@@ -9,9 +9,8 @@ use crate::mapping::ComplexMapping;
 use crate::seq::{PackedSeq, Strand};
 use crate::site::num_site_positions;
 
-pub const DEFAULT_SCALES: [usize; 8] = [3, 4, 5, 6, 16, 64, 256, 1024];
+pub const DEFAULT_SCALES: [usize; 6] = [3, 4, 5, 6, 16, 64];
 pub const DEFAULT_CYCLES: [usize; 3] = [0, 1, 2];
-pub const DEFAULT_RECEIVE: usize = 1;
 
 const CHUNK_SITES: usize = 2048;
 
@@ -20,7 +19,6 @@ pub struct WaveletConfig {
     pub scales: Vec<usize>,
     pub cycles: Vec<usize>,
     pub mapping: ComplexMapping,
-    pub receive: usize,
 }
 
 impl Default for WaveletConfig {
@@ -29,7 +27,6 @@ impl Default for WaveletConfig {
             scales: DEFAULT_SCALES.to_vec(),
             cycles: DEFAULT_CYCLES.to_vec(),
             mapping: ComplexMapping::Ws,
-            receive: DEFAULT_RECEIVE,
         }
     }
 }
@@ -38,11 +35,6 @@ impl WaveletConfig {
     #[inline]
     pub fn max_window(&self) -> usize {
         self.scales.iter().copied().max().unwrap_or(0)
-    }
-
-    #[inline]
-    pub fn dim(&self) -> usize {
-        self.valid_pairs().len() * 2 * self.receive
     }
 
     pub fn valid_pairs(&self) -> Vec<(usize, usize)> {
@@ -72,12 +64,6 @@ impl WaveletConfig {
         }
         if self.valid_pairs().is_empty() {
             return Err("no valid (scale, cycle) pair satisfies cycle <= scale / 2".into());
-        }
-        if self.receive == 0 || self.receive.is_multiple_of(2) {
-            return Err(format!(
-                "receive must be a positive odd integer: {}",
-                self.receive
-            ));
         }
         Ok(())
     }
@@ -295,13 +281,11 @@ impl WaveletExtractor {
                 twiddle,
             });
         }
-        let reach = (cfg.receive / 2) * max_window;
-        let dim = n_pairs * stride * cfg.receive;
         Ok(Self {
             cfg,
-            max_left_shift: max_left_shift + reach,
-            max_right_extend: max_right_extend + reach,
-            dim,
+            max_left_shift,
+            max_right_extend,
+            dim: n_pairs * stride,
             carriers,
         })
     }
@@ -311,10 +295,6 @@ impl WaveletExtractor {
         let buf_len = codes.len();
         let buf_len_i = buf_len as isize;
         let dim = self.dim;
-        let receive = self.cfg.receive;
-        let barcode_dim = dim / receive;
-        let half_receive_i = (receive / 2) as isize;
-        let step_i = self.cfg.max_window() as isize;
         let pref = &mut scratch.pref;
         let pref_len = (buf_len + 1) * 2;
 
@@ -349,41 +329,36 @@ impl WaveletExtractor {
             for kp in &carrier.kernels {
                 let w = kp.w;
                 let w_i = w as isize;
-                let base_local_l = span.local_l0(kp.left_shift);
-                for tile in 0..receive {
-                    let tile_shift = (tile as isize - half_receive_i) * step_i;
-                    let col_off = tile * barcode_dim + kp.col_off;
-                    let mut local_l = base_local_l + tile_shift;
-                    let mut tw_idx = if carrier.is_dc {
-                        0
+                let mut local_l = span.local_l0(kp.left_shift);
+                let mut tw_idx = if carrier.is_dc {
+                    0
+                } else {
+                    local_l.rem_euclid(w_i) as usize
+                };
+                for r in 0..span.len {
+                    let a_off = (local_l.clamp(0, buf_len_i) as usize) * 2;
+                    let b_off = ((local_l + w_i).clamp(0, buf_len_i) as usize) * 2;
+                    let tw = if carrier.is_dc {
+                        [kp.inv_sqrt_w, 0.0]
                     } else {
-                        local_l.rem_euclid(w_i) as usize
+                        kp.twiddle[tw_idx]
                     };
-                    for r in 0..span.len {
-                        let a_off = (local_l.clamp(0, buf_len_i) as usize) * 2;
-                        let b_off = ((local_l + w_i).clamp(0, buf_len_i) as usize) * 2;
-                        let tw = if carrier.is_dc {
-                            [kp.inv_sqrt_w, 0.0]
-                        } else {
-                            kp.twiddle[tw_idx]
-                        };
-                        let out_off = r * dim + col_off;
-                        let dr = pref[b_off] - pref[a_off];
-                        let di = pref[b_off + 1] - pref[a_off + 1];
-                        out[out_off] = dr * tw[0] - di * tw[1];
-                        out[out_off + 1] = dr * tw[1] + di * tw[0];
-                        match span.strand {
-                            Strand::Plus => {
-                                local_l += 1;
-                                if !carrier.is_dc {
-                                    tw_idx = if tw_idx + 1 == w { 0 } else { tw_idx + 1 };
-                                }
+                    let out_off = r * dim + kp.col_off;
+                    let dr = pref[b_off] - pref[a_off];
+                    let di = pref[b_off + 1] - pref[a_off + 1];
+                    out[out_off] = dr * tw[0] - di * tw[1];
+                    out[out_off + 1] = dr * tw[1] + di * tw[0];
+                    match span.strand {
+                        Strand::Plus => {
+                            local_l += 1;
+                            if !carrier.is_dc {
+                                tw_idx = if tw_idx + 1 == w { 0 } else { tw_idx + 1 };
                             }
-                            Strand::Minus => {
-                                local_l -= 1;
-                                if !carrier.is_dc {
-                                    tw_idx = if tw_idx == 0 { w - 1 } else { tw_idx - 1 };
-                                }
+                        }
+                        Strand::Minus => {
+                            local_l -= 1;
+                            if !carrier.is_dc {
+                                tw_idx = if tw_idx == 0 { w - 1 } else { tw_idx - 1 };
                             }
                         }
                     }

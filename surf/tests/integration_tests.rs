@@ -49,7 +49,6 @@ fn integration_train_and_predict_pipelines() {
         scales: vec![4, 6, 16],
         cycles: vec![0, 1, 2],
         mapping: ComplexMapping::Ws,
-        receive: 3,
     })
     .unwrap();
     let store = GlmModelStore;
@@ -64,7 +63,7 @@ fn integration_train_and_predict_pipelines() {
     assert_eq!(train_summary.donors, 2);
     assert_eq!(train_summary.acceptors, 2);
     assert_eq!(train_summary.window, 16);
-    assert_eq!(train_summary.dim, 54);
+    assert_eq!(train_summary.dim, 18);
 
     let model = store.load(&model_path).unwrap();
     let predict_pipeline = PredictPipeline::new(&extractor, model.as_ref());
@@ -110,8 +109,6 @@ fn integration_cli_train_and_predict_modes() {
         .arg("0,1,2")
         .arg("-m")
         .arg("WS")
-        .arg("--receive")
-        .arg("3")
         .output()
         .unwrap();
     assert!(
@@ -138,18 +135,6 @@ fn integration_cli_train_and_predict_modes() {
     let bed_text = std::fs::read_to_string(&out_path).unwrap();
     assert!(bed_text.contains("chr_plus\t14\t16\tdonor\t"));
     assert!(bed_text.contains("chr_minus\t35\t37\tdonor\t"));
-
-    let mismatch_receive = Command::new(env!("CARGO_BIN_EXE_surf"))
-        .arg(&fasta_path)
-        .arg("--model")
-        .arg(&model_path)
-        .arg("--receive")
-        .arg("5")
-        .arg("-o")
-        .arg(&out_path)
-        .output()
-        .unwrap();
-    assert!(!mismatch_receive.status.success());
 
     let mismatch_out = Command::new(env!("CARGO_BIN_EXE_surf"))
         .arg(&fasta_path)

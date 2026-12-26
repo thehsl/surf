@@ -13,7 +13,6 @@ cargo build --release --manifest-path "$ROOT/surf/Cargo.toml"
 
 "$BIN" \
   --train \
-  --receive 3 \
   "$ROOT/data/truth.arabidopsis.chr5.fasta" \
   -g "$ROOT/data/truth.arabidopsis.chr5.gff3" \
   -o "$MODEL"

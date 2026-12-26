@@ -24,7 +24,7 @@ use surf::seq::{
 };
 use surf::site::{PredictedSpliceSite, SiteLabels, SpliceSiteKind, num_site_positions};
 use surf::wavelet::{
-    DEFAULT_CYCLES, DEFAULT_RECEIVE, DEFAULT_SCALES, FeatureExtractor, SiteFeatures, WaveletConfig,
+    DEFAULT_CYCLES, DEFAULT_SCALES, FeatureExtractor, SiteFeatures, WaveletConfig,
     WaveletExtractor, cycle_wavelet,
 };
 
@@ -195,7 +195,6 @@ fn unit_wavelet_config() {
     let def = WaveletConfig::default();
     assert_eq!(def.scales, DEFAULT_SCALES.to_vec());
     assert_eq!(def.cycles, DEFAULT_CYCLES.to_vec());
-    assert_eq!(def.receive, DEFAULT_RECEIVE);
     assert_eq!(def.max_window(), *DEFAULT_SCALES.iter().max().unwrap());
     assert_eq!(def.mapping, ComplexMapping::Ws);
     let expected_pairs = DEFAULT_SCALES
@@ -203,20 +202,17 @@ fn unit_wavelet_config() {
         .flat_map(|&w| DEFAULT_CYCLES.iter().filter(move |&&m| m <= w / 2))
         .count();
     assert_eq!(def.valid_pairs().len(), expected_pairs);
-    assert_eq!(def.dim(), expected_pairs * 2);
     assert!(def.validate().is_ok());
 
     let mixed = WaveletConfig {
         scales: vec![3, 4],
         cycles: vec![0, 1, 2],
         mapping: ComplexMapping::Ws,
-        receive: 3,
     };
     assert_eq!(
         mixed.valid_pairs(),
         vec![(3, 0), (3, 1), (4, 0), (4, 1), (4, 2)]
     );
-    assert_eq!(mixed.dim(), 30);
     assert!(mixed.validate().is_ok());
 
     assert!(
@@ -224,7 +220,6 @@ fn unit_wavelet_config() {
             scales: vec![],
             cycles: vec![1],
             mapping: ComplexMapping::Mk,
-            receive: 1,
         }
         .validate()
         .is_err()
@@ -234,7 +229,6 @@ fn unit_wavelet_config() {
             scales: vec![2],
             cycles: vec![1],
             mapping: ComplexMapping::Mk,
-            receive: 1,
         }
         .validate()
         .is_err()
@@ -244,7 +238,6 @@ fn unit_wavelet_config() {
             scales: vec![4],
             cycles: vec![],
             mapping: ComplexMapping::Mk,
-            receive: 1,
         }
         .validate()
         .is_err()
@@ -254,27 +247,6 @@ fn unit_wavelet_config() {
             scales: vec![4],
             cycles: vec![3],
             mapping: ComplexMapping::Mk,
-            receive: 1,
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        WaveletConfig {
-            scales: vec![4],
-            cycles: vec![1],
-            mapping: ComplexMapping::Mk,
-            receive: 0,
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        WaveletConfig {
-            scales: vec![4],
-            cycles: vec![1],
-            mapping: ComplexMapping::Mk,
-            receive: 2,
         }
         .validate()
         .is_err()
@@ -355,7 +327,6 @@ fn unit_wavelet_extractor_hand_calculated() {
         scales: vec![4],
         cycles: vec![1],
         mapping: ComplexMapping::Mk,
-        receive: 1,
     })
     .unwrap();
     assert_eq!(mk_ext.dim(), 2);
@@ -371,7 +342,6 @@ fn unit_wavelet_extractor_hand_calculated() {
         scales: vec![4],
         cycles: vec![0, 1, 2],
         mapping: ComplexMapping::Mk,
-        receive: 1,
     })
     .unwrap();
     assert_eq!(mk_multi.dim(), 6);
@@ -389,7 +359,6 @@ fn unit_wavelet_extractor_hand_calculated() {
         scales: vec![4],
         cycles: vec![0],
         mapping: ComplexMapping::Mk,
-        receive: 1,
     })
     .unwrap();
     let mut dc_out = vec![0.0; 2];
@@ -470,7 +439,6 @@ fn unit_wavelet_extract_chunk_matches_direct() {
             scales: vec![3, 4, 5, 6, 16],
             cycles: vec![0, 1, 2],
             mapping,
-            receive: 1,
         };
         let ext = WaveletExtractor::new(cfg.clone()).unwrap();
         let dim = ext.dim();
@@ -733,7 +701,6 @@ fn unit_glm_trainer_model_and_store() {
         scales: vec![4, 6],
         cycles: vec![0, 1, 2],
         mapping: ComplexMapping::Ws,
-        receive: 3,
     };
     let ext = WaveletExtractor::new(cfg.clone()).unwrap();
     let dna = b"CCGCCGGTAAGTTTTTTTTTTTCAGCCGCCG";
@@ -867,74 +834,6 @@ fn unit_write_bed() {
 }
 
 #[test]
-fn unit_wavelet_receive_tiling() {
-    let dna = b"ACGTACGTTTAGCACCGGTTACGTACGTAAGTCGGCATGCACGTACGT";
-    let codes: Vec<u8> = dna.iter().map(|&b| base_code(b)).collect();
-    let seq = PackedSeq::from_codes(&codes);
-    let n_sites = num_site_positions(seq.len());
-    let base_cfg = WaveletConfig {
-        scales: vec![3, 4, 6],
-        cycles: vec![0, 1, 2],
-        mapping: ComplexMapping::Ws,
-        receive: 1,
-    };
-    let tiled_cfg = WaveletConfig {
-        scales: vec![3, 4, 6],
-        cycles: vec![0, 1, 2],
-        mapping: ComplexMapping::Ws,
-        receive: 3,
-    };
-    let base_ext = WaveletExtractor::new(base_cfg).unwrap();
-    let tiled_ext = WaveletExtractor::new(tiled_cfg).unwrap();
-    let bdim = base_ext.dim();
-    let step = 6isize;
-    assert_eq!(tiled_ext.dim(), bdim * 3);
-
-    for strand in [Strand::Plus, Strand::Minus] {
-        let base_all = base_ext.extract_strand(&seq, strand);
-        let tiled_all = tiled_ext.extract_strand(&seq, strand);
-        for pos in 0..n_sites {
-            let row = tiled_all.site(pos);
-            for (tile, rel) in [-1isize, 0, 1].into_iter().enumerate() {
-                let target_pos = match strand {
-                    Strand::Plus => pos as isize + rel * step,
-                    Strand::Minus => pos as isize - rel * step,
-                };
-                if target_pos >= 0 && (target_pos as usize) < n_sites {
-                    let expected = base_all.site(target_pos as usize);
-                    let got = &row[tile * bdim..(tile + 1) * bdim];
-                    for (c, (&a, &b)) in got.iter().zip(expected).enumerate() {
-                        assert!(
-                            (a - b).abs() < 1e-11,
-                            "strand={strand:?} pos={pos} tile={tile} col={c}: {a} vs {b}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    let rc_codes: Vec<u8> = codes.iter().rev().map(|&c| complement_code(c)).collect();
-    let rc_seq = PackedSeq::from_codes(&rc_codes);
-    let minus_all = tiled_ext.extract_strand(&seq, Strand::Minus);
-    let plus_rc_all = tiled_ext.extract_strand(&rc_seq, Strand::Plus);
-    for pos in 0..n_sites {
-        let rc_pos = n_sites - 1 - pos;
-        for (c, (&a, &b)) in minus_all
-            .site(pos)
-            .iter()
-            .zip(plus_rc_all.site(rc_pos))
-            .enumerate()
-        {
-            assert!(
-                (a - b).abs() < 1e-11,
-                "revcomp invariance pos={pos} col={c}: {a} vs {b}"
-            );
-        }
-    }
-}
-
-#[test]
 fn unit_text_reader_writer_plain_and_gzip() {
     for suffix in ["plain.txt", "compressed.txt.gz"] {
         let path = temp_path(suffix);
@@ -968,8 +867,6 @@ fn unit_parse_cli_from_and_default_output() {
         "0,1,2",
         "-m",
         "MK",
-        "--receive",
-        "3",
     ])
     .unwrap();
     match train {
@@ -980,7 +877,6 @@ fn unit_parse_cli_from_and_default_output() {
             assert_eq!(args.wavelet.scales, vec![3, 4, 16]);
             assert_eq!(args.wavelet.cycles, vec![0, 1, 2]);
             assert_eq!(args.wavelet.mapping, ComplexMapping::Mk);
-            assert_eq!(args.wavelet.receive, 3);
         }
         CliCommand::Predict(_) => panic!("expected train command"),
     }
@@ -991,7 +887,6 @@ fn unit_parse_cli_from_and_default_output() {
             assert_eq!(args.wavelet.scales, DEFAULT_SCALES.to_vec());
             assert_eq!(args.wavelet.cycles, DEFAULT_CYCLES.to_vec());
             assert_eq!(args.wavelet.mapping, ComplexMapping::Ws);
-            assert_eq!(args.wavelet.receive, DEFAULT_RECEIVE);
         }
         CliCommand::Predict(_) => panic!("expected train command"),
     }
@@ -1014,7 +909,6 @@ fn unit_parse_cli_from_and_default_output() {
             assert_eq!(args.overrides.scales, Some(vec![8]));
             assert_eq!(args.overrides.cycles, None);
             assert_eq!(args.overrides.mapping, None);
-            assert_eq!(args.overrides.receive, None);
         }
         CliCommand::Train(_) => panic!("expected predict command"),
     }
@@ -1023,7 +917,6 @@ fn unit_parse_cli_from_and_default_output() {
         scales: vec![4, 8],
         cycles: vec![0, 1],
         mapping: ComplexMapping::Mk,
-        receive: 3,
     };
     assert_eq!(
         WaveletOverrides::default()
@@ -1036,7 +929,6 @@ fn unit_parse_cli_from_and_default_output() {
             scales: Some(vec![8]),
             cycles: None,
             mapping: None,
-            receive: None,
         }
         .resolve_for_model(Some(&model_cfg))
         .is_err()
@@ -1046,17 +938,6 @@ fn unit_parse_cli_from_and_default_output() {
             scales: None,
             cycles: None,
             mapping: Some(ComplexMapping::Ws),
-            receive: None,
-        }
-        .resolve_for_model(Some(&model_cfg))
-        .is_err()
-    );
-    assert!(
-        WaveletOverrides {
-            scales: None,
-            cycles: None,
-            mapping: None,
-            receive: Some(5),
         }
         .resolve_for_model(Some(&model_cfg))
         .is_err()
@@ -1081,8 +962,6 @@ fn unit_parse_cli_from_and_default_output() {
     assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "-m", "all"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "-m", "BAD"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "-v"]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "--receive", "0"]).is_err());
-    assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "--receive", "2"]).is_err());
     assert!(parse_cli_from(["surf", "a.fa", "--model", "m", "--unknown"]).is_err());
 
     assert_eq!(
@@ -1162,7 +1041,6 @@ fn unit_train_and_predict_pipelines_run_genome() {
         scales: vec![4],
         cycles: vec![1],
         mapping: ComplexMapping::Mk,
-        receive: 1,
     })
     .unwrap();
     let trainer = RecordingTrainer {
