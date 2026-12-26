@@ -7,7 +7,7 @@ import json
 import math
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from itertools import pairwise
 from pathlib import Path
 from typing import IO, cast
@@ -22,14 +22,12 @@ SPLICE_FEATURE_TO_KIND: dict[str, str] = {
     "donor": "donor",
     "acceptor": "acceptor",
 }
-
 CANONICAL_DINUCS: dict[tuple[str, str], str] = {
     ("+", "donor"): "GT",
     ("+", "acceptor"): "AG",
     ("-", "donor"): "AC",
     ("-", "acceptor"): "CT",
 }
-
 BASE_ORDER: tuple[str, ...] = ("donor", "acceptor", "overall")
 CANONICAL_ORDER: tuple[str, ...] = (
     "donor-canonical",
@@ -40,12 +38,9 @@ CANONICAL_ORDER: tuple[str, ...] = (
 
 
 def open_text(path: str | Path, mode: str = "rt") -> IO[str]:
-    path_str = str(path)
+    p = str(path)
     return cast(
-        IO[str],
-        (gzip.open if path_str.endswith(".gz") else open)(
-            path_str, mode, encoding="utf-8"
-        ),
+        IO[str], (gzip.open if p.endswith(".gz") else open)(p, mode, encoding="utf-8")
     )
 
 
@@ -54,26 +49,25 @@ def merge_spans(spans: Sequence[Span]) -> list[Span]:
         return []
     ordered = sorted(spans)
     merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
-    for start, end in ordered[1:]:
-        if start <= merged[-1][1] + 1:
-            merged[-1][1] = max(merged[-1][1], end)
+    for s, e in ordered[1:]:
+        if s <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], e)
         else:
-            merged.append([start, end])
-    return [(start, end) for start, end in merged]
+            merged.append([s, e])
+    return [(s, e) for s, e in merged]
 
 
 def parse_attributes(text: str) -> dict[str, str]:
-    attributes: dict[str, str] = {}
+    attrs: dict[str, str] = {}
     for item in text.split(";"):
-        item = item.strip()
-        if not item or "=" not in item:
+        if "=" not in item:
             continue
-        key, value = item.split("=", 1)
-        key = key.strip()
-        if key not in {"ID", "Parent"} and key.endswith("ID") and key[:-2].isdigit():
-            key = "ID"
-        attributes[key] = unquote(value.strip())
-    return attributes
+        k, v = item.split("=", 1)
+        k = k.strip()
+        if k not in {"ID", "Parent"} and k.endswith("ID") and k[:-2].isdigit():
+            k = "ID"
+        attrs[k] = unquote(v.strip())
+    return attrs
 
 
 def extract_intron_sites(
@@ -86,14 +80,10 @@ def extract_intron_sites(
     for (_, a_end), (b_start, _) in pairwise(merged):
         if b_start < a_end + 3:
             continue
-        left = (a_end + 1, a_end + 2)
-        right = (b_start - 2, b_start - 1)
-        if strand == "+":
-            sites.append((seqid, "+", "donor", left[0], left[1]))
-            sites.append((seqid, "+", "acceptor", right[0], right[1]))
-        else:
-            sites.append((seqid, "-", "donor", right[0], right[1]))
-            sites.append((seqid, "-", "acceptor", left[0], left[1]))
+        left, right = (a_end + 1, a_end + 2), (b_start - 2, b_start - 1)
+        d, a = (left, right) if strand == "+" else (right, left)
+        sites.append((seqid, strand, "donor", d[0], d[1]))
+        sites.append((seqid, strand, "acceptor", a[0], a[1]))
     return sites
 
 
@@ -116,80 +106,63 @@ def parse_splice_sites(
     tx_cds: dict[str, list[Span]] = {}
     tx_exon: dict[str, list[Span]] = {}
 
+    def record(key: SiteKey, score: float | None) -> None:
+        prev = sites.get(key)
+        if key not in sites or (score is not None and (prev is None or score > prev)):
+            sites[key] = score
+
     with open_text(path) as handle:
         for line in handle:
             if line.startswith("##FASTA"):
                 break
-            line = line.rstrip("\r\n")
-            if not line or line.startswith("#"):
+            t = line.rstrip("\r\n")
+            if not t or t.startswith("#"):
                 continue
-            fields = line.split("\t")
-            if len(fields) == 6:
-                seqid, start_s, end_s, name, score_s, strand = fields
-                if strand not in ("+", "-"):
-                    continue
+            f = t.split("\t")
+            if len(f) == 6:
+                seqid, s_s, e_s, name, sc_s, strand = f
                 kind = SPLICE_FEATURE_TO_KIND.get(name)
-                if kind is None:
+                if strand not in ("+", "-") or kind is None:
                     continue
                 try:
-                    bed_start, bed_end = int(start_s), int(end_s)
+                    bs, be = int(s_s), int(e_s)
                 except ValueError:
                     continue
-                if bed_start < 0 or bed_start >= bed_end:
-                    continue
-                key = (seqid, strand, kind, bed_start + 1, bed_end)
-                score = parse_score(score_s)
-                prev = sites.get(key)
-                if key not in sites or (
-                    score is not None and (prev is None or score > prev)
-                ):
-                    sites[key] = score
+                if 0 <= bs < be:
+                    record((seqid, strand, kind, bs + 1, be), parse_score(sc_s))
                 continue
-            if len(fields) != 9:
+            if len(f) != 9 or f[6] not in ("+", "-"):
                 continue
-            seqid, _, feature, start_s, end_s, score_s, strand, _, attrs_text = fields
-            if strand not in ("+", "-"):
-                continue
+            seqid, _, feat, s_s, e_s, sc_s, strand, _, attrs = f
             try:
-                start, end = int(start_s), int(end_s)
+                s, e = int(s_s), int(e_s)
             except ValueError:
                 continue
-            if start < 1 or start > end:
+            if s < 1 or s > e:
                 continue
-            kind = SPLICE_FEATURE_TO_KIND.get(feature)
+            kind = SPLICE_FEATURE_TO_KIND.get(feat)
             if kind is not None:
-                key: SiteKey = (seqid, strand, kind, start, end)
-                score = parse_score(score_s)
-                prev = sites.get(key)
-                if key not in sites or (
-                    score is not None and (prev is None or score > prev)
-                ):
-                    sites[key] = score
-                continue
-            if feature not in ("CDS", "exon"):
-                continue
-            parent_raw = parse_attributes(attrs_text).get("Parent", "")
-            for parent in (p.strip() for p in parent_raw.split(",") if p.strip()):
-                tx_meta.setdefault(parent, (seqid, strand))
-                if feature == "CDS":
-                    tx_cds.setdefault(parent, []).append((start, end))
-                else:
-                    tx_exon.setdefault(parent, []).append((start, end))
+                record((seqid, strand, kind, s, e), parse_score(sc_s))
+            elif feat in ("CDS", "exon"):
+                target = tx_cds if feat == "CDS" else tx_exon
+                for p in parse_attributes(attrs).get("Parent", "").split(","):
+                    p = p.strip()
+                    if p:
+                        tx_meta.setdefault(p, (seqid, strand))
+                        target.setdefault(p, []).append((s, e))
 
     for parent, (seqid, strand) in tx_meta.items():
-        spans = tx_cds.get(parent)
-        if not spans and not protein_coding_only:
-            spans = tx_exon.get(parent)
-        if not spans:
-            continue
-        for key in extract_intron_sites(seqid, strand, spans):
-            sites.setdefault(key, None)
+        spans = tx_cds.get(parent) or (
+            None if protein_coding_only else tx_exon.get(parent)
+        )
+        if spans:
+            for key in extract_intron_sites(seqid, strand, spans):
+                sites.setdefault(key, None)
 
     donors = sum(1 for k in sites if k[2] == "donor")
-    acceptors = sum(1 for k in sites if k[2] == "acceptor")
     meta = {
         "donors": donors,
-        "acceptors": acceptors,
+        "acceptors": len(sites) - donors,
         "total_sites": len(sites),
         "unique_seqids": len({k[0] for k in sites}),
     }
@@ -207,23 +180,22 @@ def read_fasta_seqs(path: str | Path) -> dict[str, str]:
         if not chunks:
             raise ValueError(f"{path}: empty FASTA record '{name}'")
         seqs[name] = "".join(chunks).upper()
-        name = None
-        chunks = []
+        name, chunks = None, []
 
     with open_text(path) as handle:
-        for line_no, line in enumerate(handle, 1):
-            stripped = line.strip()
-            if stripped.startswith(">"):
+        for lineno, line in enumerate(handle, 1):
+            t = line.strip()
+            if t.startswith(">"):
                 if name is not None:
                     flush()
-                parts = stripped[1:].split()
+                parts = t[1:].split()
                 if not parts or parts[0] in seqs:
-                    raise ValueError(f"{path}:{line_no}: missing or duplicate FASTA ID")
+                    raise ValueError(f"{path}:{lineno}: missing or duplicate FASTA ID")
                 name = parts[0]
-            elif stripped:
+            elif t:
                 if name is None:
-                    raise ValueError(f"{path}:{line_no}: expected a FASTA header")
-                chunks.append("".join(stripped.split()))
+                    raise ValueError(f"{path}:{lineno}: expected a FASTA header")
+                chunks.append("".join(t.split()))
     if name is None:
         raise ValueError(f"{path}: no FASTA records")
     flush()
@@ -233,10 +205,14 @@ def read_fasta_seqs(path: str | Path) -> dict[str, str]:
 def is_canonical_site(seqs: dict[str, str], site: SiteKey) -> bool | None:
     seqid, strand, kind, start, end = site
     seq = seqs.get(seqid)
-    if seq is None or start < 1 or end > len(seq) or end - start != 1:
-        return None
     expected = CANONICAL_DINUCS.get((strand, kind))
-    if expected is None:
+    if (
+        seq is None
+        or expected is None
+        or start < 1
+        or end > len(seq)
+        or end - start != 1
+    ):
         return None
     return seq[start - 1 : end] == expected
 
@@ -254,17 +230,7 @@ class SiteMetrics:
     pr_auc: float | None
 
     def as_dict(self) -> dict[str, int | float | None]:
-        return {
-            "tp": self.tp,
-            "fp": self.fp,
-            "fn": self.fn,
-            "reference": self.reference,
-            "prediction": self.prediction,
-            "precision": self.precision,
-            "recall": self.recall,
-            "f1": self.f1,
-            "pr_auc": self.pr_auc,
-        }
+        return asdict(self)
 
 
 def compute_pr_auc(
@@ -281,41 +247,34 @@ def compute_pr_auc(
             return None
         scored.append((score, key in ref))
     scored.sort(key=lambda item: item[0], reverse=True)
-    tp = 0
-    fp = 0
-    prev_recall = 0.0
-    ap = 0.0
-    idx = 0
-    total = len(scored)
-    while idx < total:
-        curr_score = scored[idx][0]
-        while idx < total and scored[idx][0] == curr_score:
+    tp = fp = idx = 0
+    prev_rec = ap = 0.0
+    while idx < len(scored):
+        s = scored[idx][0]
+        while idx < len(scored) and scored[idx][0] == s:
             if scored[idx][1]:
                 tp += 1
             else:
                 fp += 1
             idx += 1
-        recall = tp / n_ref
-        precision = tp / (tp + fp)
-        ap += (recall - prev_recall) * precision
-        prev_recall = recall
+        rec = tp / n_ref
+        ap += (rec - prev_rec) * (tp / (tp + fp))
+        prev_rec = rec
     return ap
 
 
 def score_sites(ref: set[SiteKey], pred: dict[SiteKey, float | None]) -> SiteMetrics:
-    n_ref = len(ref)
-    n_pred = len(pred)
-    tp = sum(1 for key in pred if key in ref)
-    fp = n_pred - tp
-    fn = n_ref - tp
+    n_ref, n_pred = len(ref), len(pred)
+    tp = sum(1 for k in pred if k in ref)
+    fp, fn = n_pred - tp, n_ref - tp
     if n_ref == 0 and n_pred == 0:
         return SiteMetrics(tp, fp, fn, n_ref, n_pred, None, None, None, None)
-    precision = tp / n_pred if n_pred > 0 else 0.0
-    recall = tp / n_ref if n_ref > 0 else 0.0
-    denom = precision + recall
-    f1 = 2.0 * precision * recall / denom if denom > 0.0 else 0.0
-    pr_auc = compute_pr_auc(ref, pred)
-    return SiteMetrics(tp, fp, fn, n_ref, n_pred, precision, recall, f1, pr_auc)
+    prec = tp / n_pred if n_pred else 0.0
+    rec = tp / n_ref if n_ref else 0.0
+    f1 = 2.0 * prec * rec / (prec + rec) if prec + rec > 0.0 else 0.0
+    return SiteMetrics(
+        tp, fp, fn, n_ref, n_pred, prec, rec, f1, compute_pr_auc(ref, pred)
+    )
 
 
 def evaluate(
@@ -323,43 +282,39 @@ def evaluate(
     pred: dict[SiteKey, float | None],
     seqs: dict[str, str] | None = None,
 ) -> dict[str, SiteMetrics]:
-    ref_donor = {k for k in ref if k[2] == "donor"}
-    ref_acc = {k for k in ref if k[2] == "acceptor"}
-    pred_donor = {k: v for k, v in pred.items() if k[2] == "donor"}
-    pred_acc = {k: v for k, v in pred.items() if k[2] == "acceptor"}
-    result: dict[str, SiteMetrics] = {
-        "donor": score_sites(ref_donor, pred_donor),
-        "acceptor": score_sites(ref_acc, pred_acc),
+    r_d, r_a = (
+        {k for k in ref if k[2] == "donor"},
+        {k for k in ref if k[2] == "acceptor"},
+    )
+    p_d = {k: v for k, v in pred.items() if k[2] == "donor"}
+    p_a = {k: v for k, v in pred.items() if k[2] == "acceptor"}
+    result = {
+        "donor": score_sites(r_d, p_d),
+        "acceptor": score_sites(r_a, p_a),
         "overall": score_sites(ref, pred),
     }
     if seqs is not None:
-        for kind, r_sub, p_sub in (
-            ("donor", ref_donor, pred_donor),
-            ("acceptor", ref_acc, pred_acc),
-        ):
+        for kind, rs, ps in (("donor", r_d, p_d), ("acceptor", r_a, p_a)):
             for label, flag in (("canonical", True), ("non-canonical", False)):
-                r_filt = {k for k in r_sub if is_canonical_site(seqs, k) is flag}
-                p_filt = {
-                    k: v for k, v in p_sub.items() if is_canonical_site(seqs, k) is flag
-                }
-                result[f"{kind}-{label}"] = score_sites(r_filt, p_filt)
+                result[f"{kind}-{label}"] = score_sites(
+                    {k for k in rs if is_canonical_site(seqs, k) is flag},
+                    {k: v for k, v in ps.items() if is_canonical_site(seqs, k) is flag},
+                )
     return result
 
 
 def format_value(value: float | None, pct: bool) -> str:
-    if value is None:
-        return "NA"
-    return f"{value:.2%}" if pct else str(value)
+    return "NA" if value is None else (f"{value:.2%}" if pct else str(value))
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("-r", "--reference", required=True)
-    parser.add_argument("-q", "--query", required=True)
-    parser.add_argument("-f", "--fasta")
-    parser.add_argument("--protein-coding-only", action="store_true")
-    parser.add_argument("--format", choices=("text", "tsv", "json"), default="text")
-    args = parser.parse_args(argv)
+    p = argparse.ArgumentParser()
+    p.add_argument("-r", "--reference", required=True)
+    p.add_argument("-q", "--query", required=True)
+    p.add_argument("-f", "--fasta")
+    p.add_argument("--protein-coding-only", action="store_true")
+    p.add_argument("--format", choices=("text", "tsv", "json"), default="text")
+    args = p.parse_args(argv)
     try:
         with ThreadPoolExecutor(max_workers=3) as pool:
             f_ref = pool.submit(
@@ -378,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
             seqs = f_seqs.result() if f_seqs is not None else None
         result = evaluate(set(ref_dict), pred_dict, seqs=seqs)
     except (ValueError, OSError) as exc:
-        parser.error(str(exc))
+        p.error(str(exc))
 
     order = BASE_ORDER + (CANONICAL_ORDER if seqs is not None else ())
     if args.format == "json":
@@ -411,51 +366,22 @@ def main(argv: list[str] | None = None) -> int:
         print("\t".join(("metric", *keys)))
         for name in order:
             d = result[name].as_dict()
-            print(
-                "\t".join(
-                    (
-                        name,
-                        *(
-                            "NA"
-                            if d[k] is None
-                            else f"{d[k]:.8f}"
-                            if k in keys[:4]
-                            else str(d[k])
-                            for k in keys
-                        ),
-                    )
-                )
+            vals = (
+                "NA"
+                if d[k] is None
+                else (f"{d[k]:.8f}" if k in keys[:4] else str(d[k]))
+                for k in keys
             )
+            print("\t".join((name, *vals)))
     else:
-        rows: list[tuple[str, ...]] = [
-            ("metric", "F1", "precision", "recall", "PR-AUC", "TP", "FP", "FN")
-        ]
+        cols = ("f1", "precision", "recall", "pr_auc", "tp", "fp", "fn")
+        rows = [("metric", "F1", "precision", "recall", "PR-AUC", "TP", "FP", "FN")]
         for name in order:
             d = result[name].as_dict()
-            rows.append(
-                (
-                    name,
-                    *(
-                        format_value(d[k], k in ("f1", "precision", "recall", "pr_auc"))
-                        for k in (
-                            "f1",
-                            "precision",
-                            "recall",
-                            "pr_auc",
-                            "tp",
-                            "fp",
-                            "fn",
-                        )
-                    ),
-                )
-            )
+            rows.append((name, *(format_value(d[k], k in cols[:4]) for k in cols)))
         widths = [max(map(len, col)) for col in zip(*rows, strict=True)]
         for row in rows:
-            print(
-                "  ".join(
-                    value.ljust(width) for value, width in zip(row, widths, strict=True)
-                )
-            )
+            print("  ".join(v.ljust(w) for v, w in zip(row, widths, strict=True)))
     return 0
 
 

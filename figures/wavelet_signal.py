@@ -15,26 +15,15 @@ from numpy.typing import NDArray
 
 PathInput: TypeAlias = str | PathLike[str]
 ComplexMapping: TypeAlias = Literal["MK", "WS", "RY"]
-ALL_MAPPINGS: tuple[ComplexMapping, ...] = ("MK", "WS", "RY")
+Site: TypeAlias = tuple[int, int, int]
 
-DEFAULT_SCALES: tuple[int, ...] = (
-    4,
-    8,
-    16,
-    32,
-    64,
-    128,
-    256,
-    512,
-    1024,
-    2048,
-    4096,
-)
+ALL_MAPPINGS: tuple[ComplexMapping, ...] = ("MK", "WS", "RY")
+DEFAULT_SCALES: tuple[int, ...] = (4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
 DEFAULT_CYCLES: tuple[int, ...] = (0, 1, 2)
 
 LUT = np.full(256, 4, np.uint8)
-for _code, _val in zip(b"ACGTacgt", (0, 1, 2, 3, 0, 1, 2, 3), strict=True):
-    LUT[_code] = _val
+for _ch, _val in zip(b"ACGTacgt", (0, 1, 2, 3, 0, 1, 2, 3), strict=True):
+    LUT[_ch] = _val
 COMPLEMENT = np.array([3, 2, 1, 0, 4], np.uint8)
 
 COMPLEX_TABLES: dict[ComplexMapping, NDArray[np.complex128]] = {
@@ -44,46 +33,67 @@ COMPLEX_TABLES: dict[ComplexMapping, NDArray[np.complex128]] = {
 }
 
 
-def parse_scales(raw: str) -> tuple[int, ...]:
+def parse_ints(raw: str) -> tuple[int, ...]:
     parts = [item.strip() for item in raw.split(",")]
     if not parts or any(not p for p in parts):
-        raise ValueError(f"Invalid scales: {raw}")
+        raise ValueError(f"Invalid integer list: {raw}")
     return tuple(int(p) for p in parts)
 
 
-def parse_cycles(raw: str) -> tuple[int, ...]:
-    parts = [item.strip() for item in raw.split(",")]
-    if not parts or any(not p for p in parts):
-        raise ValueError(f"Invalid cycles: {raw}")
-    return tuple(int(p) for p in parts)
+def normalize_mapping(mapping: str) -> ComplexMapping:
+    key = mapping.upper()
+    if key in COMPLEX_TABLES:
+        return cast(ComplexMapping, key)
+    raise ValueError(f"Unknown mapping: {mapping}")
+
+
+def map_table(mapping: ComplexMapping) -> NDArray[np.complex128]:
+    return COMPLEX_TABLES[normalize_mapping(mapping)]
+
+
+def open_text(path: PathInput) -> IO[str]:
+    p = str(path)
+    return cast(
+        IO[str], (gzip.open if p.endswith(".gz") else open)(p, "rt", encoding="utf-8")
+    )
+
+
+def encode_dna(seq: str) -> tuple[str, NDArray[np.uint8]]:
+    clean = seq.strip().upper()
+    if not clean or any(ch not in "ACGTN" for ch in clean):
+        raise ValueError(f"Invalid DNA sequence: {seq!r}")
+    return clean, LUT[np.frombuffer(clean.encode("ascii"), np.uint8)]
+
+
+def map_signal(
+    seq: str, mapping: ComplexMapping = "WS"
+) -> tuple[str, NDArray[np.complex128]]:
+    clean, codes = encode_dna(seq)
+    return clean, map_table(mapping)[codes]
+
+
+def revcomp(codes: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    return COMPLEMENT[codes[::-1]]
 
 
 def cycle_wavelet(w: int, cycles: int = 1) -> NDArray[np.complex128]:
-    if w < 2:
-        raise ValueError(f"scale must be >= 2: {w}")
+    if w < 3:
+        raise ValueError(f"scale must be >= 3: {w}")
     if cycles < 0 or cycles > w // 2:
         raise ValueError(f"cycle {cycles} out of range 0..{w // 2} for scale {w}")
-    if cycles == 0:
-        return np.full(w, 1.0 / math.sqrt(float(w)), dtype=np.complex128)
     n = np.arange(w, dtype=np.float64) - (w - 1) / 2.0
-    carrier = np.exp(-1j * 2.0 * np.pi * float(cycles) * n / float(w))
-    mean = complex(np.mean(carrier))
-    psi = carrier - mean
-    norm = float(np.linalg.norm(psi))
-    if norm <= 0.0:
-        raise ValueError(f"wavelet has zero norm at scale {w}, cycle {cycles}")
-    return (psi / norm).astype(np.complex128)
+    return (
+        np.exp(-1j * 2.0 * np.pi * float(cycles) * n / float(w)) / math.sqrt(float(w))
+    ).astype(np.complex128)
 
 
 @dataclass(frozen=True)
-class WaveletSpec:
+class WaveletConfig:
     scales: tuple[int, ...] = DEFAULT_SCALES
     cycles: tuple[int, ...] = DEFAULT_CYCLES
 
     def max_window(self) -> int:
-        if not self.scales:
-            return 0
-        return max(self.scales)
+        return max(self.scales, default=0)
 
     def valid_pairs(self) -> tuple[tuple[int, int], ...]:
         return tuple(
@@ -91,25 +101,20 @@ class WaveletSpec:
         )
 
     def validate(self) -> None:
-        if not self.scales:
-            raise ValueError("scales must be non-empty")
+        if not self.scales or not self.cycles:
+            raise ValueError("scales and cycles must be non-empty")
         for w in self.scales:
             if w < 3:
                 raise ValueError(f"scale must be >= 3: {w}")
-        if not self.cycles:
-            raise ValueError("cycles must be non-empty")
         for m in self.cycles:
             if m < 0:
                 raise ValueError(f"cycle must be >= 0: {m}")
-        pairs = self.valid_pairs()
-        if not pairs:
+        if not self.valid_pairs():
             raise ValueError(
                 "no valid (scale, cycle) pair satisfies cycle <= scale // 2"
             )
-        for w, m in pairs:
-            cycle_wavelet(w, m)
 
-    def feature_dim(self) -> int:
+    def dim(self) -> int:
         self.validate()
         return len(self.valid_pairs()) * 2 * len(ALL_MAPPINGS)
 
@@ -118,24 +123,17 @@ class WaveletSpec:
     ) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]:
         self.validate()
         scale_pos = {w: idx for idx, w in enumerate(self.scales)}
-        s_list: list[int] = []
-        c_list: list[int] = []
-        p_list: list[int] = []
-        for mi, _mapping in enumerate(ALL_MAPPINGS):
-            for w, _m in self.valid_pairs():
-                si = scale_pos[w]
-                for part in (0, 1):
-                    s_list.append(si)
-                    c_list.append(mi)
-                    p_list.append(part)
-        return (
-            np.asarray(s_list, dtype=np.int64),
-            np.asarray(c_list, dtype=np.int64),
-            np.asarray(p_list, dtype=np.int64),
-        )
+        rows = [
+            (scale_pos[w], mi, part)
+            for mi in range(len(ALL_MAPPINGS))
+            for w, _ in self.valid_pairs()
+            for part in (0, 1)
+        ]
+        arr = np.asarray(rows, dtype=np.int64)
+        return arr[:, 0], arr[:, 1], arr[:, 2]
 
 
-DEFAULT_WAVELET_SPEC = WaveletSpec()
+DEFAULT_WAVELET_CONFIG = WaveletConfig()
 
 
 @dataclass(frozen=True)
@@ -152,50 +150,6 @@ class BinarySiteData:
     acceptor: SplitData
 
 
-def normalize_mapping(mapping: str) -> ComplexMapping:
-    key = mapping.upper()
-    if key == "MK":
-        return "MK"
-    if key == "WS":
-        return "WS"
-    if key == "RY":
-        return "RY"
-    raise ValueError(f"Unknown mapping: {mapping}")
-
-
-def open_text(path: PathInput) -> IO[str]:
-    p = str(path)
-    return cast(
-        IO[str],
-        (gzip.open if p.endswith(".gz") else open)(p, "rt", encoding="utf-8"),
-    )
-
-
-def map_table(mapping: ComplexMapping) -> NDArray[np.complex128]:
-    return COMPLEX_TABLES[normalize_mapping(mapping)]
-
-
-def encode_dna(seq: str) -> tuple[str, NDArray[np.uint8]]:
-    clean = seq.strip().upper()
-    if not clean:
-        raise ValueError("Sequence must be non-empty")
-    for ch in clean:
-        if ch not in "ACGTN":
-            raise ValueError(f"Unsupported nucleotide character: {ch}")
-    return clean, LUT[np.frombuffer(clean.encode("ascii"), np.uint8)]
-
-
-def map_signal(
-    seq: str, mapping: ComplexMapping = "WS"
-) -> tuple[str, NDArray[np.complex128]]:
-    clean, codes = encode_dna(seq)
-    return clean, map_table(mapping)[codes]
-
-
-def revcomp(codes: NDArray[np.uint8]) -> NDArray[np.uint8]:
-    return COMPLEMENT[codes[::-1]]
-
-
 def extract_centered_windows(
     codes: NDArray[np.uint8],
     targets: Sequence[int] | NDArray[np.int64],
@@ -206,35 +160,35 @@ def extract_centered_windows(
     t = np.atleast_1d(np.asarray(targets, dtype=np.int64))
     if len(t) == 0:
         return np.empty((0, window_len), dtype=np.uint8)
-    center = window_len // 2 - 1
-    offs = np.arange(window_len, dtype=np.int64) - center
-    pos = t[:, None] + offs[None, :]
-    valid = (pos >= 0) & (pos < len(codes))
     if len(codes) == 0:
         return np.full((len(t), window_len), 4, dtype=np.uint8)
-    clipped = np.clip(pos, 0, len(codes) - 1)
-    return np.where(valid, codes[clipped], np.uint8(4)).astype(np.uint8)
+    pos = t[:, None] + (np.arange(window_len, dtype=np.int64) - (window_len // 2 - 1))
+    valid = (pos >= 0) & (pos < len(codes))
+    return np.where(valid, codes[np.clip(pos, 0, len(codes) - 1)], np.uint8(4)).astype(
+        np.uint8
+    )
 
 
 def wavelet_features(
     codes: NDArray[np.uint8],
     targets: Sequence[int] | NDArray[np.int64],
-    spec: WaveletSpec = DEFAULT_WAVELET_SPEC,
+    cfg: WaveletConfig = DEFAULT_WAVELET_CONFIG,
 ) -> NDArray[np.float32]:
-    spec.validate()
+    cfg.validate()
     t = np.asarray(targets, dtype=np.int64)
-    dim = spec.feature_dim()
     if len(t) == 0:
-        return np.empty((0, dim), dtype=np.float32)
-    max_w = spec.max_window()
+        return np.empty((0, cfg.dim()), dtype=np.float32)
+    max_w = cfg.max_window()
     win = extract_centered_windows(codes, t, max_w)
-    blocks: list[NDArray[np.float64]] = []
-    for mapping in ALL_MAPPINGS:
-        sig = map_table(mapping)[win]
-        for w, m in spec.valid_pairs():
-            off = (max_w - w) // 2
-            coeff = sig[:, off : off + w] @ cycle_wavelet(w, m).conj()
-            blocks.append(np.stack((coeff.real, coeff.imag), axis=-1))
+    pairs = cfg.valid_pairs()
+    kernels = [(w, (max_w - w) // 2, cycle_wavelet(w, m).conj()) for w, m in pairs]
+    blocks = [
+        np.stack((c.real, c.imag), axis=-1)
+        for mapping in ALL_MAPPINGS
+        for sig in (map_table(mapping)[win],)
+        for w, off, k in kernels
+        for c in (sig[:, off : off + w] @ k,)
+    ]
     return np.hstack(blocks).astype(np.float32)
 
 
@@ -285,10 +239,13 @@ def parse_attrs(text: str) -> dict[str, str]:
     return attrs
 
 
-def parse_cds_transcripts(
+def read_splice_sites(
     gff: PathInput,
-) -> dict[str, list[tuple[int, list[tuple[int, int]]]]]:
-    txs: dict[str, tuple[str, int, list[tuple[int, int]]]] = {}
+    names: Sequence[str],
+    genome: dict[str, NDArray[np.uint8]],
+) -> tuple[list[Site], list[Site], list[Site], list[Site]]:
+    name_to_id = {name: cid for cid, name in enumerate(names)}
+    txs: dict[tuple[str, int], tuple[int, list[tuple[int, int]]]] = {}
     with open_text(gff) as handle:
         for line in handle:
             if line.startswith("##FASTA"):
@@ -299,135 +256,72 @@ def parse_cds_transcripts(
             cols = t.split("\t")
             if len(cols) != 9 or cols[2] != "CDS" or cols[6] not in ("+", "-"):
                 continue
+            cid = name_to_id.get(cols[0])
+            if cid is None:
+                continue
             a, b = int(cols[3]), int(cols[4])
             if a < 1 or a > b:
                 continue
             strand = 0 if cols[6] == "+" else 1
             for p in parse_attrs(cols[8]).get("Parent", "").split(","):
-                if not p:
-                    continue
-                entry = txs.get(p)
-                if entry is None:
-                    txs[p] = (cols[0], strand, [(a - 1, b)])
-                else:
-                    entry[2].append((a - 1, b))
-    by_contig: dict[str, list[tuple[int, list[tuple[int, int]]]]] = defaultdict(list)
-    for seqid, strand, cds in txs.values():
-        if cds:
-            cds.sort()
-            by_contig[seqid].append((strand, cds))
-    return by_contig
+                p = p.strip()
+                if p:
+                    txs.setdefault((p, strand), (cid, []))[1].append((a, b))
 
-
-def merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    if not spans:
-        return []
-    ordered = sorted(spans)
-    out = [ordered[0]]
-    for s, e in ordered[1:]:
-        if s <= out[-1][1]:
-            out[-1] = (out[-1][0], max(out[-1][1], e))
-        else:
-            out.append((s, e))
-    return out
-
-
-def shuffle_spans(
-    seq: NDArray[np.uint8], spans: list[tuple[int, int]], rng: np.random.Generator
-) -> None:
-    for s, e in merge_spans(spans):
-        sub = seq[s:e]
-        valid = np.flatnonzero(sub < 4)
-        if len(valid) > 1:
-            sub[valid] = rng.permutation(sub[valid])
-
-
-def collect_cds_sites(
-    names: Sequence[str],
-    genome: dict[str, NDArray[np.uint8]],
-    by_contig: dict[str, list[tuple[int, list[tuple[int, int]]]]],
-) -> tuple[
-    list[tuple[int, int, int]],
-    list[tuple[int, int, int]],
-    list[tuple[int, int, int]],
-    list[tuple[int, int, int]],
-]:
-    plus_donors: list[tuple[int, int, int]] = []
-    plus_acceptors: list[tuple[int, int, int]] = []
-    minus_donors: list[tuple[int, int, int]] = []
-    minus_acceptors: list[tuple[int, int, int]] = []
-    for cid, contig in enumerate(names):
-        txs = by_contig.get(contig)
-        if not txs:
+    sets: list[set[Site]] = [set(), set(), set(), set()]
+    for (_, strand), (cid, cds) in txs.items():
+        if len(cds) < 2:
             continue
-        n = len(genome[contig])
+        n = len(genome[names[cid]])
         if n < 2:
             continue
-        pd_sets: tuple[set[int], set[int]] = (set(), set())
-        pa_sets: tuple[set[int], set[int]] = (set(), set())
-        for strand, cds in txs:
-            for a, b in pairwise(cds):
-                e0, s1 = a[1], b[0]
-                if s1 - e0 < 2 or s1 > n:
-                    continue
-                if strand == 0:
-                    pd_sets[0].add(e0)
-                    pa_sets[0].add(s1 - 2)
-                else:
-                    pd_sets[1].add(n - s1)
-                    pa_sets[1].add(n - e0 - 2)
-        for pos in sorted(pd_sets[0]):
-            plus_donors.append((cid, 0, pos))
-        for pos in sorted(pa_sets[0]):
-            plus_acceptors.append((cid, 0, pos))
-        for pos in sorted(pd_sets[1]):
-            minus_donors.append((cid, 1, pos))
-        for pos in sorted(pa_sets[1]):
-            minus_acceptors.append((cid, 1, pos))
-    return plus_donors, plus_acceptors, minus_donors, minus_acceptors
+        cds.sort()
+        for (_, a_end), (b_start, _) in pairwise(cds):
+            if b_start < a_end + 3 or b_start - 1 > n:
+                continue
+            if strand == 0:
+                sets[0].add((cid, 0, a_end))
+                sets[1].add((cid, 0, b_start - 3))
+            else:
+                sets[2].add((cid, 1, n - (b_start - 1)))
+                sets[3].add((cid, 1, n - a_end - 2))
+    return sorted(sets[0]), sorted(sets[1]), sorted(sets[2]), sorted(sets[3])
 
 
 def sample_background_sites(
     names: Sequence[str],
     genome: dict[str, NDArray[np.uint8]],
-    excluded: set[tuple[int, int, int]],
+    excluded: set[Site],
     strand: int,
     count: int,
     rng: np.random.Generator,
-) -> list[tuple[int, int, int]]:
-    if count <= 0:
+) -> list[Site]:
+    lengths = np.array([max(0, len(genome[n]) - 1) for n in names], dtype=np.int64)
+    total = int(np.sum(lengths))
+    if count <= 0 or total == 0:
         return []
-    lengths = np.array(
-        [max(0, len(genome[name]) - 1) for name in names], dtype=np.int64
-    )
-    total_avail = int(np.sum(lengths))
-    if total_avail == 0:
-        return []
-    if total_avail <= max(count * 8, 4096):
-        pool: list[tuple[int, int, int]] = []
-        for cid, span in enumerate(lengths):
-            for pos in range(int(span)):
-                item = (cid, strand, pos)
-                if item not in excluded:
-                    pool.append(item)
+    if total <= max(count * 8, 4096):
+        pool = [
+            (cid, strand, pos)
+            for cid, span in enumerate(lengths)
+            for pos in range(int(span))
+            if (cid, strand, pos) not in excluded
+        ]
         if not pool:
             return []
-        take = min(count, len(pool))
-        idxs = rng.choice(len(pool), size=take, replace=False)
+        idxs = rng.choice(len(pool), size=min(count, len(pool)), replace=False)
         return [pool[int(i)] for i in idxs]
     cum = np.cumsum(lengths)
-    chosen: list[tuple[int, int, int]] = []
-    seen: set[tuple[int, int, int]] = set(excluded)
-    max_draws = max(count * 16, 1024)
+    chosen: list[Site] = []
+    seen = set(excluded)
     draws = 0
-    while len(chosen) < count and draws < max_draws:
-        need = count - len(chosen)
-        batch = rng.integers(0, total_avail, size=max(need * 2, 64))
+    limit = max(count * 16, 1024)
+    while len(chosen) < count and draws < limit:
+        batch = rng.integers(0, total, size=max((count - len(chosen)) * 2, 64))
         draws += len(batch)
         cids = np.searchsorted(cum, batch, side="right")
         starts = np.where(cids > 0, cum[cids - 1], 0)
-        positions = batch - starts
-        for cid_v, pos_v in zip(cids, positions, strict=True):
+        for cid_v, pos_v in zip(cids, batch - starts, strict=True):
             item = (int(cid_v), strand, int(pos_v))
             if item not in seen:
                 seen.add(item)
@@ -437,57 +331,71 @@ def sample_background_sites(
     return chosen
 
 
-def split_indices(
-    total: int, fit_n: int, eval_n: int, rng: np.random.Generator
-) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
-    if total == 0:
-        empty = np.empty(0, dtype=np.int64)
-        return empty, empty
-    perm = rng.permutation(total)
-    nf = min(total, fit_n)
-    ne = min(total - nf, eval_n) if eval_n > 0 else 0
-    return perm[:nf], perm[nf : nf + ne]
+def _split_fit_eval(
+    plus_items: Sequence[Site],
+    minus_items: Sequence[Site],
+    fit_n: int,
+    eval_n: int,
+    rng: np.random.Generator,
+) -> tuple[list[Site], list[Site]]:
+    def take(items: Sequence[Site], n: int) -> NDArray[np.int64]:
+        return rng.permutation(len(items))[: min(len(items), n)]
+
+    if eval_n <= 0:
+        return [plus_items[int(i)] for i in take(plus_items, fit_n)], []
+    if minus_items:
+        return (
+            [plus_items[int(i)] for i in take(plus_items, fit_n)],
+            [minus_items[int(i)] for i in take(minus_items, eval_n)],
+        )
+    perm = rng.permutation(len(plus_items))
+    nf = min(len(plus_items), fit_n)
+    ne = min(len(plus_items) - nf, eval_n)
+    return (
+        [plus_items[int(i)] for i in perm[:nf]],
+        [plus_items[int(i)] for i in perm[nf : nf + ne]],
+    )
 
 
 def extract_site_requests(
     names: Sequence[str],
     genome: dict[str, NDArray[np.uint8]],
     reqs: Sequence[tuple[int, int, int, int]],
-    spec: WaveletSpec,
+    cfg: WaveletConfig,
 ) -> tuple[NDArray[np.float32], NDArray[np.int8]]:
-    dim = spec.feature_dim()
     if not reqs:
-        return np.empty((0, dim), dtype=np.float32), np.empty(0, dtype=np.int8)
+        return np.empty((0, cfg.dim()), dtype=np.float32), np.empty(0, dtype=np.int8)
     grouped: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
     for cid, s, pos, lbl in reqs:
         grouped[(cid, s)].append((pos, lbl))
-    xs: list[NDArray[np.float32]] = []
-    ys: list[NDArray[np.int8]] = []
+    xs, ys = [], []
     for (cid, s), pts in sorted(grouped.items()):
-        fwd = genome[names[cid]]
-        tx = fwd if s == 0 else revcomp(fwd)
-        arr = np.asarray([p for p, _ in pts], dtype=np.int64)
-        xs.append(wavelet_features(tx, arr, spec=spec))
+        tx = genome[names[cid]] if s == 0 else revcomp(genome[names[cid]])
+        xs.append(wavelet_features(tx, [p for p, _ in pts], cfg=cfg))
         ys.append(np.asarray([lbl for _, lbl in pts], dtype=np.int8))
     return np.vstack(xs), np.concatenate(ys)
 
 
-def _select_fit_eval(
-    plus_items: Sequence[tuple[int, int, int]],
-    minus_items: Sequence[tuple[int, int, int]],
-    fit_samples: int,
-    eval_samples: int,
+def _sample_bg_pair(
+    names: Sequence[str],
+    genome: dict[str, NDArray[np.uint8]],
+    plus_excl: set[Site],
+    minus_excl: set[Site],
+    use_minus: bool,
+    fit_n: int,
+    eval_n: int,
     rng: np.random.Generator,
-) -> tuple[list[tuple[int, int, int]], list[tuple[int, int, int]]]:
-    if eval_samples <= 0:
-        fi, _ = split_indices(len(plus_items), fit_samples, 0, rng)
-        return [plus_items[int(i)] for i in fi], []
-    if minus_items:
-        fi, _ = split_indices(len(plus_items), fit_samples, 0, rng)
-        ei, _ = split_indices(len(minus_items), eval_samples, 0, rng)
-        return [plus_items[int(i)] for i in fi], [minus_items[int(i)] for i in ei]
-    fi, ei = split_indices(len(plus_items), fit_samples, eval_samples, rng)
-    return [plus_items[int(i)] for i in fi], [plus_items[int(i)] for i in ei]
+) -> tuple[list[Site], list[Site]]:
+    bg_fit = sample_background_sites(names, genome, plus_excl, 0, fit_n, rng)
+    if eval_n <= 0:
+        return bg_fit, []
+    if use_minus:
+        return bg_fit, sample_background_sites(
+            names, genome, minus_excl, 1, eval_n, rng
+        )
+    return bg_fit, sample_background_sites(
+        names, genome, plus_excl | set(bg_fit), 0, eval_n, rng
+    )
 
 
 def load_ss_3class(
@@ -496,55 +404,34 @@ def load_ss_3class(
     fit_samples: int = 2000,
     eval_samples: int = 0,
     seed: int = 0,
-    spec: WaveletSpec = DEFAULT_WAVELET_SPEC,
-    shuffle_introns: bool = False,
+    cfg: WaveletConfig = DEFAULT_WAVELET_CONFIG,
 ) -> SplitData:
     genome = read_fasta(fasta)
-    by_contig = parse_cds_transcripts(gff)
-    rng = np.random.default_rng(seed)
-    if shuffle_introns:
-        for contig in sorted(genome):
-            txs = by_contig.get(contig)
-            if not txs:
-                continue
-            seq = genome[contig]
-            spans = [
-                (a[1] + 2, b[0] - 2)
-                for _, cds in txs
-                for a, b in pairwise(cds)
-                if a[1] + 4 < b[0] <= len(seq)
-            ]
-            shuffle_spans(seq, spans, rng)
     names = sorted(genome)
-    pd, pa, md, ma = collect_cds_sites(names, genome, by_contig)
-    rng_s = np.random.default_rng(seed)
-    d_fit, d_eval = _select_fit_eval(pd, md, fit_samples, eval_samples, rng_s)
-    a_fit, a_eval = _select_fit_eval(pa, ma, fit_samples, eval_samples, rng_s)
-    plus_excl = set(pd) | set(pa)
-    minus_excl = set(md) | set(ma)
-    bg_fit = sample_background_sites(names, genome, plus_excl, 0, fit_samples, rng_s)
-    if eval_samples <= 0:
-        bg_eval: list[tuple[int, int, int]] = []
-    elif md or ma:
-        bg_eval = sample_background_sites(
-            names, genome, minus_excl, 1, eval_samples, rng_s
-        )
-    else:
-        bg_eval = sample_background_sites(
-            names, genome, plus_excl | set(bg_fit), 0, eval_samples, rng_s
-        )
+    pd, pa, md, ma = read_splice_sites(gff, names, genome)
+    rng = np.random.default_rng(seed)
+    d_fit, d_eval = _split_fit_eval(pd, md, fit_samples, eval_samples, rng)
+    a_fit, a_eval = _split_fit_eval(pa, ma, fit_samples, eval_samples, rng)
+    bg_fit, bg_eval = _sample_bg_pair(
+        names,
+        genome,
+        set(pd) | set(pa),
+        set(md) | set(ma),
+        bool(md or ma),
+        fit_samples,
+        eval_samples,
+        rng,
+    )
     fit_reqs = (
-        [(c, s, p, 0) for c, s, p in d_fit]
-        + [(c, s, p, 1) for c, s, p in a_fit]
-        + [(c, s, p, 2) for c, s, p in bg_fit]
+        [(*s, 0) for s in d_fit] + [(*s, 1) for s in a_fit] + [(*s, 2) for s in bg_fit]
     )
     eval_reqs = (
-        [(c, s, p, 0) for c, s, p in d_eval]
-        + [(c, s, p, 1) for c, s, p in a_eval]
-        + [(c, s, p, 2) for c, s, p in bg_eval]
+        [(*s, 0) for s in d_eval]
+        + [(*s, 1) for s in a_eval]
+        + [(*s, 2) for s in bg_eval]
     )
-    xf, yf = extract_site_requests(names, genome, fit_reqs, spec)
-    xe, ye = extract_site_requests(names, genome, eval_reqs, spec)
+    xf, yf = extract_site_requests(names, genome, fit_reqs, cfg)
+    xe, ye = extract_site_requests(names, genome, eval_reqs, cfg)
     return SplitData(x_fit=xf, y_fit=yf, x_eval=xe, y_eval=ye)
 
 
@@ -554,42 +441,32 @@ def load_ss_binary(
     fit_samples: int = 5000,
     eval_samples: int = 5000,
     seed: int = 0,
-    spec: WaveletSpec = DEFAULT_WAVELET_SPEC,
+    cfg: WaveletConfig = DEFAULT_WAVELET_CONFIG,
 ) -> BinarySiteData:
     genome = read_fasta(fasta)
-    by_contig = parse_cds_transcripts(gff)
     names = sorted(genome)
-    pd, pa, md, ma = collect_cds_sites(names, genome, by_contig)
+    pd, pa, md, ma = read_splice_sites(gff, names, genome)
     rng = np.random.default_rng(seed)
-    plus_excl = set(pd) | set(pa)
-    minus_excl = set(md) | set(ma)
+    plus_excl, minus_excl = set(pd) | set(pa), set(md) | set(ma)
 
-    def build(
-        plus_pos: Sequence[tuple[int, int, int]],
-        minus_pos: Sequence[tuple[int, int, int]],
-    ) -> SplitData:
-        p_fit, p_eval = _select_fit_eval(
-            plus_pos, minus_pos, fit_samples, eval_samples, rng
+    def build(p_pos: Sequence[Site], m_pos: Sequence[Site]) -> SplitData:
+        p_fit, p_eval = _split_fit_eval(p_pos, m_pos, fit_samples, eval_samples, rng)
+        n_fit, n_eval = _sample_bg_pair(
+            names,
+            genome,
+            plus_excl,
+            minus_excl,
+            bool(m_pos),
+            fit_samples,
+            eval_samples,
+            rng,
         )
-        n_fit = sample_background_sites(names, genome, plus_excl, 0, fit_samples, rng)
-        if eval_samples <= 0:
-            n_eval: list[tuple[int, int, int]] = []
-        elif minus_pos:
-            n_eval = sample_background_sites(
-                names, genome, minus_excl, 1, eval_samples, rng
-            )
-        else:
-            n_eval = sample_background_sites(
-                names, genome, plus_excl | set(n_fit), 0, eval_samples, rng
-            )
-        fit_reqs = [(c, s, p, 1) for c, s, p in p_fit] + [
-            (c, s, p, 0) for c, s, p in n_fit
-        ]
-        eval_reqs = [(c, s, p, 1) for c, s, p in p_eval] + [
-            (c, s, p, 0) for c, s, p in n_eval
-        ]
-        xf, yf = extract_site_requests(names, genome, fit_reqs, spec)
-        xe, ye = extract_site_requests(names, genome, eval_reqs, spec)
+        xf, yf = extract_site_requests(
+            names, genome, [(*s, 1) for s in p_fit] + [(*s, 0) for s in n_fit], cfg
+        )
+        xe, ye = extract_site_requests(
+            names, genome, [(*s, 1) for s in p_eval] + [(*s, 0) for s in n_eval], cfg
+        )
         return SplitData(x_fit=xf, y_fit=yf, x_eval=xe, y_eval=ye)
 
     return BinarySiteData(donor=build(pd, md), acceptor=build(pa, ma))

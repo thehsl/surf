@@ -9,19 +9,19 @@ FIGURES_DIR = Path(__file__).resolve().parents[1]
 if str(FIGURES_DIR) not in sys.path:
     sys.path.insert(0, str(FIGURES_DIR))
 
-import _plot
 import ablation_ss_plots
 import genome_signal_plot
 import lda_ss_loadings_plots
+import lda_ss_plots
 import roc_ss_plots
+import stacked_plots
 import wavelet_signal
 
 
 def build_synthetic_dataset(root: Path) -> tuple[str, str, str, str, str]:
-    fa = root / "synth.fa"
-    gff = root / "synth.gff3"
+    fa, gff = root / "synth.fa", root / "synth.gff3"
     seq_parts: list[str] = []
-    gff_lines: list[str] = ["##gff-version 3"]
+    gff_lines = ["##gff-version 3"]
     pos = 0
     for idx in range(16):
         flank = "GCGCGCGCGCGCGCGC"
@@ -37,9 +37,7 @@ def build_synthetic_dataset(root: Path) -> tuple[str, str, str, str, str]:
         strand = "+" if idx < 8 else "-"
         if strand == "-":
             _, codes = wavelet_signal.encode_dna(block)
-            rc_codes = wavelet_signal.revcomp(codes)
-            alphabet = "ACGTN"
-            block = "".join(alphabet[int(c)] for c in rc_codes)
+            block = "".join("ACGTN"[int(c)] for c in wavelet_signal.revcomp(codes))
         e1_s = pos + len(flank) + 1
         e1_e = e1_s + len(ex1) - 1
         e2_s = e1_e + len(intron) + 1
@@ -58,52 +56,72 @@ class TestFiguresIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "genome_signal.svg"
             genome_signal_plot.plot_genome_signal("ACGTACCGGTTAGCTA", out, mapping="MK")
-            self.assertTrue(out.exists())
-            self.assertTrue(out.with_suffix(".png").exists())
+            self.assertTrue(out.exists() and out.with_suffix(".png").exists())
 
     def test_wavelet_splice_site_figures_render(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ds = (build_synthetic_dataset(root),)
-            spec = wavelet_signal.WaveletSpec(scales=(4, 8, 16))
+            cfg = wavelet_signal.WaveletConfig(scales=(4, 8, 16))
 
             lda_out = root / "lda.svg"
-            _plot.plot_3class_lda(
-                ds, lda_out, fit_samples=8, eval_samples=8, seed=0, spec=spec
+            lda_ss_plots.plot_3class_lda(
+                ds, lda_out, fit_samples=8, eval_samples=8, seed=0, cfg=cfg
             )
             self.assertTrue(lda_out.exists())
 
-            shuf_out = root / "lda_shuf.svg"
-            _plot.plot_3class_lda(
-                ds,
-                shuf_out,
-                fit_samples=8,
-                eval_samples=8,
-                seed=0,
-                spec=spec,
-                shuffle_introns=True,
-            )
-            self.assertTrue(shuf_out.exists())
-
             rows = lda_ss_loadings_plots.compute_loading_rows(
-                ds, spec, fit_samples=8, seed=0
+                ds, cfg, fit_samples=8, seed=0
             )
             self.assertTrue(len(rows) > 0)
             load_out = root / "loadings.svg"
-            lda_ss_loadings_plots.plot_loadings(rows, ds, spec, load_out)
+            lda_ss_loadings_plots.plot_loadings(rows, ds, cfg, load_out)
             self.assertTrue(load_out.exists())
 
             roc_out = root / "roc.svg"
             roc_ss_plots.plot_roc(
-                roc_out, datasets=ds, spec=spec, fit_samples=8, eval_samples=8, seed=0
+                roc_out, datasets=ds, cfg=cfg, fit_samples=8, eval_samples=8, seed=0
             )
             self.assertTrue(roc_out.exists())
 
             abl_out = root / "ablation.svg"
             ablation_ss_plots.plot_ablation(
-                abl_out, datasets=ds, spec=spec, fit_samples=8, eval_samples=8, seed=0
+                abl_out, datasets=ds, cfg=cfg, fit_samples=8, eval_samples=8, seed=0
             )
             self.assertTrue(abl_out.exists())
+
+    def test_stacked_plots_render(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fa, gff = root / "stacked.fa", root / "stacked.gff3"
+            intergenic = "AAAAAGTAAAAAAAAAAAGAGAAAAAAAAAAAAGTAAAA" * 4
+            exon1, intron, exon2 = "GCCGCCGCCGCC", "GTAAGTAAAAACAG", "CGGCGGCGGCGG"
+            seq = intergenic + exon1 + intron + exon2 + intergenic
+            e1_s = len(intergenic) + 1
+            e1_e = e1_s + len(exon1) - 1
+            e2_s = e1_e + len(intron) + 1
+            e2_e = e2_s + len(exon2) - 1
+            fa.write_text(f">c1\n{seq}\n", encoding="utf-8")
+            gff.write_text(
+                f"##gff-version 3\nc1\tsrc\texon\t{e1_s}\t{e1_e}\t.\t+\t.\tParent=t1\n"
+                f"c1\tsrc\texon\t{e2_s}\t{e2_e}\t.\t+\t.\tParent=t1\n",
+                encoding="utf-8",
+            )
+            written = stacked_plots.plot_stacked(
+                fa,
+                gff,
+                root / "stacked",
+                plots=("introns", "exons", "controls-gtag", "controls-aggt"),
+                components=("re", "im"),
+                scales=(4, 8),
+                rows=4,
+                radius=6,
+                seed=0,
+                dpi=72,
+            )
+            self.assertEqual(len(written), 16)
+            for path in written:
+                self.assertTrue(path.exists())
 
 
 if __name__ == "__main__":
