@@ -9,7 +9,7 @@ use crate::mapping::ComplexMapping;
 use crate::seq::{PackedSeq, Strand};
 use crate::site::num_site_positions;
 
-pub const DEFAULT_SCALES: [usize; 6] = [3, 4, 5, 6, 16, 64];
+pub const DEFAULT_SCALES: [usize; 6] = [4, 8, 16, 32, 64, 128];
 pub const DEFAULT_CYCLES: [usize; 3] = [0, 1, 2];
 
 const CHUNK_SITES: usize = 2048;
