@@ -12,14 +12,14 @@ use crate::io::{with_reader, with_writer};
 use crate::seq::{PackedSeq, Strand, num_site_positions};
 use crate::wavelet::{FeatureExtractor, NUM_MAPPINGS, WaveletConfig};
 
-const MAGIC: &str = "surf-mlp-v1";
+const MAGIC: &str = "surf-fir-v1";
 const HIDDEN: usize = 16;
+const FIR_RADIUS: usize = 32;
+const FIR_LEN: usize = 2 * FIR_RADIUS + 1;
 const EPOCHS: usize = 12;
 const MIN_STEPS: usize = 200;
 const CHUNK: usize = 2048;
-const BLOCKS_PER_BUF: usize = 128;
-const BATCH: usize = 8192;
-const GRAD_CHUNK: usize = 1024;
+const CHUNKS_PER_BATCH: usize = 4;
 const LR_MAX: f64 = 3e-3;
 const LR_MIN: f64 = 1e-4;
 const WD: f64 = 1e-2;
@@ -30,7 +30,15 @@ const GELU_K: f64 = 0.044_715;
 
 type Task = (usize, usize, usize);
 type Masks = [Vec<Vec<bool>>; 2];
-type Weights = (Array2<f64>, Array1<f64>, Array2<f64>, Array1<f64>);
+
+#[derive(Clone, Debug, PartialEq)]
+struct Params {
+    w1: Array2<f64>,
+    b1: Array1<f64>,
+    fir: Array2<f64>,
+    w2: Array2<f64>,
+    b2: Array1<f64>,
+}
 
 #[inline]
 fn sigmoid(x: f64) -> f64 {
@@ -102,58 +110,132 @@ fn f1_threshold(pairs: &mut [(f64, bool)], total_pos: usize) -> f64 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     config: WaveletConfig,
-    w1: Array2<f64>,
-    b1: Array1<f64>,
-    w2: Array2<f64>,
-    b2: Array1<f64>,
+    p: Params,
     thresholds: [f64; 2],
     logit_thresholds: [f64; 2],
 }
 
-fn build_model(config: WaveletConfig, w: Weights, thresholds: [f64; 2]) -> Result<Model, String> {
+fn build_model(config: WaveletConfig, p: Params, thresholds: [f64; 2]) -> Result<Model, String> {
     config.validate()?;
-    let (w1, b1, w2, b2) = w;
     let dim = config.valid_pairs().len() * 2 * NUM_MAPPINGS;
-    let h = b1.len();
+    let h = p.b1.len();
+    let klen = p.fir.ncols();
     if h == 0
-        || w1.dim() != (dim, h)
-        || w2.dim() != (h, 2)
-        || b2.len() != 2
-        || w1
+        || klen == 0
+        || klen.is_multiple_of(2)
+        || p.w1.dim() != (dim, h)
+        || p.fir.nrows() != h
+        || p.w2.dim() != (h, 2)
+        || p.b2.len() != 2
+        || p.w1
             .iter()
-            .chain(&b1)
-            .chain(&w2)
-            .chain(&b2)
+            .chain(&p.b1)
+            .chain(&p.fir)
+            .chain(&p.w2)
+            .chain(&p.b2)
             .chain(&thresholds)
             .any(|v| !v.is_finite())
     {
-        return Err("invalid MLP model parameters".into());
+        return Err("invalid FIR model parameters".into());
     }
     let logit_thresholds = thresholds.map(|t| {
         if t <= 0.0 {
             f64::NEG_INFINITY
         } else if t >= 1.0 {
-            f64::INFINITY
+            36.0
         } else {
             (t / (1.0 - t)).ln()
         }
     });
     Ok(Model {
         config,
-        w1,
-        b1,
-        w2,
-        b2,
+        p,
         thresholds,
         logit_thresholds,
     })
 }
 
-fn forward_raw(m: &Model, raw: &[f64], rows: usize) -> Array2<f64> {
-    let x = ArrayView2::from_shape((rows, m.w1.nrows()), raw).unwrap();
-    let mut h = x.dot(&m.w1) + &m.b1;
+fn extract_oriented(
+    seq: &PackedSeq,
+    ext_lo: usize,
+    ext_len: usize,
+    strand: Strand,
+    extractor: &dyn FeatureExtractor,
+    stats: Option<(&[f64], &[f64])>,
+    buf: &mut Vec<f64>,
+) -> Array2<f64> {
+    let dim = extractor.dim();
+    buf.resize(ext_len * dim, 0.0);
+    extractor.extract_chunk(seq, ext_lo, ext_len, strand, &mut buf[..ext_len * dim]);
+    if let Some((means, inv_stds)) = stats {
+        for row in buf[..ext_len * dim].chunks_exact_mut(dim) {
+            for j in 0..dim {
+                row[j] = (row[j] - means[j]) * inv_stds[j];
+            }
+        }
+    }
+    let mut x = ArrayView2::from_shape((ext_len, dim), &buf[..ext_len * dim])
+        .unwrap()
+        .to_owned();
+    if strand == Strand::Minus {
+        let sl = x.as_slice_mut().unwrap();
+        for i in 0..(ext_len / 2) {
+            let (a, b) = (i * dim, (ext_len - 1 - i) * dim);
+            for c in 0..dim {
+                sl.swap(a + c, b + c);
+            }
+        }
+    }
+    x
+}
+
+fn core_offset(ext_lo: usize, ext_len: usize, start: usize, len: usize, strand: Strand) -> usize {
+    match strand {
+        Strand::Plus => start - ext_lo,
+        Strand::Minus => ext_len - (start - ext_lo + len),
+    }
+}
+
+fn apply_fir(h: &Array2<f64>, fir: &Array2<f64>, c0: usize, len: usize) -> Array2<f64> {
+    let (t, ch) = h.dim();
+    let klen = fir.ncols();
+    let rad = (klen / 2) as isize;
+    let (hs, fs) = (h.as_slice().unwrap(), fir.as_slice().unwrap());
+    let mut out = vec![0.0f64; len * ch];
+    for r in 0..len {
+        let ti = (c0 + r) as isize;
+        let o = r * ch;
+        for m in 0..klen {
+            let src = ti + m as isize - rad;
+            if src >= 0 && (src as usize) < t {
+                let s = (src as usize) * ch;
+                for c in 0..ch {
+                    out[o + c] += hs[s + c] * fs[c * klen + m];
+                }
+            }
+        }
+    }
+    Array2::from_shape_vec((len, ch), out).unwrap()
+}
+
+fn forward_chunk(
+    p: &Params,
+    seq: &PackedSeq,
+    start: usize,
+    len: usize,
+    strand: Strand,
+    extractor: &dyn FeatureExtractor,
+    buf: &mut Vec<f64>,
+) -> Array2<f64> {
+    let n_sites = num_site_positions(seq.len());
+    let halo = p.fir.ncols() / 2;
+    let ext_lo = start.saturating_sub(halo);
+    let ext_len = (start + len + halo).min(n_sites) - ext_lo;
+    let x = extract_oriented(seq, ext_lo, ext_len, strand, extractor, None, buf);
+    let mut h = x.dot(&p.w1) + &p.b1;
     h.mapv_inplace(gelu);
-    h.dot(&m.w2) + &m.b2
+    let c0 = core_offset(ext_lo, ext_len, start, len, strand);
+    apply_fir(&h, &p.fir, c0, len).dot(&p.w2) + &p.b2
 }
 
 impl SpliceModel for Model {
@@ -168,38 +250,39 @@ impl SpliceModel for Model {
         strand: Strand,
         extractor: &dyn FeatureExtractor,
     ) -> Vec<PredictedSpliceSite> {
-        let (n_sites, dim) = (num_site_positions(seq.len()), extractor.dim());
+        let n_sites = num_site_positions(seq.len());
         let kinds = [SpliceSiteKind::Donor, SpliceSiteKind::Acceptor];
         (0..n_sites.div_ceil(CHUNK))
             .into_par_iter()
-            .map_init(
-                || vec![0.0f64; CHUNK * dim],
-                |raw, ci| {
-                    let start = ci * CHUNK;
-                    let len = (n_sites - start).min(CHUNK);
-                    extractor.extract_chunk(seq, start, len, strand, &mut raw[..len * dim]);
-                    let logits = forward_raw(self, &raw[..len * dim], len);
-                    let mut out = Vec::new();
-                    for r in 0..len {
-                        for h in 0..2 {
-                            let eta = logits[(r, h)];
-                            if eta >= self.logit_thresholds[h] - EPS {
-                                let score = sigmoid(eta);
-                                if score >= self.thresholds[h] {
-                                    out.push(PredictedSpliceSite {
-                                        seqid: seqid.to_owned(),
-                                        pos: start + r,
-                                        strand,
-                                        kind: kinds[h],
-                                        score,
-                                    });
-                                }
+            .map_init(Vec::<f64>::new, |buf, ci| {
+                let start = ci * CHUNK;
+                let len = (n_sites - start).min(CHUNK);
+                let logits = forward_chunk(&self.p, seq, start, len, strand, extractor, buf);
+                let mut out = Vec::new();
+                for r in 0..len {
+                    let row = if strand == Strand::Plus {
+                        r
+                    } else {
+                        len - 1 - r
+                    };
+                    for k in 0..2 {
+                        let eta = logits[(row, k)];
+                        if eta >= self.logit_thresholds[k] - 1e-6 {
+                            let score = sigmoid(eta);
+                            if score >= self.thresholds[k] {
+                                out.push(PredictedSpliceSite {
+                                    seqid: seqid.to_owned(),
+                                    pos: start + r,
+                                    strand,
+                                    kind: kinds[k],
+                                    score,
+                                });
                             }
                         }
                     }
-                    out
-                },
-            )
+                }
+                out
+            })
             .reduce(Vec::new, |mut a, b| {
                 a.extend(b);
                 a
@@ -285,11 +368,15 @@ fn compute_stats(
     (means, inv_stds)
 }
 
-fn init_weights(dim: usize, total: usize, pos: [usize; 2]) -> Weights {
+fn init_params(dim: usize, total: usize, pos: [usize; 2]) -> Params {
     let mut seed = 42u64;
     let w1 = Array2::from_shape_fn((dim, HIDDEN), |_| {
         rng_normal(&mut seed) * (2.0 / dim.max(1) as f64).sqrt()
     });
+    let mut fir = Array2::zeros((HIDDEN, FIR_LEN));
+    for c in 0..HIDDEN {
+        fir[(c, FIR_RADIUS)] = 1.0;
+    }
     let w2 = Array2::from_shape_fn((HIDDEN, 2), |_| {
         rng_normal(&mut seed) * (1.0 / HIDDEN as f64).sqrt()
     });
@@ -306,125 +393,102 @@ fn init_weights(dim: usize, total: usize, pos: [usize; 2]) -> Weights {
         })
         .to_vec(),
     );
-    (w1, Array1::zeros(HIDDEN), w2, b2)
-}
-
-fn extract_buffer(
-    contigs: &[TrainingContig<'_>],
-    extractor: &dyn FeatureExtractor,
-    tasks: &[Task],
-    grp: &[usize],
-    masks: &Masks,
-    stats: (&[f64], &[f64]),
-) -> (Vec<f32>, Vec<[bool; 2]>) {
-    let (dim, (means, inv_stds)) = (extractor.dim(), stats);
-    let blocks: Vec<_> = grp
-        .par_iter()
-        .map_init(
-            || vec![0.0f64; CHUNK * dim],
-            |raw, &ti| {
-                let (ci, start, len) = tasks[ti];
-                extractor.extract_chunk(
-                    contigs[ci].seq,
-                    start,
-                    len,
-                    contigs[ci].strand,
-                    &mut raw[..len * dim],
-                );
-                let xf: Vec<f32> = raw[..len * dim]
-                    .chunks_exact(dim)
-                    .flat_map(|row| (0..dim).map(|j| ((row[j] - means[j]) * inv_stds[j]) as f32))
-                    .collect();
-                let yf: Vec<[bool; 2]> = (0..len)
-                    .map(|r| [masks[0][ci][start + r], masks[1][ci][start + r]])
-                    .collect();
-                (xf, yf)
-            },
-        )
-        .collect();
-    let n: usize = blocks.iter().map(|b| b.1.len()).sum();
-    let (mut xb, mut yb) = (Vec::with_capacity(n * dim), Vec::with_capacity(n));
-    for (xf, yf) in blocks {
-        xb.extend_from_slice(&xf);
-        yb.extend_from_slice(&yf);
+    Params {
+        w1,
+        b1: Array1::zeros(HIDDEN),
+        fir,
+        w2,
+        b2,
     }
-    (xb, yb)
 }
 
-fn step_minibatch(
-    w: &mut Weights,
-    adam: &mut ([Vec<f64>; 4], [Vec<f64>; 4], usize),
-    buf: (&[f32], &[[bool; 2]]),
-    batch: &[usize],
-    total_steps: usize,
-    ref_batch: usize,
-) {
-    let ((xb, yb), dim, inv_bs) = (buf, w.0.nrows(), 1.0 / batch.len() as f64);
-    let (gw1, gb1, gw2, gb2) = batch
-        .par_chunks(GRAD_CHUNK)
-        .map(|sub| {
-            let z =
-                Array2::from_shape_fn((sub.len(), dim), |(r, j)| f64::from(xb[sub[r] * dim + j]));
-            let pre = z.dot(&w.0) + &w.1;
-            let act = pre.mapv(gelu);
-            let logits = act.dot(&w.2) + &w.3;
-            let d_out = Array2::from_shape_fn((sub.len(), 2), |(r, c)| {
-                (sigmoid(logits[(r, c)]) - f64::from(u8::from(yb[sub[r]][c]))) * inv_bs
-            });
-            let mut d_h = d_out.dot(&w.2.t());
-            d_h.zip_mut_with(&pre, |dh, &p| *dh *= gelu_grad(p));
-            (
-                z.t().dot(&d_h),
-                d_h.sum_axis(Axis(0)),
-                act.t().dot(&d_out),
-                d_out.sum_axis(Axis(0)),
-            )
-        })
-        .reduce(
-            || {
-                (
-                    Array2::zeros((dim, HIDDEN)),
-                    Array1::zeros(HIDDEN),
-                    Array2::zeros((HIDDEN, 2)),
-                    Array1::zeros(2),
-                )
-            },
-            |mut a, b| {
-                a.0 += &b.0;
-                a.1 += &b.1;
-                a.2 += &b.2;
-                a.3 += &b.3;
-                a
-            },
-        );
-    let progress = (adam.2 as f64 / total_steps.max(1) as f64).min(1.0);
-    let lr = (LR_MIN + 0.5 * (LR_MAX - LR_MIN) * (1.0 + (std::f64::consts::PI * progress).cos()))
-        * (batch.len() as f64 / ref_batch.max(1) as f64);
-    adam.2 += 1;
-    let (bc1, bc2) = (
-        1.0 - 0.9_f64.powi(adam.2 as i32),
-        1.0 - 0.999_f64.powi(adam.2 as i32),
+fn zero_params(dim: usize) -> Params {
+    Params {
+        w1: Array2::zeros((dim, HIDDEN)),
+        b1: Array1::zeros(HIDDEN),
+        fir: Array2::zeros((HIDDEN, FIR_LEN)),
+        w2: Array2::zeros((HIDDEN, 2)),
+        b2: Array1::zeros(2),
+    }
+}
+
+fn chunk_grad(
+    p: &Params,
+    c: &TrainingContig<'_>,
+    task: Task,
+    extractor: &dyn FeatureExtractor,
+    masks: &Masks,
+    norm: (&[f64], &[f64], f64),
+    buf: &mut Vec<f64>,
+) -> Params {
+    let ((ci, start, len), (means, inv_stds, inv_bs)) = (task, norm);
+    let n_sites = num_site_positions(c.seq.len());
+    let ext_lo = start.saturating_sub(FIR_RADIUS);
+    let ext_len = (start + len + FIR_RADIUS).min(n_sites) - ext_lo;
+    let x = extract_oriented(
+        c.seq,
+        ext_lo,
+        ext_len,
+        c.strand,
+        extractor,
+        Some((means, inv_stds)),
+        buf,
     );
-    let params = [
-        w.0.as_slice_mut().unwrap(),
-        w.1.as_slice_mut().unwrap(),
-        w.2.as_slice_mut().unwrap(),
-        w.3.as_slice_mut().unwrap(),
-    ];
-    let grads = [
-        gw1.as_slice().unwrap(),
-        gb1.as_slice().unwrap(),
-        gw2.as_slice().unwrap(),
-        gb2.as_slice().unwrap(),
-    ];
-    for (k, (p, g)) in params.into_iter().zip(grads).enumerate() {
-        let decay = if k % 2 == 0 { WD } else { 0.0 };
-        for i in 0..p.len() {
-            adam.0[k][i] = 0.9 * adam.0[k][i] + 0.1 * g[i];
-            adam.1[k][i] = 0.999 * adam.1[k][i] + 0.001 * g[i] * g[i];
-            p[i] = p[i] * (1.0 - lr * decay)
-                - lr * (adam.0[k][i] / bc1) / ((adam.1[k][i] / bc2).sqrt() + 1e-8);
+
+    let pre = x.dot(&p.w1) + &p.b1;
+    let h = pre.mapv(gelu);
+    let c0 = core_offset(ext_lo, ext_len, start, len, c.strand);
+    let f = apply_fir(&h, &p.fir, c0, len);
+    let logits = f.dot(&p.w2) + &p.b2;
+
+    let mut d_out = Array2::zeros((len, 2));
+    for r in 0..len {
+        let row = if c.strand == Strand::Plus {
+            r
+        } else {
+            len - 1 - r
+        };
+        for k in 0..2 {
+            let y = f64::from(u8::from(masks[k][ci][start + r]));
+            d_out[(row, k)] = (sigmoid(logits[(row, k)]) - y) * inv_bs;
         }
+    }
+
+    let dw2 = f.t().dot(&d_out);
+    let db2 = d_out.sum_axis(Axis(0));
+    let df = d_out.dot(&p.w2.t());
+
+    let (hs, dfs, fs) = (
+        h.as_slice().unwrap(),
+        df.as_slice().unwrap(),
+        p.fir.as_slice().unwrap(),
+    );
+    let mut dfir = vec![0.0f64; HIDDEN * FIR_LEN];
+    let mut dh = vec![0.0f64; ext_len * HIDDEN];
+    let rad = FIR_RADIUS as isize;
+    for r in 0..len {
+        let ti = (c0 + r) as isize;
+        let df_off = r * HIDDEN;
+        for m in 0..FIR_LEN {
+            let src = ti + m as isize - rad;
+            if src >= 0 && (src as usize) < ext_len {
+                let s_off = (src as usize) * HIDDEN;
+                for ch in 0..HIDDEN {
+                    let g = dfs[df_off + ch];
+                    dfir[ch * FIR_LEN + m] += g * hs[s_off + ch];
+                    dh[s_off + ch] += g * fs[ch * FIR_LEN + m];
+                }
+            }
+        }
+    }
+    let mut dh_arr = Array2::from_shape_vec((ext_len, HIDDEN), dh).unwrap();
+    dh_arr.zip_mut_with(&pre, |v, &z| *v *= gelu_grad(z));
+    Params {
+        w1: x.t().dot(&dh_arr),
+        b1: dh_arr.sum_axis(Axis(0)),
+        fir: Array2::from_shape_vec((HIDDEN, FIR_LEN), dfir).unwrap(),
+        w2: dw2,
+        b2: db2,
     }
 }
 
@@ -437,31 +501,30 @@ fn find_thresholds(
     pos: [usize; 2],
     degen: [bool; 2],
 ) -> [f64; 2] {
-    let dim = extractor.dim();
     let mut cands = tasks
         .par_iter()
         .fold(
-            || (vec![0.0f64; CHUNK * dim], [Vec::new(), Vec::new()]),
-            |(mut raw, mut acc), &(ci, start, len)| {
-                extractor.extract_chunk(
-                    contigs[ci].seq,
-                    start,
-                    len,
-                    contigs[ci].strand,
-                    &mut raw[..len * dim],
-                );
-                let logits = forward_raw(prov, &raw[..len * dim], len);
+            || (Vec::<f64>::new(), [Vec::new(), Vec::new()]),
+            |(mut buf, mut acc), &(ci, start, len)| {
+                let c = &contigs[ci];
+                let logits =
+                    forward_chunk(&prov.p, c.seq, start, len, c.strand, extractor, &mut buf);
                 for r in 0..len {
-                    for h in 0..2 {
-                        if !degen[h] {
-                            let p = sigmoid(logits[(r, h)]);
+                    let row = if c.strand == Strand::Plus {
+                        r
+                    } else {
+                        len - 1 - r
+                    };
+                    for k in 0..2 {
+                        if !degen[k] {
+                            let p = sigmoid(logits[(row, k)]);
                             if p >= 0.01 {
-                                acc[h].push((p, masks[h][ci][start + r]));
+                                acc[k].push((p, masks[k][ci][start + r]));
                             }
                         }
                     }
                 }
-                (raw, acc)
+                (buf, acc)
             },
         )
         .map(|(_, acc)| acc)
@@ -495,46 +558,87 @@ impl SpliceTrainer for Trainer {
         let (tasks, masks, total, pos) = prepare_tasks(contigs);
         let (means, inv_stds) = compute_stats(contigs, extractor, &tasks, total);
         let degen = pos.map(|p| total == 0 || p == 0 || p >= total);
-        let mut w = init_weights(dim, total, pos);
+        let mut p = init_params(dim, total, pos);
 
         if total > 0 && (!degen[0] || !degen[1]) {
-            let lens = [w.0.len(), w.1.len(), w.2.len(), w.3.len()];
-            let mut adam = (lens.map(|n| vec![0.0; n]), lens.map(|n| vec![0.0; n]), 0);
-            let mut seed = 42u64;
-            let spe = total.div_ceil(BATCH).max(1);
+            let lens = [p.w1.len(), p.b1.len(), p.fir.len(), p.w2.len(), p.b2.len()];
+            let (mut m1, mut m2, mut step, mut seed) = (
+                lens.map(|n| vec![0.0; n]),
+                lens.map(|n| vec![0.0; n]),
+                0,
+                42u64,
+            );
+            let spe = tasks.len().div_ceil(CHUNKS_PER_BATCH).max(1);
             let epochs = EPOCHS.max(MIN_STEPS.div_ceil(spe));
-            let (total_steps, ref_batch) = (epochs * spe, total.clamp(1, BATCH));
+            let (total_steps, ref_sites) = (epochs * spe, total.clamp(1, CHUNK * CHUNKS_PER_BATCH));
             let mut order: Vec<usize> = (0..tasks.len()).collect();
             for _ in 0..epochs {
                 shuffle(&mut seed, &mut order);
-                for grp in order.chunks(BLOCKS_PER_BUF) {
-                    let (xb, yb) = extract_buffer(
-                        contigs,
-                        extractor,
-                        &tasks,
-                        grp,
-                        &masks,
-                        (&means, &inv_stds),
-                    );
-                    let mut perm: Vec<usize> = (0..yb.len()).collect();
-                    shuffle(&mut seed, &mut perm);
-                    for batch in perm.chunks(BATCH) {
-                        step_minibatch(
-                            &mut w,
-                            &mut adam,
-                            (&xb, &yb),
-                            batch,
-                            total_steps,
-                            ref_batch,
+                for grp in order.chunks(CHUNKS_PER_BATCH) {
+                    let bs: usize = grp.iter().map(|&ti| tasks[ti].2).sum();
+                    let inv_bs = 1.0 / bs.max(1) as f64;
+                    let grad = grp
+                        .par_iter()
+                        .map_init(Vec::<f64>::new, |buf, &ti| {
+                            let task = tasks[ti];
+                            chunk_grad(
+                                &p,
+                                &contigs[task.0],
+                                task,
+                                extractor,
+                                &masks,
+                                (&means, &inv_stds, inv_bs),
+                                buf,
+                            )
+                        })
+                        .reduce(
+                            || zero_params(dim),
+                            |mut a, b| {
+                                a.w1 += &b.w1;
+                                a.b1 += &b.b1;
+                                a.fir += &b.fir;
+                                a.w2 += &b.w2;
+                                a.b2 += &b.b2;
+                                a
+                            },
                         );
+                    let progress = (step as f64 / total_steps.max(1) as f64).min(1.0);
+                    let lr = (LR_MIN
+                        + 0.5
+                            * (LR_MAX - LR_MIN)
+                            * (1.0 + (std::f64::consts::PI * progress).cos()))
+                        * (bs as f64 / ref_sites as f64);
+                    step += 1;
+                    let (bc1, bc2) = (1.0 - 0.9_f64.powi(step), 1.0 - 0.999_f64.powi(step));
+                    let ps = [
+                        (p.w1.as_slice_mut().unwrap(), WD),
+                        (p.b1.as_slice_mut().unwrap(), 0.0),
+                        (p.fir.as_slice_mut().unwrap(), WD),
+                        (p.w2.as_slice_mut().unwrap(), WD),
+                        (p.b2.as_slice_mut().unwrap(), 0.0),
+                    ];
+                    let gs = [
+                        grad.w1.as_slice().unwrap(),
+                        grad.b1.as_slice().unwrap(),
+                        grad.fir.as_slice().unwrap(),
+                        grad.w2.as_slice().unwrap(),
+                        grad.b2.as_slice().unwrap(),
+                    ];
+                    for (k, ((pv, wd), gv)) in ps.into_iter().zip(gs).enumerate() {
+                        for i in 0..pv.len() {
+                            m1[k][i] = 0.9 * m1[k][i] + 0.1 * gv[i];
+                            m2[k][i] = 0.999 * m2[k][i] + 0.001 * gv[i] * gv[i];
+                            pv[i] = pv[i] * (1.0 - lr * wd)
+                                - lr * (m1[k][i] / bc1) / ((m2[k][i] / bc2).sqrt() + 1e-8);
+                        }
                     }
                 }
             }
         }
         for h in 0..2 {
             if degen[h] {
-                w.2.column_mut(h).fill(0.0);
-                w.3[h] = if total > 0 && pos[h] >= total {
+                p.w2.column_mut(h).fill(0.0);
+                p.b2[h] = if total > 0 && pos[h] >= total {
                     DEGEN_LOGIT
                 } else {
                     -DEGEN_LOGIT
@@ -543,14 +647,14 @@ impl SpliceTrainer for Trainer {
         }
         for i in 0..dim {
             for j in 0..HIDDEN {
-                let v = w.0[(i, j)] * inv_stds[i];
-                w.0[(i, j)] = v;
-                w.1[j] -= v * means[i];
+                let v = p.w1[(i, j)] * inv_stds[i];
+                p.w1[(i, j)] = v;
+                p.b1[j] -= v * means[i];
             }
         }
-        let prov = build_model(extractor.config().clone(), w.clone(), [0.5, 0.5]).unwrap();
+        let prov = build_model(extractor.config().clone(), p.clone(), [0.5, 0.5]).unwrap();
         let thresholds = find_thresholds(&prov, contigs, extractor, &tasks, &masks, pos, degen);
-        Box::new(build_model(extractor.config().clone(), w, thresholds).unwrap())
+        Box::new(build_model(extractor.config().clone(), p, thresholds).unwrap())
     }
 }
 
@@ -571,11 +675,13 @@ fn save_model<W: Write + ?Sized>(m: &Model, w: &mut W, l: &str) -> Result<(), St
         MAGIC.to_owned(),
         format!("scales={}", ju(&m.config.scales)),
         format!("cycles={}", ju(&m.config.cycles)),
-        format!("hidden={}", m.b1.len()),
-        format!("w1={}", jf(m.w1.as_slice().unwrap())),
-        format!("b1={}", jf(m.b1.as_slice().unwrap())),
-        format!("w2={}", jf(m.w2.as_slice().unwrap())),
-        format!("b2={}", jf(m.b2.as_slice().unwrap())),
+        format!("hidden={}", m.p.b1.len()),
+        format!("fir_len={}", m.p.fir.ncols()),
+        format!("w1={}", jf(m.p.w1.as_slice().unwrap())),
+        format!("b1={}", jf(m.p.b1.as_slice().unwrap())),
+        format!("fir={}", jf(m.p.fir.as_slice().unwrap())),
+        format!("w2={}", jf(m.p.w2.as_slice().unwrap())),
+        format!("b2={}", jf(m.p.b2.as_slice().unwrap())),
         format!("thresholds={}", jf(&m.thresholds)),
     ] {
         writeln!(w, "{line}").map_err(|err| format!("{l}: {err}"))?;
@@ -627,20 +733,34 @@ fn load_model<R: BufRead + ?Sized>(r: &mut R, l: &str) -> Result<Model, String> 
         cycles: parse_csv(get("cycles")?, pu)?,
     };
     cfg.validate().map_err(|e| format!("{l}: {e}"))?;
-    let (dim, h) = (
+    let (dim, h, klen) = (
         cfg.valid_pairs().len() * 2 * NUM_MAPPINGS,
         pu(get("hidden")?)?,
+        pu(get("fir_len")?)?,
     );
     let w1 = Array2::from_shape_vec((dim, h), parse_csv(get("w1")?, pf)?)
         .map_err(|_| format!("{l}: invalid w1"))?;
     let b1 = Array1::from_vec(parse_csv(get("b1")?, pf)?);
+    let fir = Array2::from_shape_vec((h, klen), parse_csv(get("fir")?, pf)?)
+        .map_err(|_| format!("{l}: invalid fir"))?;
     let w2 = Array2::from_shape_vec((h, 2), parse_csv(get("w2")?, pf)?)
         .map_err(|_| format!("{l}: invalid w2"))?;
     let b2 = Array1::from_vec(parse_csv(get("b2")?, pf)?);
     let th: [f64; 2] = parse_csv(get("thresholds")?, pf)?
         .try_into()
         .map_err(|_| format!("{l}: invalid thresholds"))?;
-    build_model(cfg, (w1, b1, w2, b2), th).map_err(|e| format!("{l}: {e}"))
+    build_model(
+        cfg,
+        Params {
+            w1,
+            b1,
+            fir,
+            w2,
+            b2,
+        },
+        th,
+    )
+    .map_err(|e| format!("{l}: {e}"))
 }
 
 #[derive(Clone, Copy, Debug, Default)]

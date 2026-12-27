@@ -343,14 +343,14 @@ fn unit_mlp_trainer_model_and_store() {
             .is_empty()
     );
 
-    let const_seq = PackedSeq::from_codes(&[0; 120]);
+    let const_seq = PackedSeq::from_codes(&[0; 250]);
     let flat_model = Trainer.train(
         &[TrainingContig {
             seqid: "flat",
             seq: &const_seq,
             strand: Strand::Plus,
             labels: &SiteLabels {
-                donors: vec![60],
+                donors: vec![125],
                 acceptors: vec![],
             },
         }],
@@ -377,7 +377,7 @@ fn unit_mlp_trainer_model_and_store() {
     let bad_p = temp_path("bad.surf.model");
     std::fs::write(&bad_p, "corrupt\n").unwrap();
     assert!(ModelStore.load(&bad_p).is_err());
-    std::fs::write(&bad_p, "surf-mlp-v1\nscales=4\n").unwrap();
+    std::fs::write(&bad_p, "surf-fir-v1\nscales=4\n").unwrap();
     assert!(ModelStore.load(&bad_p).is_err());
     let _ = std::fs::remove_file(&bad_p);
 }
