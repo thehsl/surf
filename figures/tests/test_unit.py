@@ -191,6 +191,19 @@ class TestWaveletSignalUnit(unittest.TestCase):
         np.testing.assert_array_equal(yt, y)
         self.assertTrue(float(probs[2:].min()) > float(probs[:2].max()))
 
+        yt_all, probs_all = ablation_ss_plots.fit_eval_ablation(split, [0, 1], seed=0)
+        np.testing.assert_array_equal(yt_all, yt)
+        np.testing.assert_array_equal(probs_all, probs)
+
+        x_mix = np.array([[-2.0, 0.0], [-1.0, 0.0], [1.0, 0.0], [2.0, 0.0]], np.float32)
+        mix_split = wavelet_signal.SplitData(
+            x_fit=x_mix, y_fit=y, x_eval=x_mix, y_eval=y
+        )
+        _, probs_sig = ablation_ss_plots.fit_eval_ablation(mix_split, [0], seed=0)
+        _, probs_zero = ablation_ss_plots.fit_eval_ablation(mix_split, [1], seed=0)
+        self.assertTrue(float(probs_sig[2:].min()) > float(probs_sig[:2].max()))
+        np.testing.assert_allclose(probs_zero, np.full(4, 0.5), atol=1e-6)
+
 
 class TestStackedPlotsUnit(unittest.TestCase):
     def test_sort_intervals_and_merge_closed(self) -> None:

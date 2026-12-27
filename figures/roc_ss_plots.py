@@ -59,7 +59,7 @@ def fit_eval_mlp(
     n, dim = xf.shape
     mean = xf.mean(axis=0)
     sd = xf.std(axis=0)
-    inv_sd = np.where(sd > EPS, 1.0 / sd, 0.0)
+    inv_sd = np.divide(1.0, sd, out=np.zeros_like(sd), where=sd > EPS)
     xf_s = (xf - mean) * inv_sd
     xe_s = (
         (split.x_eval.astype(np.float64) - mean) * inv_sd if len(split.x_eval) else xf_s
