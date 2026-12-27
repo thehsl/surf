@@ -1,0 +1,40 @@
+# Whole Genome Datasets (data/whole_genome)
+# Updated: 2026-12-27 (arabidopsis, rice, human replaced from PBS /data1/HS/261227-surf-figure3-bench/data/)
+
+arabidopsis
+  species: Arabidopsis thaliana (ecotype Col-0)
+  source: GCA_978657495.1 (TAIR12 / Col-CC v2; byte-identical to GCA_028009825.2 Col-CC)
+  assembly: TAIR12 / Col-CC v2 (5 nuclear chromosomes OZ408683.1-OZ408687.1, 142,481,245 bp, N=0)
+  annotation: TAIR12 submitted annotation (2026-02-09)
+  fasta: https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/978/657/495/GCA_978657495.1_TAIR12/ (arabidopsis.col-cc.fasta.gz, sha256=305730131386cf53043ae26d6d209ca938066ee2a63b0c71505f28ab16146657)
+  gff3: https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/978/657/495/GCA_978657495.1_TAIR12/ (arabidopsis.col-cc.gff3.gz, sha256=356020254d6121b6ec154cc450e7433caf2acf71ab2f977c7834a08ac1890812)
+
+rice
+  species: Oryza sativa Japonica Group (cv. Nipponbare)
+  source: NCBI RefSeq (GCF_034140825.1 / ASM3414082v1)
+  assembly: AGIS1.0 / T2T-NIP (15 seqs: 12 nuclear NC_089035.1-NC_089046.1 + MT/Pltd/B1, 386,337,859 bp, N=1)
+  annotation: NCBI RefSeq GCF_034140825.1-RS_2024_06 (2024-06-21)
+  fasta: https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/034/140/825/GCF_034140825.1_ASM3414082v1/ (rice.agis1.0.fasta.gz, sha256=4288799e64966b77f6e73346d1a68b4ae33bfcdcf43867db558faa0ab0a34ed4)
+  gff3: https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/034/140/825/GCF_034140825.1_ASM3414082v1/ (rice.agis1.0.gff3.gz, sha256=452fa68cd157694276d485f87c4fa9d922220e720e98d28e6230fb4f1be91019)
+
+human
+  species: Homo sapiens (CHM13 + NA24385 chrY)
+  source: NCBI RefSeq (GCF_009914755.1)
+  assembly: T2T-CHM13v2.0 (24 nuclear chromosomes NC_060925.1-NC_060948.1, 3,117,275,501 bp, N=0)
+  annotation: NCBI RefSeq GCF_009914755.1-RS_2026_11 (2026-11-07)
+  fasta: https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/009/914/755/GCF_009914755.1_T2T-CHM13v2.0/ (human.t2t-chm13v2.0.fasta.gz, sha256=1e57906a609bf97fdb8e23120e6e6ab4f9a516fb6d28276086e890f1ea4c8370)
+  gff3: https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/009/914/755/GCF_009914755.1_T2T-CHM13v2.0/ (human.t2t-chm13v2.0.gff3.gz, sha256=2dcea8e998a18269aa5909e8ffda82b70f2f4f6cb67736c2e374b71236538694)
+
+celegans
+  species: Caenorhabditis elegans
+  source: NCBI RefSeq (GCF_000002985.6) [unchanged; CGC1 files not present on PBS]
+  assembly: WBcel235
+  fasta: https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/002/985/GCF_000002985.6_WBcel235/GCF_000002985.6_WBcel235_genomic.fna.gz
+  gff3: https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/002/985/GCF_000002985.6_WBcel235/GCF_000002985.6_WBcel235_genomic.gff.gz
+
+fly
+  species: Drosophila melanogaster
+  source: NCBI RefSeq (GCF_000001215.4) [unchanged]
+  assembly: Release 6 plus ISO1 MT
+  fasta: https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/001/215/GCF_000001215.4_Release_6_plus_ISO1_MT/GCF_000001215.4_Release_6_plus_ISO1_MT_genomic.fna.gz
+  gff3: https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/001/215/GCF_000001215.4_Release_6_plus_ISO1_MT/GCF_000001215.4_Release_6_plus_ISO1_MT_genomic.gff.gz

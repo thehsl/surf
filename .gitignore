@@ -11,7 +11,7 @@ wheels/
 .venv/
 
 # Big datasets
-data/whole_genome/
+data/whole_genome/*
 !data/whole_genome/versions.txt
 
 # Plots

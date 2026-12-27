@@ -15,7 +15,7 @@ plt.rcParams["svg.fonttype"] = "none"
 
 SITE_KEYS: tuple[str, str] = ("5'SS", "3'SS")
 
-SPECIES_4: tuple[tuple[str, str, str, str, str], ...] = (
+SPECIES_5: tuple[tuple[str, str, str, str, str], ...] = (
     (
         "arabidopsis",
         "At",
@@ -29,6 +29,13 @@ SPECIES_4: tuple[tuple[str, str, str, str, str], ...] = (
         "data/whole_genome/rice.fasta",
         "data/whole_genome/rice.gff3",
         "#169243",
+    ),
+    (
+        "celegans",
+        "Ce",
+        "data/whole_genome/celegans.fasta",
+        "data/whole_genome/celegans.gff3",
+        "#7b4ea3",
     ),
     (
         "fly",
