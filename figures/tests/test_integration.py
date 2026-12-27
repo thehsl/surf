@@ -23,18 +23,16 @@ def build_synthetic_dataset(root: Path) -> tuple[str, str, str, str, str]:
     seq_parts: list[str] = []
     gff_lines = ["##gff-version 3"]
     pos = 0
-    for idx in range(16):
-        flank = "GCGCGCGCGCGCGCGC"
-        ex1 = "GCCGCCGCCGCCGCCGCCGCCGCC"
+    bases = "ACGT"
+    for idx in range(64):
+        flank = "".join(bases[(idx + j * 3) % 4] for j in range(16))
+        ex1 = "".join(bases[(idx + j) % 2 + 1] for j in range(24))
         donor = "GCAAGT" if idx % 4 == 0 else "GTAAGT"
-        intron = (
-            donor
-            + ("ATATATATATATATATAT" if idx % 2 == 0 else "TTTTTTATATTTTTTTAT")
-            + "TTTTTTTCAG"
-        )
-        ex2 = "CGGCGGCGGCGGCGGCGGCGGCGG"
+        mid = "".join(bases[(idx * 5 + j * 7) % 4] for j in range(18))
+        intron = donor + mid + "TTTTTTTCAG"
+        ex2 = "".join(bases[(idx + j + 1) % 2 + 1] for j in range(24))
         block = flank + ex1 + intron + ex2 + flank
-        strand = "+" if idx < 8 else "-"
+        strand = "+" if idx < 32 else "-"
         if strand == "-":
             _, codes = wavelet_signal.encode_dna(block)
             block = "".join("ACGTN"[int(c)] for c in wavelet_signal.revcomp(codes))
@@ -70,12 +68,12 @@ class TestFiguresIntegration(unittest.TestCase):
 
             lda_out = root / "lda.svg"
             lda_ss_plots.plot_3class_lda(
-                ds, lda_out, fit_samples=8, eval_samples=8, seed=0, cfg=cfg
+                ds, lda_out, fit_samples=32, eval_samples=32, seed=0, cfg=cfg
             )
             self.assertTrue(lda_out.exists())
 
             rows = lda_ss_loadings_plots.compute_loading_rows(
-                ds, cfg, fit_samples=8, seed=0
+                ds, cfg, fit_samples=32, seed=0
             )
             self.assertTrue(len(rows) > 0)
             load_out = root / "loadings.svg"
@@ -84,7 +82,7 @@ class TestFiguresIntegration(unittest.TestCase):
 
             roc_out = root / "roc.svg"
             roc_ss_plots.plot_roc(
-                roc_out, datasets=ds, cfg=cfg, fit_samples=8, eval_samples=8, seed=0
+                roc_out, datasets=ds, cfg=cfg, fit_samples=32, eval_samples=32, seed=0
             )
             self.assertTrue(roc_out.exists())
 

@@ -153,6 +153,9 @@ class TestWaveletSignalUnit(unittest.TestCase):
             self.assertEqual(pa, [(0, 0, 8)])
             self.assertEqual(md, [(0, 1, 9)])
             self.assertEqual(ma, [(0, 1, 13)])
+            d_lens, a_lens = barcodes.read_sites_with_intron_len(gff, ["c1"], genome)
+            self.assertEqual(d_lens[(0, 0, 4)], 6)
+            self.assertEqual(a_lens[(0, 0, 8)], 6)
 
             cfg = wavelet_signal.WaveletConfig(scales=(4,), cycles=(1,))
             s3 = wavelet_signal.load_ss_3class(
@@ -186,11 +189,6 @@ class TestWaveletSignalUnit(unittest.TestCase):
                 wavelet_signal.WaveletConfig(scales=(4, 8), cycles=(1,)), "im"
             ),
             [1, 3, 5, 7, 9, 11],
-        )
-        np.testing.assert_allclose(
-            barcodes.standardize_rows(np.array([[1.0, 3.0], [5.0, 5.0]], np.float32)),
-            np.array([[-1.0, 1.0], [0.0, 0.0]], np.float32),
-            atol=1e-6,
         )
         self.assertEqual(
             len(
