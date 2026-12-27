@@ -2,23 +2,16 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
 from collections.abc import Sequence
 from itertools import pairwise
 from pathlib import Path
 from typing import Literal, TypeAlias
 
-import matplotlib
-
-matplotlib.use("Agg")
-
-import matplotlib.pyplot as plt
 import numpy as np
 import wavelet_signal
+from _plot import plt
 from numpy.typing import NDArray
 from scipy.signal import oaconvolve
-
-plt.rcParams["svg.fonttype"] = "none"
 
 Interval: TypeAlias = tuple[int, int, int, int]
 PlotName: TypeAlias = Literal["introns", "exons", "controls-gtag", "controls-aggt"]
@@ -32,8 +25,6 @@ PLOT_NAMES: tuple[PlotName, ...] = (
 )
 COMPONENTS: tuple[Component, ...] = ("re", "im")
 DEFAULT_SCALES: tuple[int, ...] = (4, 8, 16, 32, 64, 128)
-
-
 REPEAT_FEATURES: tuple[str, str] = ("repeat_region", "mobile_element")
 
 
@@ -44,16 +35,10 @@ def sort_intervals(intervals: Sequence[Interval]) -> list[Interval]:
 def merge_closed(
     spans: Sequence[tuple[int, int]],
 ) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
-    if not spans:
+    merged = wavelet_signal.merge_spans(spans)
+    if not merged:
         empty = np.empty(0, dtype=np.int64)
         return empty, empty
-    ordered = sorted(spans)
-    merged = [ordered[0]]
-    for s, e in ordered[1:]:
-        if s <= merged[-1][1] + 1:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
-        else:
-            merged.append((s, e))
     arr = np.asarray(merged, dtype=np.int64)
     return arr[:, 0], arr[:, 1]
 
@@ -63,48 +48,18 @@ def parse_exons_introns(
     name_to_id: dict[str, int],
     lens: Sequence[int],
 ) -> tuple[list[Interval], list[Interval], list[tuple[int, int, int]]]:
-    exons: set[Interval] = set()
-    repeats: list[tuple[int, int, int]] = []
-    tx_exons: dict[tuple[str, int], list[Interval]] = defaultdict(list)
-    with wavelet_signal.open_text(gff) as handle:
-        for line in handle:
-            if line.startswith("##FASTA"):
-                break
-            t = line.rstrip("\r\n")
-            if not t or t.startswith("#"):
-                continue
-            cols = t.split("\t")
-            if len(cols) != 9:
-                continue
-            cid = name_to_id.get(cols[0])
-            if cid is None:
-                continue
-            ftype = cols[2]
-            if ftype in REPEAT_FEATURES:
-                s, e = int(cols[3]), int(cols[4])
-                if 1 <= s <= e <= lens[cid]:
-                    repeats.append((cid, s, e))
-                continue
-            if ftype != "exon" or cols[6] not in ("+", "-"):
-                continue
-            s, e = int(cols[3]), int(cols[4])
-            if not (1 <= s <= e <= lens[cid]):
-                continue
-            strand = 0 if cols[6] == "+" else 1
-            iv: Interval = (cid, s, e, strand)
-            exons.add(iv)
-            for p in wavelet_signal.parse_attrs(cols[8]).get("Parent", "").split(","):
-                if p.strip():
-                    tx_exons[(p.strip(), strand)].append(iv)
+    exons, txs, repeats = wavelet_signal.read_gff_exons(
+        gff, name_to_id, lens, REPEAT_FEATURES
+    )
     if not exons:
         raise ValueError("No exon features found in GFF3")
     introns = {
-        (raw[0][0], a[2] + 1, b[1] - 1, raw[0][3])
-        for raw in tx_exons.values()
-        for a, b in pairwise(sorted(set(raw), key=lambda x: (x[1], x[2])))
-        if b[1] - 1 >= a[2] + 1
+        (cid, a_end + 1, b_start - 1, strand)
+        for (cid, _, strand), spans in txs.items()
+        for (_, a_end), (b_start, _) in pairwise(spans)
+        if b_start - 1 >= a_end + 1
     }
-    return sort_intervals(list(exons)), sort_intervals(list(introns)), repeats
+    return sort_intervals(exons), sort_intervals(list(introns)), repeats
 
 
 def sample_motif_controls(
@@ -149,13 +104,12 @@ def sample_motif_controls(
             break
         nxt: list[int] = []
         for ri in remaining:
-            rlen = target_lengths[ri]
             si = int(rng.random() >= 0.5)
             placed: Interval | None = None
             if len(cand_pos[si]) and len(end_sites[si]):
                 pick = int(rng.integers(0, len(cand_pos[si])))
                 cid, start = int(cand_cid[si][pick]), int(cand_pos[si][pick])
-                end = start + rlen - 1
+                end = start + target_lengths[ri] - 1
                 gs, ge = offs[cid] + start, offs[cid] + end
                 if end + end_margin <= lens[cid]:
                     ei = int(np.searchsorted(end_sites[si], ge))
@@ -191,10 +145,9 @@ def scalogram(
     out = np.empty((len(codes), len(scales)), dtype=np.float32)
     for j, w in enumerate(scales):
         kernel = wavelet_signal.cycle_wavelet(w, cycle)[::-1].conj()
-        off = w - w // 2
+        off = w // 2
         coeff = oaconvolve(sig, kernel, mode="full")[off : off + len(codes)]
-        vals = coeff.imag if component == "im" else coeff.real
-        out[:, j] = vals.astype(np.float32)
+        out[:, j] = (coeff.imag if component == "im" else coeff.real).astype(np.float32)
     return out
 
 
@@ -246,8 +199,7 @@ def render_stacked(
     extent = (-radius - 0.5, radius + 0.5, 0, interval_count)
     finite = data[np.isfinite(data)]
     vlim = float(np.max(np.abs(finite))) if finite.size else 1.0
-    if vlim <= 0.0:
-        vlim = 1.0
+    vlim = vlim if vlim > 0.0 else 1.0
     fig, axes = plt.subplots(
         1,
         len(scales),
@@ -314,21 +266,21 @@ def plot_stacked(
     for name in plots:
         if name == "exons":
             groups[name] = exons
-        elif name == "introns":
+        elif name in ("introns", "controls-gtag"):
             if not introns:
                 raise ValueError("No intron features found in GFF3")
-            groups[name] = introns
-        elif name == "controls-gtag":
-            if not introns:
-                raise ValueError("No intron features found in GFF3")
-            groups[name] = sample_motif_controls(
-                [e - s + 1 for _, s, e, _ in introns],
-                *merge_closed(ex_spans + in_spans + rep_spans),
-                lens,
-                offs,
-                seqs,
-                gtag=True,
-                seed=seed,
+            groups[name] = (
+                introns
+                if name == "introns"
+                else sample_motif_controls(
+                    [e - s + 1 for _, s, e, _ in introns],
+                    *merge_closed(ex_spans + in_spans + rep_spans),
+                    lens,
+                    offs,
+                    seqs,
+                    gtag=True,
+                    seed=seed,
+                )
             )
         elif name == "controls-aggt":
             groups[name] = sample_motif_controls(

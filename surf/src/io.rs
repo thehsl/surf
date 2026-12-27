@@ -14,11 +14,14 @@ fn is_gzip(path: &Path) -> bool {
     path.to_str().is_some_and(|s| s.ends_with(".gz"))
 }
 
-fn wait_gzip(child: Option<Child>, op: &str) -> io::Result<()> {
-    if let Some(mut c) = child
-        && !c.wait()?.success()
-    {
-        return Err(io::Error::other(format!("gzip {op} failed")));
+fn finish_gzip(child: Option<Child>, op: &str, ok: bool) -> io::Result<()> {
+    if let Some(mut c) = child {
+        if !ok {
+            let _ = c.kill();
+            let _ = c.wait();
+        } else if !c.wait()?.success() {
+            return Err(io::Error::other(format!("gzip {op} failed")));
+        }
     }
     Ok(())
 }
@@ -45,10 +48,10 @@ pub fn with_reader<T>(
         let file = File::open(path).map_err(|e| format!("{label}: {e}"))?;
         (Box::new(BufReader::with_capacity(IO_BUF, file)), None)
     };
-    let out = f(&mut *reader, &label)?;
+    let res = f(&mut *reader, &label);
     drop(reader);
-    wait_gzip(child, "decompression").map_err(|e| format!("{label}: {e}"))?;
-    Ok(out)
+    finish_gzip(child, "decompression", res.is_ok()).map_err(|e| format!("{label}: {e}"))?;
+    res
 }
 
 pub fn with_writer(
@@ -73,10 +76,11 @@ pub fn with_writer(
     } else {
         (Box::new(BufWriter::with_capacity(IO_BUF, file)), None)
     };
-    f(&mut *writer, &label)?;
-    writer.flush().map_err(|e| format!("{label}: {e}"))?;
+    let res =
+        f(&mut *writer, &label).and_then(|()| writer.flush().map_err(|e| format!("{label}: {e}")));
     drop(writer);
-    wait_gzip(child, "compression").map_err(|e| format!("{label}: {e}"))
+    finish_gzip(child, "compression", res.is_ok()).map_err(|e| format!("{label}: {e}"))?;
+    res
 }
 
 #[derive(Parser, Debug)]
@@ -87,24 +91,21 @@ struct RawCli {
     fasta: PathBuf,
     #[arg(
         short = 'g',
-        long = "gff",
+        long,
         requires = "train",
+        conflicts_with = "model",
         required_if_eq("train", "true")
     )]
     gff: Option<PathBuf>,
-    #[arg(
-        long = "model",
-        conflicts_with = "train",
-        required_unless_present("train")
-    )]
+    #[arg(long, conflicts_with = "train", required_unless_present("train"))]
     model: Option<PathBuf>,
-    #[arg(short = 'o', long = "output")]
+    #[arg(short = 'o', long)]
     output: Option<PathBuf>,
-    #[arg(long = "scales", conflicts_with = "window")]
+    #[arg(long, conflicts_with = "window")]
     scales: Option<String>,
-    #[arg(short = 'w', long = "window", conflicts_with = "scales")]
+    #[arg(short = 'w', long, conflicts_with = "scales")]
     window: Option<usize>,
-    #[arg(long = "cycles")]
+    #[arg(long)]
     cycles: Option<String>,
 }
 
@@ -117,10 +118,10 @@ pub struct WaveletOverrides {
 impl WaveletOverrides {
     pub fn apply_or_default(&self) -> Result<WaveletConfig, String> {
         let mut cfg = WaveletConfig::default_config();
-        if let Some(ref s) = self.scales {
+        if let Some(s) = &self.scales {
             cfg.scales.clone_from(s);
         }
-        if let Some(ref c) = self.cycles {
+        if let Some(c) = &self.cycles {
             cfg.cycles.clone_from(c);
         }
         cfg.validate()?;
@@ -131,19 +132,17 @@ impl WaveletOverrides {
         &self,
         model_cfg: Option<&WaveletConfig>,
     ) -> Result<WaveletConfig, String> {
-        match model_cfg {
-            Some(mc) => {
-                if self.scales.as_ref().is_some_and(|s| s != &mc.scales) {
-                    return Err("CLI --scales/-w does not match trained model scales".into());
-                }
-                if self.cycles.as_ref().is_some_and(|c| c != &mc.cycles) {
-                    return Err("CLI --cycles does not match trained model cycles".into());
-                }
-                mc.validate()?;
-                Ok(mc.clone())
-            }
-            None => self.apply_or_default(),
+        let Some(mc) = model_cfg else {
+            return self.apply_or_default();
+        };
+        if self.scales.as_ref().is_some_and(|s| s != &mc.scales) {
+            return Err("CLI --scales/-w does not match trained model scales".into());
         }
+        if self.cycles.as_ref().is_some_and(|c| c != &mc.cycles) {
+            return Err("CLI --cycles does not match trained model cycles".into());
+        }
+        mc.validate()?;
+        Ok(mc.clone())
     }
 }
 
@@ -191,25 +190,18 @@ fn build_cli(raw: RawCli) -> Result<CliCommand, String> {
     let overrides = WaveletOverrides { scales, cycles };
     let wavelet = overrides.apply_or_default()?;
     if raw.train {
-        let gff = raw
-            .gff
-            .ok_or_else(|| "argument --gff is required with --train".to_owned())?;
         Ok(CliCommand::Train(TrainArgs {
             fasta: raw.fasta,
-            gff,
+            gff: raw.gff.ok_or("argument --gff is required with --train")?,
             output: raw.output,
             wavelet,
         }))
     } else {
-        if raw.gff.is_some() {
-            return Err("argument --gff requires --train".into());
-        }
-        let model = raw
-            .model
-            .ok_or_else(|| "argument --model is required for prediction".to_owned())?;
         Ok(CliCommand::Predict(PredictArgs {
             fasta: raw.fasta,
-            model,
+            model: raw
+                .model
+                .ok_or("argument --model is required for prediction")?,
             output: raw.output,
             overrides,
         }))

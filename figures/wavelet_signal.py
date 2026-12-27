@@ -103,12 +103,14 @@ class WaveletConfig:
     def validate(self) -> None:
         if not self.scales or not self.cycles:
             raise ValueError("scales and cycles must be non-empty")
-        for w in self.scales:
-            if w < 3:
-                raise ValueError(f"scale must be >= 3: {w}")
-        for m in self.cycles:
-            if m < 0:
-                raise ValueError(f"cycle must be >= 0: {m}")
+        if len(set(self.scales)) != len(self.scales):
+            raise ValueError("scales must not contain duplicates")
+        if len(set(self.cycles)) != len(self.cycles):
+            raise ValueError("cycles must not contain duplicates")
+        if any(w < 3 for w in self.scales):
+            raise ValueError("scale must be >= 3")
+        if any(m < 0 for m in self.cycles):
+            raise ValueError("cycle must be >= 0")
         if not self.valid_pairs():
             raise ValueError(
                 "no valid (scale, cycle) pair satisfies cycle <= scale // 2"
@@ -123,13 +125,15 @@ class WaveletConfig:
     ) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]:
         self.validate()
         scale_pos = {w: idx for idx, w in enumerate(self.scales)}
-        rows = [
-            (scale_pos[w], mi, part)
-            for mi in range(len(ALL_MAPPINGS))
-            for w, _ in self.valid_pairs()
-            for part in (0, 1)
-        ]
-        arr = np.asarray(rows, dtype=np.int64)
+        arr = np.asarray(
+            [
+                (scale_pos[w], mi, part)
+                for mi in range(len(ALL_MAPPINGS))
+                for w, _ in self.valid_pairs()
+                for part in (0, 1)
+            ],
+            dtype=np.int64,
+        )
         return arr[:, 0], arr[:, 1], arr[:, 2]
 
 
@@ -162,7 +166,7 @@ def extract_centered_windows(
         return np.empty((0, window_len), dtype=np.uint8)
     if len(codes) == 0:
         return np.full((len(t), window_len), 4, dtype=np.uint8)
-    pos = t[:, None] + (np.arange(window_len, dtype=np.int64) - (window_len // 2 - 1))
+    pos = t[:, None] + (np.arange(window_len, dtype=np.int64) - (window_len - 1) // 2)
     valid = (pos >= 0) & (pos < len(codes))
     return np.where(valid, codes[np.clip(pos, 0, len(codes) - 1)], np.uint8(4)).astype(
         np.uint8
@@ -179,9 +183,12 @@ def wavelet_features(
     if len(t) == 0:
         return np.empty((0, cfg.dim()), dtype=np.float32)
     max_w = cfg.max_window()
+    max_left = (max_w - 1) // 2
     win = extract_centered_windows(codes, t, max_w)
-    pairs = cfg.valid_pairs()
-    kernels = [(w, (max_w - w) // 2, cycle_wavelet(w, m).conj()) for w, m in pairs]
+    kernels = [
+        (w, max_left - (w - 1) // 2, cycle_wavelet(w, m).conj())
+        for w, m in cfg.valid_pairs()
+    ]
     blocks = [
         np.stack((c.real, c.imag), axis=-1)
         for mapping in ALL_MAPPINGS
@@ -203,8 +210,7 @@ def read_fasta(path: PathInput) -> dict[str, NDArray[np.uint8]]:
         if not buf:
             raise ValueError(f"{path}: empty FASTA record '{name}'")
         seqs[name] = LUT[np.frombuffer(buf, np.uint8)].copy()
-        name = None
-        buf = bytearray()
+        name, buf = None, bytearray()
 
     with open_text(path) as handle:
         for lineno, line in enumerate(handle, 1):
@@ -239,13 +245,31 @@ def parse_attrs(text: str) -> dict[str, str]:
     return attrs
 
 
-def read_splice_sites(
+def merge_spans(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for s, e in sorted(spans):
+        if merged and s <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def read_gff_exons(
     gff: PathInput,
-    names: Sequence[str],
-    genome: dict[str, NDArray[np.uint8]],
-) -> tuple[list[Site], list[Site], list[Site], list[Site]]:
-    name_to_id = {name: cid for cid, name in enumerate(names)}
-    txs: dict[tuple[str, int], tuple[int, list[tuple[int, int]]]] = {}
+    name_to_id: dict[str, int],
+    lens: Sequence[int],
+    repeat_types: Sequence[str] = (),
+) -> tuple[
+    list[tuple[int, int, int, int]],
+    dict[tuple[int, str, int], list[tuple[int, int]]],
+    list[tuple[int, int, int]],
+]:
+    skip: set[str] = set()
+    raw_exons: list[tuple[tuple[int, int, int, int], list[str]]] = []
+    txs: dict[tuple[int, str, int], list[tuple[int, int]]] = defaultdict(list)
+    repeats: list[tuple[int, int, int]] = []
+    rep_set = set(repeat_types)
     with open_text(gff) as handle:
         for line in handle:
             if line.startswith("##FASTA"):
@@ -254,29 +278,60 @@ def read_splice_sites(
             if not t or t.startswith("#"):
                 continue
             cols = t.split("\t")
-            if len(cols) != 9 or cols[2] != "exon" or cols[6] not in ("+", "-"):
+            if len(cols) != 9:
+                continue
+            ftype = cols[2]
+            if ftype in ("gene", "pseudogene"):
+                item_id = parse_attrs(cols[8]).get("ID", "").strip()
+                if item_id:
+                    skip.add(item_id)
                 continue
             cid = name_to_id.get(cols[0])
             if cid is None:
                 continue
-            a, b = int(cols[3]), int(cols[4])
-            if a < 1 or a > b:
+            if ftype in rep_set:
+                s, e = int(cols[3]), int(cols[4])
+                if 1 <= s <= e <= lens[cid]:
+                    repeats.append((cid, s, e))
+                continue
+            if ftype != "exon" or cols[6] not in ("+", "-"):
+                continue
+            s, e = int(cols[3]), int(cols[4])
+            if not (1 <= s <= e <= lens[cid]):
                 continue
             strand = 0 if cols[6] == "+" else 1
-            for p in parse_attrs(cols[8]).get("Parent", "").split(","):
-                p = p.strip()
-                if p:
-                    txs.setdefault((p, strand), (cid, []))[1].append((a, b))
+            parents = [
+                p.strip()
+                for p in parse_attrs(cols[8]).get("Parent", "").split(",")
+                if p.strip()
+            ]
+            raw_exons.append(((cid, s, e, strand), parents))
+            for p in parents:
+                txs[(cid, p, strand)].append((s, e))
+    exons = list(
+        {
+            iv
+            for iv, parents in raw_exons
+            if not parents or any(p not in skip for p in parents)
+        }
+    )
+    merged_txs = {
+        k: merge_spans(v) for k, v in txs.items() if k[1] not in skip and len(v) >= 2
+    }
+    return exons, merged_txs, repeats
 
+
+def read_splice_sites(
+    gff: PathInput,
+    names: Sequence[str],
+    genome: dict[str, NDArray[np.uint8]],
+) -> tuple[list[Site], list[Site], list[Site], list[Site]]:
+    lens = [len(genome[n]) for n in names]
+    _, txs, _ = read_gff_exons(gff, {n: i for i, n in enumerate(names)}, lens)
     sets: list[set[Site]] = [set(), set(), set(), set()]
-    for (_, strand), (cid, exons) in txs.items():
-        if len(exons) < 2:
-            continue
-        n = len(genome[names[cid]])
-        if n < 2:
-            continue
-        exons.sort()
-        for (_, a_end), (b_start, _) in pairwise(exons):
+    for (cid, _, strand), spans in txs.items():
+        n = lens[cid]
+        for (_, a_end), (b_start, _) in pairwise(spans):
             if b_start < a_end + 3 or b_start - 1 > n:
                 continue
             if strand == 0:
@@ -309,13 +364,12 @@ def sample_background_sites(
         ]
         if not pool:
             return []
-        idxs = rng.choice(len(pool), size=min(count, len(pool)), replace=False)
-        return [pool[int(i)] for i in idxs]
+        return [
+            pool[int(i)]
+            for i in rng.choice(len(pool), size=min(count, len(pool)), replace=False)
+        ]
     cum = np.cumsum(lengths)
-    chosen: list[Site] = []
-    seen = set(excluded)
-    draws = 0
-    limit = max(count * 16, 1024)
+    chosen, seen, draws, limit = [], set(excluded), 0, max(count * 16, 1024)
     while len(chosen) < count and draws < limit:
         batch = rng.integers(0, total, size=max((count - len(chosen)) * 2, 64))
         draws += len(batch)
@@ -338,16 +392,15 @@ def _split_fit_eval(
     eval_n: int,
     rng: np.random.Generator,
 ) -> tuple[list[Site], list[Site]]:
-    def take(items: Sequence[Site], n: int) -> NDArray[np.int64]:
-        return rng.permutation(len(items))[: min(len(items), n)]
+    def take(items: Sequence[Site], n: int) -> list[Site]:
+        return [
+            items[int(i)] for i in rng.permutation(len(items))[: min(len(items), n)]
+        ]
 
     if eval_n <= 0:
-        return [plus_items[int(i)] for i in take(plus_items, fit_n)], []
+        return take(plus_items, fit_n), []
     if minus_items:
-        return (
-            [plus_items[int(i)] for i in take(plus_items, fit_n)],
-            [minus_items[int(i)] for i in take(minus_items, eval_n)],
-        )
+        return take(plus_items, fit_n), take(minus_items, eval_n)
     perm = rng.permutation(len(plus_items))
     nf = min(len(plus_items), fit_n)
     ne = min(len(plus_items) - nf, eval_n)
@@ -389,13 +442,8 @@ def _sample_bg_pair(
     bg_fit = sample_background_sites(names, genome, plus_excl, 0, fit_n, rng)
     if eval_n <= 0:
         return bg_fit, []
-    if use_minus:
-        return bg_fit, sample_background_sites(
-            names, genome, minus_excl, 1, eval_n, rng
-        )
-    return bg_fit, sample_background_sites(
-        names, genome, plus_excl | set(bg_fit), 0, eval_n, rng
-    )
+    excl, strand = (minus_excl, 1) if use_minus else (plus_excl | set(bg_fit), 0)
+    return bg_fit, sample_background_sites(names, genome, excl, strand, eval_n, rng)
 
 
 def load_ss_3class(
@@ -422,16 +470,20 @@ def load_ss_3class(
         eval_samples,
         rng,
     )
-    fit_reqs = (
-        [(*s, 0) for s in d_fit] + [(*s, 1) for s in a_fit] + [(*s, 2) for s in bg_fit]
+    xf, yf = extract_site_requests(
+        names,
+        genome,
+        [(*s, 0) for s in d_fit] + [(*s, 1) for s in a_fit] + [(*s, 2) for s in bg_fit],
+        cfg,
     )
-    eval_reqs = (
+    xe, ye = extract_site_requests(
+        names,
+        genome,
         [(*s, 0) for s in d_eval]
         + [(*s, 1) for s in a_eval]
-        + [(*s, 2) for s in bg_eval]
+        + [(*s, 2) for s in bg_eval],
+        cfg,
     )
-    xf, yf = extract_site_requests(names, genome, fit_reqs, cfg)
-    xe, ye = extract_site_requests(names, genome, eval_reqs, cfg)
     return SplitData(x_fit=xf, y_fit=yf, x_eval=xe, y_eval=ye)
 
 

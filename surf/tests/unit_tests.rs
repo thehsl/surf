@@ -68,10 +68,18 @@ fn unit_read_fasta() {
 fn unit_read_gff3() {
     let raw = concat!(
         "##gff-version 3\n",
+        "c1\tsrc\tgene\t1\t50\t.\t+\t.\tID=g1\n",
+        "c1\tsrc\tpseudogene\t1\t50\t.\t+\t.\tID=pg1\n",
         "c1\tsrc\texon\t10\t20\t.\t+\t.\tID=a;Parent=t1\n",
+        "c1\tsrc\texon\t12\t18\t.\t+\t.\tID=a2;Parent=t1\n",
         "c1\tsrc\texon\t31\t40\t.\t+\t.\tID=b;Parent=t1\n",
+        "c1\tsrc\texon\t5\t15\t.\t+\t.\tID=gex1;Parent=g1\n",
+        "c1\tsrc\texon\t25\t35\t.\t+\t.\tID=gex2;Parent=g1\n",
+        "c1\tsrc\texon\t5\t15\t.\t+\t.\tID=pex1;Parent=pg1\n",
+        "c1\tsrc\texon\t25\t35\t.\t+\t.\tID=pex2;Parent=pg1\n",
         "c1\tsrc\texon\t10\t20\t.\t-\t.\tID=c;Parent=t2\n",
         "c1\tsrc\texon\t31\t40\t.\t-\t.\tID=d;Parent=t2\n",
+        "c2\tsrc\texon\t100\t110\t.\t+\t.\tID=e;Parent=t1\n",
     );
     let labels = read_splice_sites_from(&mut Cursor::new(raw.as_bytes()), "mem").unwrap();
     let mut exp = HashMap::new();
@@ -165,6 +173,14 @@ fn unit_wavelet_extractor_hand_calculated() {
         .validate()
         .is_err()
     );
+    assert!(
+        WaveletConfig {
+            scales: vec![4, 4],
+            cycles: vec![0],
+        }
+        .validate()
+        .is_err()
+    );
 
     let ext = new_extractor(cfg).unwrap();
     assert_eq!(ext.dim(), 12);
@@ -175,6 +191,23 @@ fn unit_wavelet_extractor_hand_calculated() {
     assert!(out[1].abs() < 1e-12);
     assert!(out[2].abs() < 1e-12);
     assert!(out[3].abs() < 1e-12);
+
+    let seq_odd = PackedSeq::from_codes(&[0, 1, 2, 3, 0]);
+    let e3 = new_extractor(WaveletConfig {
+        scales: vec![3],
+        cycles: vec![0],
+    })
+    .unwrap();
+    let e34 = new_extractor(WaveletConfig {
+        scales: vec![3, 4],
+        cycles: vec![0],
+    })
+    .unwrap();
+    let (mut o3, mut o34) = (vec![0.0; e3.dim()], vec![0.0; e34.dim()]);
+    e3.extract_chunk(&seq_odd, 1, 1, Strand::Plus, &mut o3);
+    e34.extract_chunk(&seq_odd, 1, 1, Strand::Plus, &mut o34);
+    assert!((o3[0] - o34[0]).abs() < 1e-12);
+    assert!((o3[1] - o34[1]).abs() < 1e-12);
 }
 
 #[test]
@@ -307,6 +340,25 @@ fn unit_mlp_trainer_model_and_store() {
     assert!(
         empty_model
             .predict_strand("chr1", &seq, Strand::Plus, &ext)
+            .is_empty()
+    );
+
+    let const_seq = PackedSeq::from_codes(&[0; 120]);
+    let flat_model = Trainer.train(
+        &[TrainingContig {
+            seqid: "flat",
+            seq: &const_seq,
+            strand: Strand::Plus,
+            labels: &SiteLabels {
+                donors: vec![60],
+                acceptors: vec![],
+            },
+        }],
+        &ext,
+    );
+    assert!(
+        flat_model
+            .predict_strand("flat", &const_seq, Strand::Plus, &ext)
             .is_empty()
     );
 

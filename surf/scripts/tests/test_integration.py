@@ -21,9 +21,9 @@ class TestAccuracyIntegration(unittest.TestCase):
         )
         ref.write_text(
             "##gff-version 3\n"
-            "c1\tsrc\tCDS\t1\t4\t.\t+\t0\tParent=t1\n"
-            "c1\tsrc\tCDS\t15\t18\t.\t+\t0\tParent=t1\n"
-            "c1\tsrc\tCDS\t28\t30\t.\t+\t0\tParent=t1\n",
+            "c1\tsrc\texon\t1\t4\t.\t+\t.\tParent=t1\n"
+            "c1\tsrc\texon\t15\t18\t.\t+\t.\tParent=t1\n"
+            "c1\tsrc\texon\t28\t30\t.\t+\t.\tParent=t1\n",
             encoding="utf-8",
         )
         query.write_text(

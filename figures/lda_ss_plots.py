@@ -8,7 +8,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import wavelet_signal
-from _plot import SPECIES_4, add_wavelet_args, config_from_args, save_fig, style_axis
+from _plot import SPECIES_5, add_wavelet_args, config_from_args, save_fig, style_axis
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.preprocessing import StandardScaler
 
@@ -88,7 +88,7 @@ def main() -> None:
     add_wavelet_args(p)
     args = p.parse_args()
     plot_3class_lda(
-        SPECIES_4,
+        SPECIES_5,
         args.out,
         fit_samples=args.fit_samples,
         eval_samples=args.eval_samples,

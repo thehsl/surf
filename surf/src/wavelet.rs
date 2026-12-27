@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
 use crate::seq::{PackedSeq, Strand};
@@ -12,15 +12,9 @@ pub const NUM_MAPPINGS: usize = 3;
 pub const fn map_base(mapping: usize, code: u8) -> [f64; 2] {
     match (mapping, code) {
         (_, 0) => [1.0, 0.0],
-        (0, 1) => [-1.0, 0.0],
-        (0, 2) => [0.0, 1.0],
-        (0, 3) => [0.0, -1.0],
-        (1, 1) => [0.0, -1.0],
-        (1, 2) => [0.0, 1.0],
-        (1, 3) => [-1.0, 0.0],
-        (2, 1) => [0.0, 1.0],
-        (2, 2) => [-1.0, 0.0],
-        (2, 3) => [0.0, -1.0],
+        (0, 1) | (1, 3) | (2, 2) => [-1.0, 0.0],
+        (0, 2) | (1, 2) | (2, 1) => [0.0, 1.0],
+        (0, 3) | (1, 1) | (2, 3) => [0.0, -1.0],
         _ => [0.0, 0.0],
     }
 }
@@ -44,20 +38,27 @@ impl WaveletConfig {
     }
 
     pub fn valid_pairs(&self) -> Vec<(usize, usize)> {
-        let mut pairs = Vec::new();
-        for &w in &self.scales {
-            for &m in &self.cycles {
-                if m <= w / 2 {
-                    pairs.push((w, m));
-                }
-            }
-        }
-        pairs
+        self.scales
+            .iter()
+            .flat_map(|&w| {
+                self.cycles
+                    .iter()
+                    .copied()
+                    .filter(move |&m| m <= w / 2)
+                    .map(move |m| (w, m))
+            })
+            .collect()
     }
 
     pub fn validate(&self) -> Result<(), String> {
         if self.scales.is_empty() || self.cycles.is_empty() {
             return Err("scales and cycles must be non-empty".into());
+        }
+        if self.scales.iter().collect::<HashSet<_>>().len() != self.scales.len() {
+            return Err("scales must not contain duplicates".into());
+        }
+        if self.cycles.iter().collect::<HashSet<_>>().len() != self.cycles.len() {
+            return Err("cycles must not contain duplicates".into());
         }
         if let Some(&w) = self.scales.iter().find(|&&w| w < 3) {
             return Err(format!("scale must be >= 3: {w}"));
@@ -123,8 +124,6 @@ fn gcd(mut a: usize, mut b: usize) -> usize {
 
 pub fn new_extractor(cfg: WaveletConfig) -> Result<WaveletExtractor, String> {
     cfg.validate()?;
-    let max_window = cfg.max_window();
-    let center = max_window / 2 - 1;
     let pairs = cfg.valid_pairs();
     let n_pairs = pairs.len();
     let mut cmap = HashMap::<(usize, usize), usize>::new();
@@ -132,7 +131,7 @@ pub fn new_extractor(cfg: WaveletConfig) -> Result<WaveletExtractor, String> {
     let (mut max_left_shift, mut max_right_extend) = (0usize, 0usize);
 
     for (pair_idx, (w, m)) in pairs.into_iter().enumerate() {
-        let left_shift = center - (max_window - w) / 2;
+        let left_shift = (w - 1) / 2;
         max_left_shift = max_left_shift.max(left_shift);
         max_right_extend = max_right_extend.max(w - 1 - left_shift);
         let is_dc = m == 0;
@@ -149,7 +148,7 @@ pub fn new_extractor(cfg: WaveletConfig) -> Result<WaveletExtractor, String> {
             } else {
                 (0..den)
                     .map(|r| {
-                        let a = 2.0 * PI * (num as f64) * (r as f64) / (den as f64);
+                        let a = 2.0 * PI * (num * r) as f64 / den as f64;
                         [a.cos(), a.sin()]
                     })
                     .collect()
@@ -169,7 +168,7 @@ pub fn new_extractor(cfg: WaveletConfig) -> Result<WaveletExtractor, String> {
             let c = (wf - 1.0) / 2.0;
             (0..w)
                 .map(|r| {
-                    let a = -2.0 * PI * (m as f64) * (r as f64 + c) / wf;
+                    let a = -2.0 * PI * m as f64 * (r as f64 + c) / wf;
                     [a.cos() * inv_sqrt_w, a.sin() * inv_sqrt_w]
                 })
                 .collect()
@@ -200,8 +199,7 @@ fn fill_chunk(
     let (start_site, len, strand, buf_lo, buf_hi) = span;
     let codes = &scratch.codes;
     let buf_len_i = codes.len() as isize;
-    let dim = ext.dim;
-    let map_dim = dim / NUM_MAPPINGS;
+    let (dim, map_dim) = (ext.dim, ext.dim / NUM_MAPPINGS);
     let pref = &mut scratch.pref;
     let pref_len = (codes.len() + 1) * 2;
 
@@ -210,9 +208,7 @@ fn fill_chunk(
         for carrier in &ext.carriers {
             pref.clear();
             pref.resize(pref_len, 0.0);
-            let mut acc = [0.0f64; 2];
-            let den = carrier.fwd.len();
-            let mut phase = 0usize;
+            let (mut acc, den, mut phase) = ([0.0f64; 2], carrier.fwd.len(), 0usize);
             for (u, &code) in codes.iter().enumerate() {
                 if code < 4 {
                     let z = map_base(m_idx, code);
@@ -226,13 +222,9 @@ fn fill_chunk(
                     }
                 }
                 let off = (u + 1) * 2;
-                pref[off] = acc[0];
-                pref[off + 1] = acc[1];
+                (pref[off], pref[off + 1]) = (acc[0], acc[1]);
                 if !carrier.is_dc {
-                    phase += 1;
-                    if phase == den {
-                        phase = 0;
-                    }
+                    phase = (phase + 1) % den;
                 }
             }
             for kp in &carrier.kernels {

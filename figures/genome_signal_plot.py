@@ -43,47 +43,29 @@ def draw_genome_ribbon(
         end = start + 1
         while end < len(seq) and seq[end] == seq[start]:
             end += 1
-        color = BASE_COLORS.get(seq[start], BASE_COLORS["N"])
-        val = sig[start]
+        color, re, im = (
+            BASE_COLORS.get(seq[start], BASE_COLORS["N"]),
+            float(sig[start].real),
+            float(sig[start].imag),
+        )
         x0, x1 = float(x[start] - 0.5), float(x[end - 1] + 0.5)
-        quad = [
-            [
-                (x0, 0.0, 0.0),
-                (x1, 0.0, 0.0),
-                (x1, float(val.real), float(val.imag)),
-                (x0, float(val.real), float(val.imag)),
-            ]
-        ]
         ax.add_collection3d(
-            Poly3DCollection(quad, facecolor=color, edgecolor="none", alpha=alpha_fill)
+            Poly3DCollection(
+                [[(x0, 0.0, 0.0), (x1, 0.0, 0.0), (x1, re, im), (x0, re, im)]],
+                facecolor=color,
+                edgecolor="none",
+                alpha=alpha_fill,
+            )
         )
         ax.plot(
-            [x0, x1],
-            [val.real, val.real],
-            [val.imag, val.imag],
-            color=color,
-            lw=2.2,
-            solid_capstyle="butt",
+            [x0, x1], [re, re], [im, im], color=color, lw=2.2, solid_capstyle="butt"
         )
         for xb in (x0, x1):
-            ax.plot(
-                [xb, xb],
-                [0.0, val.real],
-                [0.0, val.imag],
-                color=color,
-                lw=1.0,
-                alpha=0.70,
-            )
+            ax.plot([xb, xb], [0.0, re], [0.0, im], color=color, lw=1.0, alpha=0.70)
         for idx in range(start + 1, end):
             xb = float(x[idx] - 0.5)
             ax.plot(
-                [xb, xb],
-                [0.0, val.real],
-                [0.0, val.imag],
-                color=color,
-                lw=0.7,
-                ls=":",
-                alpha=0.50,
+                [xb, xb], [0.0, re], [0.0, im], color=color, lw=0.7, ls=":", alpha=0.50
             )
         start = end
 
@@ -97,14 +79,11 @@ def plot_genome_signal(
 ) -> None:
     clean, sig = wavelet_signal.map_signal(seq, mapping=mapping)
     n = len(clean)
-    x = np.arange(n, dtype=float) - (n - 1) / 2.0
-    half_span = n / 2.0
+    x, half_span = np.arange(n, dtype=float) - (n - 1) / 2.0, n / 2.0
     fig = plt.figure(figsize=(6.4, 3.0))
     ax = fig.add_subplot(111, projection="3d")
     draw_genome_ribbon(ax, clean, sig, x, half_span)
-    ax.set_xlim(-half_span, half_span)
-    ax.set_ylim(-1.15, 1.15)
-    ax.set_zlim(-1.15, 1.15)
+    ax.set(xlim=(-half_span, half_span), ylim=(-1.15, 1.15), zlim=(-1.15, 1.15))
     ax.set_box_aspect((2.6, 1.0, 1.0))
     ax.set_xticks([])
     ax.set_yticks([-1, 0, 1])

@@ -25,8 +25,7 @@ EPS = 1e-12
 
 
 def component_columns(
-    cfg: wavelet_signal.WaveletConfig,
-    component: Component,
+    cfg: wavelet_signal.WaveletConfig, component: Component
 ) -> list[int]:
     _, _, part_idx = cfg.component_layout()
     target = 0 if component == "re" else 1
@@ -37,8 +36,7 @@ def standardize_rows(mat: NDArray[np.float32]) -> NDArray[np.float32]:
     if mat.size == 0:
         return mat.astype(np.float32, copy=True)
     arr = mat.astype(np.float64, copy=False)
-    mean = arr.mean(axis=1, keepdims=True)
-    sd = arr.std(axis=1, keepdims=True)
+    mean, sd = arr.mean(axis=1, keepdims=True), arr.std(axis=1, keepdims=True)
     out = np.zeros_like(arr, dtype=np.float64)
     np.divide(arr - mean, sd, out=out, where=sd > EPS)
     return out.astype(np.float32)
@@ -50,12 +48,13 @@ def sample_splice_sites(
     n_sites: int,
     rng: np.random.Generator,
 ) -> list[wavelet_signal.Site]:
-    pool = list(plus_sites) + list(minus_sites)
+    pool = [*plus_sites, *minus_sites]
     if n_sites <= 0 or not pool:
         return []
-    k = min(n_sites, len(pool))
-    idxs = rng.choice(len(pool), size=k, replace=False)
-    return [pool[int(i)] for i in idxs]
+    return [
+        pool[int(i)]
+        for i in rng.choice(len(pool), size=min(n_sites, len(pool)), replace=False)
+    ]
 
 
 def extract_species_barcodes(
@@ -69,19 +68,16 @@ def extract_species_barcodes(
     names = sorted(genome)
     pd, pa, md, ma = wavelet_signal.read_splice_sites(gff, names, genome)
     rng = np.random.default_rng(seed)
-    donor_sites = sample_splice_sites(pd, md, n_sites, rng)
-    acceptor_sites = sample_splice_sites(pa, ma, n_sites, rng)
-    d_x, _ = wavelet_signal.extract_site_requests(
-        names, genome, [(*s, 0) for s in donor_sites], cfg
-    )
-    a_x, _ = wavelet_signal.extract_site_requests(
-        names, genome, [(*s, 1) for s in acceptor_sites], cfg
-    )
-    if len(d_x):
-        d_x = d_x[rng.permutation(len(d_x))]
-    if len(a_x):
-        a_x = a_x[rng.permutation(len(a_x))]
-    return d_x.T.astype(np.float32), a_x.T.astype(np.float32)
+    mats = []
+    for lbl, (p_s, m_s) in enumerate(((pd, md), (pa, ma))):
+        sites = sample_splice_sites(p_s, m_s, n_sites, rng)
+        x, _ = wavelet_signal.extract_site_requests(
+            names, genome, [(*s, lbl) for s in sites], cfg
+        )
+        if len(x):
+            x = x[rng.permutation(len(x))]
+        mats.append(x.T.astype(np.float32))
+    return mats[0], mats[1]
 
 
 def render_barcode_figure(
@@ -90,19 +86,16 @@ def render_barcode_figure(
     cols: Sequence[int],
     out_path: Path,
 ) -> None:
+    scaled_pairs = [
+        (standardize_rows(d_mat[cols]), standardize_rows(a_mat[cols]))
+        for d_mat, a_mat in matrices
+    ]
+    vlim = max(
+        (float(np.max(np.abs(a))) for pair in scaled_pairs for a in pair if a.size),
+        default=1.0,
+    )
+    vlim = vlim if vlim > 0.0 else 1.0
     n_rows = len(datasets)
-    scaled_pairs: list[tuple[NDArray[np.float32], NDArray[np.float32]]] = []
-    vlim = 0.0
-    for d_mat, a_mat in matrices:
-        d_sub = standardize_rows(d_mat[cols])
-        a_sub = standardize_rows(a_mat[cols])
-        for arr in (d_sub, a_sub):
-            if arr.size:
-                vlim = max(vlim, float(np.max(np.abs(arr))))
-        scaled_pairs.append((d_sub, a_sub))
-    if vlim <= 0.0:
-        vlim = 1.0
-
     fig, axes = plt.subplots(
         n_rows,
         2,
@@ -125,16 +118,14 @@ def render_barcode_figure(
                 vmin=-vlim,
                 vmax=vlim,
             )
-            if c_idx == 0:
-                ax.set_ylabel(code, fontsize=9)
-            else:
-                ax.set_yticks([])
+            ax.set_ylabel(code, fontsize=9) if c_idx == 0 else ax.set_yticks([])
             if r_idx == n_rows - 1:
                 ax.set_xlabel(f"{site_key} site index", fontsize=8.5)
             style_axis(ax, labelsize=7.5)
     if last_im is not None:
-        cb = fig.colorbar(last_im, ax=axes, pad=0.015, shrink=0.85)
-        cb.ax.tick_params(labelsize=7.5)
+        fig.colorbar(last_im, ax=axes, pad=0.015, shrink=0.85).ax.tick_params(
+            labelsize=7.5
+        )
     save_fig(fig, out_path)
 
 

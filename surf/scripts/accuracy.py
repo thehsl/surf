@@ -45,16 +45,13 @@ def open_text(path: str | Path, mode: str = "rt") -> IO[str]:
 
 
 def merge_spans(spans: Sequence[Span]) -> list[Span]:
-    if not spans:
-        return []
-    ordered = sorted(spans)
-    merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
-    for s, e in ordered[1:]:
-        if s <= merged[-1][1] + 1:
-            merged[-1][1] = max(merged[-1][1], e)
+    merged: list[Span] = []
+    for s, e in sorted(spans):
+        if merged and s <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
         else:
-            merged.append([s, e])
-    return [(s, e) for s, e in merged]
+            merged.append((s, e))
+    return merged
 
 
 def parse_attributes(text: str) -> dict[str, str]:
@@ -64,7 +61,7 @@ def parse_attributes(text: str) -> dict[str, str]:
             continue
         k, v = item.split("=", 1)
         k = k.strip()
-        if k not in {"ID", "Parent"} and k.endswith("ID") and k[:-2].isdigit():
+        if k.endswith("ID") and len(k) > 2 and k[:-2].isdigit():
             k = "ID"
         attrs[k] = unquote(v.strip())
     return attrs
@@ -73,11 +70,10 @@ def parse_attributes(text: str) -> dict[str, str]:
 def extract_intron_sites(
     seqid: str, strand: str, spans: Sequence[Span]
 ) -> list[SiteKey]:
-    merged = merge_spans(spans)
-    if len(merged) < 2 or strand not in ("+", "-"):
+    if strand not in ("+", "-"):
         return []
     sites: list[SiteKey] = []
-    for (_, a_end), (b_start, _) in pairwise(merged):
+    for (_, a_end), (b_start, _) in pairwise(merge_spans(spans)):
         if b_start < a_end + 3:
             continue
         left, right = (a_end + 1, a_end + 2), (b_start - 2, b_start - 1)
@@ -99,12 +95,11 @@ def parse_score(raw: str) -> float | None:
 
 
 def parse_splice_sites(
-    path: str | Path, *, protein_coding_only: bool = False
+    path: str | Path,
 ) -> tuple[dict[SiteKey, float | None], dict[str, int]]:
     sites: dict[SiteKey, float | None] = {}
-    tx_meta: dict[str, tuple[str, str]] = {}
-    tx_cds: dict[str, list[Span]] = {}
-    tx_exon: dict[str, list[Span]] = {}
+    skip_parents: set[str] = set()
+    tx_exon: dict[tuple[str, str, str], list[Span]] = {}
 
     def record(key: SiteKey, score: float | None) -> None:
         prev = sites.get(key)
@@ -122,18 +117,24 @@ def parse_splice_sites(
             if len(f) == 6:
                 seqid, s_s, e_s, name, sc_s, strand = f
                 kind = SPLICE_FEATURE_TO_KIND.get(name)
-                if strand not in ("+", "-") or kind is None:
-                    continue
-                try:
-                    bs, be = int(s_s), int(e_s)
-                except ValueError:
-                    continue
-                if 0 <= bs < be:
-                    record((seqid, strand, kind, bs + 1, be), parse_score(sc_s))
+                if strand in ("+", "-") and kind is not None:
+                    try:
+                        bs, be = int(s_s), int(e_s)
+                    except ValueError:
+                        continue
+                    if 0 <= bs < be:
+                        record((seqid, strand, kind, bs + 1, be), parse_score(sc_s))
                 continue
-            if len(f) != 9 or f[6] not in ("+", "-"):
+            if len(f) != 9:
                 continue
             seqid, _, feat, s_s, e_s, sc_s, strand, _, attrs = f
+            if feat in ("gene", "pseudogene"):
+                item_id = parse_attributes(attrs).get("ID", "").strip()
+                if item_id:
+                    skip_parents.add(item_id)
+                continue
+            if strand not in ("+", "-"):
+                continue
             try:
                 s, e = int(s_s), int(e_s)
             except ValueError:
@@ -143,30 +144,25 @@ def parse_splice_sites(
             kind = SPLICE_FEATURE_TO_KIND.get(feat)
             if kind is not None:
                 record((seqid, strand, kind, s, e), parse_score(sc_s))
-            elif feat in ("CDS", "exon"):
-                target = tx_cds if feat == "CDS" else tx_exon
+            elif feat == "exon":
                 for p in parse_attributes(attrs).get("Parent", "").split(","):
-                    p = p.strip()
-                    if p:
-                        tx_meta.setdefault(p, (seqid, strand))
-                        target.setdefault(p, []).append((s, e))
+                    if p.strip():
+                        tx_exon.setdefault((seqid, p.strip(), strand), []).append(
+                            (s, e)
+                        )
 
-    for parent, (seqid, strand) in tx_meta.items():
-        spans = tx_cds.get(parent) or (
-            None if protein_coding_only else tx_exon.get(parent)
-        )
-        if spans:
-            for key in extract_intron_sites(seqid, strand, spans):
-                sites.setdefault(key, None)
+    for (seqid, parent, strand), spans in tx_exon.items():
+        if parent not in skip_parents:
+            for site in extract_intron_sites(seqid, strand, spans):
+                sites.setdefault(site, None)
 
     donors = sum(1 for k in sites if k[2] == "donor")
-    meta = {
+    return sites, {
         "donors": donors,
         "acceptors": len(sites) - donors,
         "total_sites": len(sites),
         "unique_seqids": len({k[0] for k in sites}),
     }
-    return sites, meta
 
 
 def read_fasta_seqs(path: str | Path) -> dict[str, str]:
@@ -252,10 +248,8 @@ def compute_pr_auc(
     while idx < len(scored):
         s = scored[idx][0]
         while idx < len(scored) and scored[idx][0] == s:
-            if scored[idx][1]:
-                tp += 1
-            else:
-                fp += 1
+            tp += int(scored[idx][1])
+            fp += int(not scored[idx][1])
             idx += 1
         rec = tp / n_ref
         ap += (rec - prev_rec) * (tp / (tp + fp))
@@ -282,19 +276,18 @@ def evaluate(
     pred: dict[SiteKey, float | None],
     seqs: dict[str, str] | None = None,
 ) -> dict[str, SiteMetrics]:
-    r_d, r_a = (
-        {k for k in ref if k[2] == "donor"},
-        {k for k in ref if k[2] == "acceptor"},
-    )
-    p_d = {k: v for k, v in pred.items() if k[2] == "donor"}
-    p_a = {k: v for k, v in pred.items() if k[2] == "acceptor"}
-    result = {
-        "donor": score_sites(r_d, p_d),
-        "acceptor": score_sites(r_a, p_a),
-        "overall": score_sites(ref, pred),
-    }
+    parts = [
+        (
+            kind,
+            {k for k in ref if k[2] == kind},
+            {k: v for k, v in pred.items() if k[2] == kind},
+        )
+        for kind in ("donor", "acceptor")
+    ]
+    result = {kind: score_sites(rs, ps) for kind, rs, ps in parts}
+    result["overall"] = score_sites(ref, pred)
     if seqs is not None:
-        for kind, rs, ps in (("donor", r_d, p_d), ("acceptor", r_a, p_a)):
+        for kind, rs, ps in parts:
             for label, flag in (("canonical", True), ("non-canonical", False)):
                 result[f"{kind}-{label}"] = score_sites(
                     {k for k in rs if is_canonical_site(seqs, k) is flag},
@@ -312,21 +305,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-r", "--reference", required=True)
     p.add_argument("-q", "--query", required=True)
     p.add_argument("-f", "--fasta")
-    p.add_argument("--protein-coding-only", action="store_true")
     p.add_argument("--format", choices=("text", "tsv", "json"), default="text")
     args = p.parse_args(argv)
     try:
         with ThreadPoolExecutor(max_workers=3) as pool:
-            f_ref = pool.submit(
-                parse_splice_sites,
-                args.reference,
-                protein_coding_only=args.protein_coding_only,
-            )
-            f_pred = pool.submit(
-                parse_splice_sites,
-                args.query,
-                protein_coding_only=args.protein_coding_only,
-            )
+            f_ref = pool.submit(parse_splice_sites, args.reference)
+            f_pred = pool.submit(parse_splice_sites, args.query)
             f_seqs = pool.submit(read_fasta_seqs, args.fasta) if args.fasta else None
             ref_dict, ref_meta = f_ref.result()
             pred_dict, pred_meta = f_pred.result()
@@ -340,10 +324,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             json.dumps(
                 {
-                    "settings": {
-                        "protein_coding_only": args.protein_coding_only,
-                        "canonical_breakdown": seqs is not None,
-                    },
+                    "settings": {"canonical_breakdown": seqs is not None},
                     "reference": ref_meta,
                     "query": pred_meta,
                     "metrics": {k: result[k].as_dict() for k in order},

@@ -76,6 +76,8 @@ fn integration_cli_train_and_predict_modes() {
     assert!(bed_text.contains("chr_minus\t35\t37\tdonor\t"));
     assert!(bed_text.contains("chr_minus\t14\t16\tacceptor\t"));
 
+    let empty_gff = temp_path("cli_empty.gff3");
+    std::fs::write(&empty_gff, "##gff-version 3\n").unwrap();
     for bad_args in [
         vec!["--model", model_path.to_str().unwrap(), "--scales", "4,8"],
         vec![],
@@ -85,6 +87,7 @@ fn integration_cli_train_and_predict_modes() {
             "-g",
             gff_path.to_str().unwrap(),
         ],
+        vec!["--train", "-g", empty_gff.to_str().unwrap()],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_surf"))
             .arg(&fasta_path)
@@ -96,6 +99,7 @@ fn integration_cli_train_and_predict_modes() {
 
     let _ = std::fs::remove_file(&fasta_path);
     let _ = std::fs::remove_file(&gff_path);
+    let _ = std::fs::remove_file(&empty_gff);
     let _ = std::fs::remove_file(&model_path);
     let _ = std::fs::remove_file(&out_path);
 }

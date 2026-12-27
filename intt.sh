@@ -26,5 +26,4 @@ uv run python "$ROOT/surf/scripts/accuracy.py" \
   -r "$ROOT/data/truth.rice.chr5.gff3" \
   -q "$PRED" \
   -f "$ROOT/data/truth.rice.chr5.fasta" \
-  --protein-coding-only \
   --format text

@@ -9,7 +9,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import wavelet_signal
-from _plot import SPECIES_4, add_wavelet_args, config_from_args, save_fig, style_axis
+from _plot import SPECIES_5, add_wavelet_args, config_from_args, save_fig, style_axis
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.preprocessing import StandardScaler
 
@@ -122,7 +122,7 @@ def main() -> None:
     args = p.parse_args()
     cfg = config_from_args(args)
     rows = compute_loading_rows(
-        SPECIES_4, cfg, fit_samples=args.fit_samples, seed=args.seed
+        SPECIES_5, cfg, fit_samples=args.fit_samples, seed=args.seed
     )
     if args.csv is not None:
         args.csv.parent.mkdir(parents=True, exist_ok=True)
@@ -132,7 +132,7 @@ def main() -> None:
             )
             writer.writeheader()
             writer.writerows(rows)
-    plot_loadings(rows, SPECIES_4, cfg, args.out)
+    plot_loadings(rows, SPECIES_5, cfg, args.out)
 
 
 if __name__ == "__main__":

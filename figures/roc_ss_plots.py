@@ -11,7 +11,7 @@ import numpy as np
 import wavelet_signal
 from _plot import (
     SITE_KEYS,
-    SPECIES_4,
+    SPECIES_5,
     add_wavelet_args,
     config_from_args,
     save_fig,
@@ -20,16 +20,9 @@ from _plot import (
 from numpy.typing import NDArray
 from sklearn.metrics import average_precision_score, roc_auc_score, roc_curve
 
-HIDDEN = 16
-EPOCHS = 12
-MIN_STEPS = 200
-BATCH = 8192
-LR_MAX = 3e-3
-LR_MIN = 1e-4
-WD = 1e-2
-EPS = 1e-12
-GELU_C = 0.797_884_560_802_865_4
-GELU_K = 0.044_715
+HIDDEN, EPOCHS, MIN_STEPS, BATCH = 16, 12, 200, 8192
+LR_MAX, LR_MIN, WD, EPS = 3e-3, 1e-4, 1e-2, 1e-12
+GELU_C, GELU_K = 0.797_884_560_802_865_4, 0.044_715
 
 
 def sigmoid(x: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -57,8 +50,7 @@ def fit_eval_mlp(
 ) -> tuple[NDArray[np.int8], NDArray[np.float64]]:
     xf = split.x_fit.astype(np.float64)
     n, dim = xf.shape
-    mean = xf.mean(axis=0)
-    sd = xf.std(axis=0)
+    mean, sd = xf.mean(axis=0), xf.std(axis=0)
     inv_sd = np.divide(1.0, sd, out=np.zeros_like(sd), where=sd > EPS)
     xf_s = (xf - mean) * inv_sd
     xe_s = (
@@ -84,12 +76,10 @@ def fit_eval_mlp(
     b2 = np.array([b2_val], dtype=np.float64)
 
     params = [w1, b1, w2, b2]
-    m1 = [np.zeros_like(p) for p in params]
-    m2 = [np.zeros_like(p) for p in params]
+    m1, m2 = [np.zeros_like(p) for p in params], [np.zeros_like(p) for p in params]
     spe = max(1, math.ceil(n / BATCH))
     epochs = max(EPOCHS, math.ceil(MIN_STEPS / spe))
-    total_steps = epochs * spe
-    step = 0
+    total_steps, ref_batch, step = epochs * spe, max(1, min(n, BATCH)), 0
 
     if 0.0 < p_pos < 1.0:
         for _ in range(epochs):
@@ -100,33 +90,27 @@ def fit_eval_mlp(
                 pre = xb @ w1 + b1
                 act = gelu(pre)
                 d_out = (sigmoid(act @ w2 + b2) - yb) / float(len(idx))
-                dw2 = act.T @ d_out
-                db2 = d_out.sum(axis=0)
                 d_h = (d_out @ w2.T) * gelu_grad(pre)
-                dw1 = xb.T @ d_h
-                db1 = d_h.sum(axis=0)
-
-                lr = LR_MIN + 0.5 * (LR_MAX - LR_MIN) * (
-                    1.0 + math.cos(math.pi * step / max(total_steps, 1))
-                )
+                grads = (xb.T @ d_h, d_h.sum(axis=0), act.T @ d_out, d_out.sum(axis=0))
+                progress = min(1.0, step / max(total_steps, 1))
+                lr = (
+                    LR_MIN
+                    + 0.5 * (LR_MAX - LR_MIN) * (1.0 + math.cos(math.pi * progress))
+                ) * (len(idx) / ref_batch)
                 step += 1
                 bc1, bc2 = 1.0 - 0.9**step, 1.0 - 0.999**step
-                for k, (p, g) in enumerate(
-                    zip(params, (dw1, db1, dw2, db2), strict=True)
-                ):
+                for k, (p, g) in enumerate(zip(params, grads, strict=True)):
                     m1[k] = 0.9 * m1[k] + 0.1 * g
                     m2[k] = 0.999 * m2[k] + 0.001 * g * g
-                    decay = WD if k % 2 == 0 else 0.0
-                    p *= 1.0 - lr * decay
+                    p *= 1.0 - lr * (WD if k % 2 == 0 else 0.0)
                     p -= lr * (m1[k] / bc1) / (np.sqrt(m2[k] / bc2) + 1e-8)
 
-    probs = sigmoid(gelu(xe_s @ w1 + b1) @ w2 + b2)[:, 0]
-    return y_target, probs
+    return y_target, sigmoid(gelu(xe_s @ w1 + b1) @ w2 + b2)[:, 0]
 
 
 def plot_roc(
     out_path: Path,
-    datasets: Sequence[tuple[str, str, str, str, str]] = SPECIES_4,
+    datasets: Sequence[tuple[str, str, str, str, str]] = SPECIES_5,
     cfg: wavelet_signal.WaveletConfig = wavelet_signal.DEFAULT_WAVELET_CONFIG,
     fit_samples: int = 5000,
     eval_samples: int = 5000,
@@ -156,10 +140,8 @@ def plot_roc(
             )
             ax.plot(fpr, tpr, color=color, lw=1.6, label=f"{code} ({auc:.3f})")
     for idx, ax in enumerate(axes):
-        ax.set_xlim(0.0, 1.0)
-        ax.set_ylim(0.0, 1.0)
+        ax.set(xlim=(0.0, 1.0), ylim=(0.0, 1.0), xlabel="False positive rate")
         ax.set_aspect("equal", adjustable="box")
-        ax.set_xlabel("False positive rate", fontsize=9)
         if idx == 0:
             ax.set_ylabel("True positive rate", fontsize=9)
         ax.legend(loc="lower right", frameon=False, fontsize=8)

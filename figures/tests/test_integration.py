@@ -9,7 +9,7 @@ FIGURES_DIR = Path(__file__).resolve().parents[1]
 if str(FIGURES_DIR) not in sys.path:
     sys.path.insert(0, str(FIGURES_DIR))
 
-import ablation_ss_plots
+import barcodes
 import genome_signal_plot
 import lda_ss_loadings_plots
 import lda_ss_plots
@@ -88,11 +88,12 @@ class TestFiguresIntegration(unittest.TestCase):
             )
             self.assertTrue(roc_out.exists())
 
-            abl_out = root / "ablation.svg"
-            ablation_ss_plots.plot_ablation(
-                abl_out, datasets=ds, cfg=cfg, fit_samples=8, eval_samples=8, seed=0
+            bc_paths = barcodes.plot_barcodes(
+                root / "bc", datasets=ds, cfg=cfg, n_sites=4, seed=0
             )
-            self.assertTrue(abl_out.exists())
+            self.assertEqual(len(bc_paths), 2)
+            for p in bc_paths:
+                self.assertTrue(p.exists() and p.with_suffix(".png").exists())
 
     def test_stacked_plots_render(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

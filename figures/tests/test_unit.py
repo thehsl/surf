@@ -17,7 +17,7 @@ if str(FIGURES_DIR) not in sys.path:
     sys.path.insert(0, str(FIGURES_DIR))
 
 import _plot
-import ablation_ss_plots
+import barcodes
 import genome_signal_plot
 import roc_ss_plots
 import stacked_plots
@@ -82,6 +82,10 @@ class TestWaveletSignalUnit(unittest.TestCase):
         np.testing.assert_array_equal(p_idx[:4], np.array([0, 1, 0, 1], dtype=np.int64))
         with self.assertRaises(ValueError):
             wavelet_signal.WaveletConfig(scales=()).validate()
+        with self.assertRaises(ValueError):
+            wavelet_signal.WaveletConfig(scales=(4, 4)).validate()
+        with self.assertRaises(ValueError):
+            wavelet_signal.WaveletConfig(cycles=(1, 1)).validate()
 
     def test_extract_windows_and_wavelet_features(self) -> None:
         _, codes = wavelet_signal.encode_dna("ACGT")
@@ -103,6 +107,13 @@ class TestWaveletSignalUnit(unittest.TestCase):
         np.testing.assert_allclose(
             got[0], np.asarray(expected, dtype=np.float32), atol=1e-6
         )
+        f3 = wavelet_signal.wavelet_features(
+            codes, [1], cfg=wavelet_signal.WaveletConfig(scales=(3,), cycles=(0,))
+        )
+        f34 = wavelet_signal.wavelet_features(
+            codes, [1], cfg=wavelet_signal.WaveletConfig(scales=(3, 4), cycles=(0,))
+        )
+        np.testing.assert_allclose(f3[0, :2], f34[0, :2], atol=1e-6)
 
     def test_io_and_loaders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -119,12 +130,24 @@ class TestWaveletSignalUnit(unittest.TestCase):
             gff = root / "a.gff3"
             gff.write_text(
                 "##gff-version 3\n"
+                "c1\tsrc\tgene\t1\t20\t.\t+\t.\tID=g1\n"
                 "c1\tsrc\texon\t1\t4\t.\t+\t.\tParent=t1\n"
+                "c1\tsrc\texon\t2\t3\t.\t+\t.\tParent=t1\n"
                 "c1\tsrc\texon\t11\t14\t.\t+\t.\tParent=t1\n"
+                "c1\tsrc\texon\t3\t6\t.\t+\t.\tParent=g1\n"
+                "c1\tsrc\texon\t12\t15\t.\t+\t.\tParent=g1\n"
                 "c1\tsrc\texon\t2\t5\t.\t-\t.\tParent=t2\n"
                 "c1\tsrc\texon\t12\t15\t.\t-\t.\tParent=t2\n",
                 encoding="utf-8",
             )
+            exons, txs, reps = wavelet_signal.read_gff_exons(
+                gff, {"c1": 0}, [20], ("repeat_region",)
+            )
+            self.assertEqual(len(exons), 5)
+            self.assertEqual(txs[(0, "t1", 0)], [(1, 4), (11, 14)])
+            self.assertNotIn((0, "g1", 0), txs)
+            self.assertEqual(reps, [])
+
             pd, pa, md, ma = wavelet_signal.read_splice_sites(gff, ["c1"], genome)
             self.assertEqual(pd, [(0, 0, 4)])
             self.assertEqual(pa, [(0, 0, 8)])
@@ -152,16 +175,30 @@ class TestWaveletSignalUnit(unittest.TestCase):
         self.assertEqual(
             cfg, wavelet_signal.WaveletConfig(scales=(8, 16), cycles=(0, 1))
         )
-        groups = ablation_ss_plots.ablation_column_groups(
-            wavelet_signal.WaveletConfig(scales=(4, 8), cycles=(1,))
+        self.assertEqual(
+            barcodes.component_columns(
+                wavelet_signal.WaveletConfig(scales=(4, 8), cycles=(1,)), "re"
+            ),
+            [0, 2, 4, 6, 8, 10],
         )
         self.assertEqual(
-            groups,
-            (
-                ("-Re", [1, 3, 5, 7, 9, 11]),
-                ("-Im", [0, 2, 4, 6, 8, 10]),
-                ("+", list(range(12))),
+            barcodes.component_columns(
+                wavelet_signal.WaveletConfig(scales=(4, 8), cycles=(1,)), "im"
             ),
+            [1, 3, 5, 7, 9, 11],
+        )
+        np.testing.assert_allclose(
+            barcodes.standardize_rows(np.array([[1.0, 3.0], [5.0, 5.0]], np.float32)),
+            np.array([[-1.0, 1.0], [0.0, 0.0]], np.float32),
+            atol=1e-6,
+        )
+        self.assertEqual(
+            len(
+                barcodes.sample_splice_sites(
+                    [(0, 0, 10)], [(0, 1, 20)], 2, np.random.default_rng(0)
+                )
+            ),
+            2,
         )
         fig = plt.figure()
         ax = fig.add_subplot(111, projection="3d")
@@ -190,19 +227,6 @@ class TestWaveletSignalUnit(unittest.TestCase):
         yt, probs = roc_ss_plots.fit_eval_mlp(split, seed=0)
         np.testing.assert_array_equal(yt, y)
         self.assertTrue(float(probs[2:].min()) > float(probs[:2].max()))
-
-        yt_all, probs_all = ablation_ss_plots.fit_eval_ablation(split, [0, 1], seed=0)
-        np.testing.assert_array_equal(yt_all, yt)
-        np.testing.assert_array_equal(probs_all, probs)
-
-        x_mix = np.array([[-2.0, 0.0], [-1.0, 0.0], [1.0, 0.0], [2.0, 0.0]], np.float32)
-        mix_split = wavelet_signal.SplitData(
-            x_fit=x_mix, y_fit=y, x_eval=x_mix, y_eval=y
-        )
-        _, probs_sig = ablation_ss_plots.fit_eval_ablation(mix_split, [0], seed=0)
-        _, probs_zero = ablation_ss_plots.fit_eval_ablation(mix_split, [1], seed=0)
-        self.assertTrue(float(probs_sig[2:].min()) > float(probs_sig[:2].max()))
-        np.testing.assert_allclose(probs_zero, np.full(4, 0.5), atol=1e-6)
 
 
 class TestStackedPlotsUnit(unittest.TestCase):
@@ -260,15 +284,15 @@ class TestStackedPlotsUnit(unittest.TestCase):
 
     def test_scalogram_matches_wavelet_features(self) -> None:
         _, codes = wavelet_signal.encode_dna("ACGTACGTTTGCAACG")
-        cfg = wavelet_signal.WaveletConfig(scales=(4, 8), cycles=(1,))
+        cfg = wavelet_signal.WaveletConfig(scales=(3, 4, 8), cycles=(1,))
         feats = wavelet_signal.wavelet_features(codes, np.arange(len(codes)), cfg=cfg)
-        exp_re = np.column_stack([feats[:, 0], feats[:, 2]])
-        exp_im = np.column_stack([feats[:, 1], feats[:, 3]])
+        exp_re = np.column_stack([feats[:, 0], feats[:, 2], feats[:, 4]])
+        exp_im = np.column_stack([feats[:, 1], feats[:, 3], feats[:, 5]])
         np.testing.assert_allclose(
-            stacked_plots.scalogram(codes, (4, 8), 1, "MK", "re"), exp_re, atol=1e-5
+            stacked_plots.scalogram(codes, (3, 4, 8), 1, "MK", "re"), exp_re, atol=1e-5
         )
         np.testing.assert_allclose(
-            stacked_plots.scalogram(codes, (4, 8), 1, "MK", "im"), exp_im, atol=1e-5
+            stacked_plots.scalogram(codes, (3, 4, 8), 1, "MK", "im"), exp_im, atol=1e-5
         )
 
     def test_aggregate_boundaries_and_render(self) -> None:

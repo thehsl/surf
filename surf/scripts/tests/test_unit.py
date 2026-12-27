@@ -64,10 +64,20 @@ class TestAccuracyUnit(unittest.TestCase):
     def test_parse_splice_sites_transcript_and_direct(self) -> None:
         gff_text = (
             "##gff-version 3\n"
-            "c1\tsrc\tCDS\t1\t10\t.\t+\t0\tParent=t1\n"
-            "c1\tsrc\tCDS\t21\t30\t.\t+\t0\tParent=t1\n"
+            "c1\tsrc\tgene\t1\t120\t.\t+\t.\tID=g1\n"
+            "c1\tsrc\tpseudogene\t1\t120\t.\t+\t.\tID=pg1\n"
+            "c1\tsrc\texon\t1\t10\t.\t+\t.\tParent=t1\n"
+            "c1\tsrc\texon\t2\t8\t.\t+\t.\tParent=t1\n"
+            "c1\tsrc\texon\t21\t30\t.\t+\t.\tParent=t1\n"
+            "c1\tsrc\texon\t5\t12\t.\t+\t.\tParent=g1\n"
+            "c1\tsrc\texon\t25\t35\t.\t+\t.\tParent=g1\n"
+            "c1\tsrc\texon\t5\t12\t.\t+\t.\tParent=pg1\n"
+            "c1\tsrc\texon\t25\t35\t.\t+\t.\tParent=pg1\n"
             "c1\tsrc\texon\t40\t50\t.\t-\t.\tParent=t2\n"
             "c1\tsrc\texon\t61\t70\t.\t-\t.\tParent=t2\n"
+            "c1\tsrc\tCDS\t200\t210\t.\t+\t0\tParent=t3\n"
+            "c1\tsrc\tCDS\t221\t230\t.\t+\t0\tParent=t3\n"
+            "c2\tsrc\texon\t100\t110\t.\t+\t.\tParent=t1\n"
             "c1\tsurf\tfive_prime_cis_splice_site\t11\t12\t0.4\t+\t.\tID=s1\n"
             "c1\tsurf\tfive_prime_cis_splice_site\t11\t12\t0.9\t+\t.\tID=s2\n"
             "c1\tsurf\tthree_prime_cis_splice_site\t19\t20\t0.8\t+\t.\tID=s3\n"
@@ -78,22 +88,14 @@ class TestAccuracyUnit(unittest.TestCase):
             path = Path(tmp) / "sites.gff3"
             path.write_text(gff_text, encoding="utf-8")
 
-            sites_all, meta_all = accuracy.parse_splice_sites(
-                path, protein_coding_only=False
-            )
+            sites_all, meta_all = accuracy.parse_splice_sites(path)
             self.assertEqual(meta_all["donors"], 2)
             self.assertEqual(meta_all["acceptors"], 2)
             self.assertEqual(sites_all[("c1", "+", "donor", 11, 12)], 0.9)
             self.assertEqual(sites_all[("c1", "+", "acceptor", 19, 20)], 0.8)
             self.assertIn(("c1", "-", "donor", 59, 60), sites_all)
             self.assertIn(("c1", "-", "acceptor", 51, 52), sites_all)
-
-            sites_pc, meta_pc = accuracy.parse_splice_sites(
-                path, protein_coding_only=True
-            )
-            self.assertEqual(meta_pc["donors"], 1)
-            self.assertEqual(meta_pc["acceptors"], 1)
-            self.assertNotIn(("c1", "-", "donor", 59, 60), sites_pc)
+            self.assertNotIn(("c1", "+", "donor", 211, 212), sites_all)
 
     def test_parse_splice_sites_bed6(self) -> None:
         bed_text = (
@@ -106,7 +108,7 @@ class TestAccuracyUnit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sites.bed"
             path.write_text(bed_text, encoding="utf-8")
-            sites, meta = accuracy.parse_splice_sites(path, protein_coding_only=True)
+            sites, meta = accuracy.parse_splice_sites(path)
             self.assertEqual(meta["donors"], 2)
             self.assertEqual(meta["acceptors"], 2)
             self.assertEqual(sites[("c1", "+", "donor", 11, 12)], 0.9)
