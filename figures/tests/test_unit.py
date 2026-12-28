@@ -228,12 +228,32 @@ class TestWaveletSignalUnit(unittest.TestCase):
         fd = (roc_ss_plots.gelu(z + eps) - roc_ss_plots.gelu(z - eps)) / (2.0 * eps)
         np.testing.assert_allclose(roc_ss_plots.gelu_grad(z), fd, atol=1e-5)
 
-        x = np.array([[-2.0, -2.0], [-1.0, -1.0], [1.0, 1.0], [2.0, 2.0]], np.float32)
-        y = np.array([0, 0, 1, 1], np.int8)
-        split = wavelet_signal.SplitData(x_fit=x, y_fit=y, x_eval=x, y_eval=y)
-        yt, probs = roc_ss_plots.fit_eval_mlp(split, seed=0)
-        np.testing.assert_array_equal(yt, y)
-        self.assertTrue(float(probs[2:].min()) > float(probs[:2].max()))
+        _, codes = wavelet_signal.encode_dna("CCGCCGGTAAGTTTTTTTTTTTCAGCCGCCG")
+        cfg = wavelet_signal.WaveletConfig(scales=(4, 6), cycles=(0, 1, 2))
+        strips, valid = roc_ss_plots.extract_wavelet_strips(codes, [0, 6, 23], cfg=cfg)
+        self.assertEqual(strips.shape, (3, roc_ss_plots.FIR_LEN, cfg.dim()))
+        self.assertFalse(bool(valid[0, 0]))
+        self.assertTrue(bool(valid[0, roc_ss_plots.FIR_RADIUS]))
+        ref = wavelet_signal.wavelet_features(codes, [6], cfg=cfg)[0]
+        np.testing.assert_allclose(strips[1, roc_ss_plots.FIR_RADIUS], ref, atol=1e-6)
+
+        n_s = len(codes) - 1
+        x_all, v_all = roc_ss_plots.extract_wavelet_strips(
+            codes, np.arange(n_s), cfg=cfg
+        )
+        y_all = np.zeros((n_s, 2), dtype=np.int8)
+        y_all[6, 0] = 1
+        y_all[23, 1] = 1
+        params = roc_ss_plots.fit_fir_mlp(x_all, v_all, y_all, seed=42)
+        probs = roc_ss_plots.predict_fir_mlp(params, x_all, v_all)
+        self.assertEqual(int(np.argmax(probs[:, 0])), 6)
+        self.assertEqual(int(np.argmax(probs[:, 1])), 23)
+
+        y_degen = np.zeros((n_s, 2), dtype=np.int8)
+        y_degen[6, 0] = 1
+        p_degen = roc_ss_plots.fit_fir_mlp(x_all, v_all, y_degen, seed=42)
+        np.testing.assert_array_equal(p_degen.w2[:, 1], np.zeros(roc_ss_plots.HIDDEN))
+        self.assertEqual(float(p_degen.b2[1]), -roc_ss_plots.DEGEN_LOGIT)
 
 
 class TestStackedPlotsUnit(unittest.TestCase):
@@ -255,25 +275,20 @@ class TestStackedPlotsUnit(unittest.TestCase):
                 "c1\tsrc\texon\t20\t24\t.\t+\t.\tParent=t1\n"
                 "c1\tsrc\texon\t30\t33\t.\t-\t.\tParent=t2\n"
                 "c1\tsrc\texon\t40\t46\t.\t-\t.\tParent=t2\n"
-                "c1\tsrc\texon\t48\t49\t.\t+\t.\tParent=single\n"
-                "c1\tsrc\trepeat_region\t1\t4\t.\t+\t.\tID=r1\n"
-                "c1\tsrc\tCENTROMERIC_REPEAT\t50\t58\t.\t.\t.\tID=m1\n",
+                "c1\tsrc\texon\t48\t49\t.\t+\t.\tParent=single\n",
                 encoding="utf-8",
             )
-            exons, introns, repeats = stacked_plots.parse_spliced_features(
-                gff, {"c1": 0}, [60]
-            )
+            exons, introns = stacked_plots.parse_spliced_features(gff, {"c1": 0}, [60])
             self.assertEqual(
                 exons, [(0, 30, 33, 1), (0, 20, 24, 0), (0, 5, 10, 0), (0, 40, 46, 1)]
             )
             self.assertEqual(introns, [(0, 34, 39, 1), (0, 11, 19, 0)])
-            self.assertEqual(repeats, [(0, 1, 4), (0, 50, 58)])
 
     def test_sample_motif_controls_hand_calculated(self) -> None:
         _, codes = wavelet_signal.encode_dna("AAAAAGTAACAAAGAAAAAGGAGAAAAGTAAAA")
         es, ee = stacked_plots.merge_closed([])
         g_iv = stacked_plots.sample_motif_controls(
-            [9], es, ee, es, ee, [len(codes)], [0], [codes], gtag=True, radius=0, seed=0
+            [9], es, ee, [len(codes)], [0], [codes], gtag=True, seed=0
         )[0]
         sub = codes[g_iv[1] - 1 : g_iv[2]]
         if g_iv[3] == 1:
@@ -282,17 +297,7 @@ class TestStackedPlotsUnit(unittest.TestCase):
         np.testing.assert_array_equal(sub[-2:], np.array([0, 2], dtype=np.uint8))
 
         a_iv = stacked_plots.sample_motif_controls(
-            [4],
-            es,
-            ee,
-            es,
-            ee,
-            [len(codes)],
-            [0],
-            [codes],
-            gtag=False,
-            radius=0,
-            seed=0,
+            [4], es, ee, [len(codes)], [0], [codes], gtag=False, seed=0
         )[0]
         flk = codes[a_iv[1] - 3 : a_iv[2] + 2]
         if a_iv[3] == 1:
@@ -310,10 +315,6 @@ class TestStackedPlotsUnit(unittest.TestCase):
             stacked_plots.energy_scalogram(codes, (3, 4, 8), 1, "MK"),
             exp_re * exp_re + exp_im * exp_im,
             atol=1e-5,
-        )
-        self.assertEqual(
-            stacked_plots.lowercase_spans(np.frombuffer(b"AAccgTTa", dtype=np.uint8)),
-            [(3, 5), (8, 8)],
         )
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "start.png"

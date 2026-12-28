@@ -57,7 +57,6 @@ def plot_3class_lda(
                     s=size,
                     alpha=alpha,
                     edgecolors="none",
-                    rasterized=True,
                     zorder=zord,
                     label=label,
                 )

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import math
+from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -20,9 +22,38 @@ from _plot import (
 from numpy.typing import NDArray
 from sklearn.metrics import average_precision_score, roc_auc_score, roc_curve
 
-HIDDEN, EPOCHS, MIN_STEPS, BATCH = 16, 12, 200, 8192
-LR_MAX, LR_MIN, WD, EPS = 3e-3, 1e-4, 1e-2, 1e-12
-GELU_C, GELU_K = 0.797_884_560_802_865_4, 0.044_715
+HIDDEN = 16
+FIR_RADIUS = 32
+FIR_LEN = 2 * FIR_RADIUS + 1
+EPOCHS = 12
+MIN_STEPS = 200
+CHUNK = 2048
+CHUNKS_PER_BATCH = 4
+BATCH = CHUNK * CHUNKS_PER_BATCH
+LR_MAX = 3e-3
+LR_MIN = 1e-4
+WD = 1e-2
+DEGEN_LOGIT = 30.0
+EPS = 1e-12
+GELU_C = 0.797_884_560_802_865_4
+GELU_K = 0.044_715
+U64_MASK = (1 << 64) - 1
+
+
+@dataclass
+class FirParams:
+    w1: NDArray[np.float64]
+    b1: NDArray[np.float64]
+    fir: NDArray[np.float64]
+    w2: NDArray[np.float64]
+    b2: NDArray[np.float64]
+
+
+@dataclass(frozen=True)
+class StripSplit:
+    x: NDArray[np.float32]
+    valid: NDArray[np.bool_]
+    y: NDArray[np.int8]
 
 
 def sigmoid(x: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -44,68 +75,376 @@ def gelu_grad(z: NDArray[np.float64]) -> NDArray[np.float64]:
     return 0.5 * (1.0 + t + z * (1.0 - t * t) * GELU_C * (1.0 + 3.0 * GELU_K * z2))
 
 
-def fit_eval_mlp(
-    split: wavelet_signal.SplitData,
+def rng_u64(state: list[int]) -> int:
+    s = (state[0] + 0x9E37_79B9_7F4A_7C15) & U64_MASK
+    state[0] = s
+    z = ((s ^ (s >> 30)) * 0xBF58_476D_1CE4_E5B9) & U64_MASK
+    z = ((z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB) & U64_MASK
+    return z ^ (z >> 31)
+
+
+def rng_normal(state: list[int]) -> float:
+    u1 = max(((rng_u64(state) >> 11) + 0.5) / float(1 << 53), 1e-30)
+    u2 = ((rng_u64(state) >> 11) + 0.5) / float(1 << 53)
+    return math.sqrt(-2.0 * math.log(u1)) * math.cos(math.tau * u2)
+
+
+def shuffle_indices(state: list[int], n: int) -> list[int]:
+    order = list(range(n))
+    for i in range(n - 1, 0, -1):
+        j = rng_u64(state) % (i + 1)
+        order[i], order[j] = order[j], order[i]
+    return order
+
+
+def init_params(
+    dim: int,
+    total: int,
+    pos: tuple[int, int],
     seed: int = 42,
-) -> tuple[NDArray[np.int8], NDArray[np.float64]]:
-    xf = split.x_fit.astype(np.float64)
-    n, dim = xf.shape
-    mean, sd = xf.mean(axis=0), xf.std(axis=0)
-    inv_sd = np.divide(1.0, sd, out=np.zeros_like(sd), where=sd > EPS)
-    xf_s = (xf - mean) * inv_sd
-    xe_s = (
-        (split.x_eval.astype(np.float64) - mean) * inv_sd if len(split.x_eval) else xf_s
+) -> FirParams:
+    state = [seed & U64_MASK]
+    s1 = math.sqrt(2.0 / float(max(dim, 1)))
+    w1 = np.array(
+        [rng_normal(state) * s1 for _ in range(dim * HIDDEN)], dtype=np.float64
+    ).reshape(dim, HIDDEN)
+    fir = np.zeros((HIDDEN, FIR_LEN), dtype=np.float64)
+    fir[:, FIR_RADIUS] = 1.0
+    s2 = math.sqrt(1.0 / float(HIDDEN))
+    w2 = np.array(
+        [rng_normal(state) * s2 for _ in range(HIDDEN * 2)], dtype=np.float64
+    ).reshape(HIDDEN, 2)
+    b2 = np.array(
+        [
+            -DEGEN_LOGIT
+            if total == 0 or p == 0
+            else (
+                DEGEN_LOGIT
+                if p >= total
+                else max(
+                    -DEGEN_LOGIT,
+                    min(DEGEN_LOGIT, math.log((p / total) / (1.0 - p / total))),
+                )
+            )
+            for p in pos
+        ],
+        dtype=np.float64,
     )
-    y_target = split.y_eval if len(split.y_eval) else split.y_fit
-    y = split.y_fit.astype(np.float64)[:, None]
+    return FirParams(
+        w1=w1,
+        b1=np.zeros(HIDDEN, dtype=np.float64),
+        fir=fir,
+        w2=w2,
+        b2=b2,
+    )
 
-    rng = np.random.default_rng(seed)
-    w1 = rng.standard_normal((dim, HIDDEN)) * math.sqrt(2.0 / max(dim, 1))
-    b1 = np.zeros(HIDDEN, dtype=np.float64)
-    w2 = rng.standard_normal((HIDDEN, 1)) * math.sqrt(1.0 / HIDDEN)
-    p_pos = float(y.mean()) if n else 0.0
-    b2_val = (
-        -30.0
-        if p_pos <= 0.0
-        else (
-            30.0
-            if p_pos >= 1.0
-            else max(-30.0, min(30.0, math.log(p_pos / (1.0 - p_pos))))
+
+def extract_wavelet_strips(
+    codes: NDArray[np.uint8],
+    targets: Sequence[int] | NDArray[np.int64],
+    cfg: wavelet_signal.WaveletConfig = wavelet_signal.DEFAULT_WAVELET_CONFIG,
+    radius: int = FIR_RADIUS,
+) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
+    cfg.validate()
+    fir_len = 2 * radius + 1
+    dim = cfg.dim()
+    t = np.asarray(targets, dtype=np.int64)
+    n = len(t)
+    if n == 0:
+        return (
+            np.empty((0, fir_len, dim), dtype=np.float32),
+            np.empty((0, fir_len), dtype=np.bool_),
         )
+
+    n_sites = max(len(codes) - 1, 0)
+    site_pos = t[:, None] + np.arange(-radius, radius + 1, dtype=np.int64)
+    valid = (site_pos >= 0) & (site_pos < n_sites)
+
+    max_w = cfg.max_window()
+    max_left = (max_w - 1) // 2
+    strip_len = fir_len + max_w - 1
+    pairs = cfg.valid_pairs()
+    map_dim = len(pairs) * 2
+
+    carriers: dict[
+        tuple[int, int],
+        tuple[
+            NDArray[np.complex128] | None,
+            list[tuple[int, int, int, float | NDArray[np.complex128]]],
+        ],
+    ] = {}
+    u_arr = np.arange(strip_len, dtype=np.float64)
+    for pair_idx, (w, m) in enumerate(pairs):
+        left_shift = (w - 1) // 2
+        a0 = max_left - left_shift
+        inv_sqrt_w = 1.0 / math.sqrt(float(w))
+        if m == 0:
+            key = (0, 1)
+            fwd: NDArray[np.complex128] | None = None
+            tw: float | NDArray[np.complex128] = inv_sqrt_w
+        else:
+            g = math.gcd(w, m)
+            key = (m // g, w // g)
+            if key not in carriers:
+                ang_f = 2.0 * math.pi * key[0] * u_arr / float(key[1])
+                fwd = np.cos(ang_f) + 1j * np.sin(ang_f)
+            else:
+                fwd = carriers[key][0]
+            r_idx = np.arange(a0, a0 + fir_len, dtype=np.float64)
+            ang_t = -2.0 * math.pi * m * (r_idx + (w - 1) / 2.0) / float(w)
+            tw = (np.cos(ang_t) + 1j * np.sin(ang_t)) * inv_sqrt_w
+        if key not in carriers:
+            carriers[key] = (fwd, [])
+        carriers[key][1].append((pair_idx * 2, w, a0, tw))
+
+    out = np.zeros((n, fir_len, dim), dtype=np.float32)
+    rel = np.arange(strip_len, dtype=np.int64) - radius - max_left
+    seq_len = len(codes)
+    step_n = CHUNK // 4
+
+    for lo in range(0, n, step_n):
+        hi = min(n, lo + step_n)
+        bs = hi - lo
+        if seq_len == 0:
+            win = np.full((bs, strip_len), 4, dtype=np.uint8)
+        else:
+            pos = t[lo:hi, None] + rel[None, :]
+            in_bounds = (pos >= 0) & (pos < seq_len)
+            win = np.where(
+                in_bounds,
+                codes[np.clip(pos, 0, seq_len - 1)],
+                np.uint8(4),
+            )
+        pref = np.zeros((bs, strip_len + 1), dtype=np.complex128)
+        for mi, mapping in enumerate(wavelet_signal.ALL_MAPPINGS):
+            sig = wavelet_signal.map_table(mapping)[win]
+            map_off = mi * map_dim
+            for fwd_c, kernels in carriers.values():
+                mod = sig if fwd_c is None else sig * fwd_c[None, :]
+                np.cumsum(mod, axis=1, out=pref[:, 1:])
+                for col_off, w, a0, tw_k in kernels:
+                    diff = (
+                        pref[:, a0 + w : a0 + w + fir_len] - pref[:, a0 : a0 + fir_len]
+                    )
+                    c = diff * tw_k
+                    col = map_off + col_off
+                    out[lo:hi, :, col] = c.real
+                    out[lo:hi, :, col + 1] = c.imag
+
+    out[~valid] = 0.0
+    return out, valid
+
+
+def extract_site_strips(
+    names: Sequence[str],
+    genome: dict[str, NDArray[np.uint8]],
+    reqs: Sequence[tuple[int, int, int, tuple[int, int]]],
+    cfg: wavelet_signal.WaveletConfig,
+) -> StripSplit:
+    dim = cfg.dim()
+    if not reqs:
+        return StripSplit(
+            x=np.empty((0, FIR_LEN, dim), dtype=np.float32),
+            valid=np.empty((0, FIR_LEN), dtype=np.bool_),
+            y=np.empty((0, 2), dtype=np.int8),
+        )
+    grouped: dict[tuple[int, int], list[tuple[int, tuple[int, int]]]] = defaultdict(
+        list
     )
-    b2 = np.array([b2_val], dtype=np.float64)
+    for cid, strand, pos, lbl in reqs:
+        grouped[(cid, strand)].append((pos, lbl))
+    xs, vs, ys = [], [], []
+    for (cid, strand), pts in sorted(grouped.items()):
+        tx = (
+            genome[names[cid]]
+            if strand == 0
+            else wavelet_signal.revcomp(genome[names[cid]])
+        )
+        x_part, v_part = extract_wavelet_strips(tx, [p for p, _ in pts], cfg=cfg)
+        xs.append(x_part)
+        vs.append(v_part)
+        ys.append(np.asarray([lbl for _, lbl in pts], dtype=np.int8))
+    return StripSplit(
+        x=np.concatenate(xs, axis=0),
+        valid=np.concatenate(vs, axis=0),
+        y=np.concatenate(ys, axis=0),
+    )
 
-    params = [w1, b1, w2, b2]
-    m1, m2 = [np.zeros_like(p) for p in params], [np.zeros_like(p) for p in params]
-    spe = max(1, math.ceil(n / BATCH))
-    epochs = max(EPOCHS, math.ceil(MIN_STEPS / spe))
-    total_steps, ref_batch, step = epochs * spe, max(1, min(n, BATCH)), 0
 
-    if 0.0 < p_pos < 1.0:
+def forward_logits(
+    params: FirParams,
+    x: NDArray[np.floating],
+    valid: NDArray[np.bool_],
+) -> NDArray[np.float64]:
+    n, fir_len, dim = x.shape
+    if n == 0:
+        return np.empty((0, 2), dtype=np.float64)
+    out = np.empty((n, 2), dtype=np.float64)
+    fir_t = params.fir.T[None, :, :]
+    for lo in range(0, n, CHUNK):
+        hi = min(n, lo + CHUNK)
+        xb = x[lo:hi].astype(np.float64, copy=False)
+        pre = (xb.reshape(-1, dim) @ params.w1 + params.b1).reshape(
+            hi - lo, fir_len, HIDDEN
+        )
+        h = gelu(pre)
+        h *= valid[lo:hi, :, None]
+        f = np.sum(h * fir_t, axis=1)
+        out[lo:hi] = f @ params.w2 + params.b2
+    return out
+
+
+def predict_fir_mlp(
+    params: FirParams,
+    x: NDArray[np.floating],
+    valid: NDArray[np.bool_],
+) -> NDArray[np.float64]:
+    return sigmoid(forward_logits(params, x, valid))
+
+
+def fit_fir_mlp(
+    x_fit: NDArray[np.floating],
+    valid_fit: NDArray[np.bool_],
+    y_fit: NDArray[np.int8],
+    seed: int = 42,
+) -> FirParams:
+    n, fir_len, dim = x_fit.shape
+    center = x_fit[:, FIR_RADIUS, :].astype(np.float64)
+    mean = center.mean(axis=0) if n > 0 else np.zeros(dim, dtype=np.float64)
+    sd = center.std(axis=0) if n > 0 else np.zeros(dim, dtype=np.float64)
+    inv_sd = np.divide(1.0, sd, out=np.zeros_like(sd), where=(n > 0) & (sd > EPS))
+
+    pos = (int(y_fit[:, 0].sum()), int(y_fit[:, 1].sum())) if n > 0 else (0, 0)
+    degen = (
+        n == 0 or pos[0] == 0 or pos[0] >= n,
+        n == 0 or pos[1] == 0 or pos[1] >= n,
+    )
+    p = init_params(dim, n, pos, seed=seed)
+
+    if n > 0 and (not degen[0] or not degen[1]):
+        params = [p.w1, p.b1, p.fir, p.w2, p.b2]
+        wds = (WD, 0.0, WD, WD, 0.0)
+        m1 = [np.zeros_like(arr) for arr in params]
+        m2 = [np.zeros_like(arr) for arr in params]
+        spe = max(1, math.ceil(n / BATCH))
+        epochs = max(EPOCHS, math.ceil(MIN_STEPS / spe))
+        total_steps = epochs * spe
+        ref_sites = max(1, min(n, BATCH))
+        step = 0
+        rng_state = [seed & U64_MASK]
+        y_f = y_fit.astype(np.float64)
+
         for _ in range(epochs):
-            perm = rng.permutation(n)
+            order = shuffle_indices(rng_state, n)
             for i in range(0, n, BATCH):
-                idx = perm[i : i + BATCH]
-                xb, yb = xf_s[idx], y[idx]
-                pre = xb @ w1 + b1
-                act = gelu(pre)
-                d_out = (sigmoid(act @ w2 + b2) - yb) / float(len(idx))
-                d_h = (d_out @ w2.T) * gelu_grad(pre)
-                grads = (xb.T @ d_h, d_h.sum(axis=0), act.T @ d_out, d_out.sum(axis=0))
-                progress = min(1.0, step / max(total_steps, 1))
+                idx = order[i : i + BATCH]
+                bs = len(idx)
+                xb = (x_fit[idx].astype(np.float64) - mean) * inv_sd
+                vb = valid_fit[idx]
+                yb = y_f[idx]
+
+                pre = (xb.reshape(-1, dim) @ p.w1 + p.b1).reshape(bs, fir_len, HIDDEN)
+                h = gelu(pre)
+                h *= vb[:, :, None]
+                f = np.sum(h * p.fir.T[None, :, :], axis=1)
+                logits = f @ p.w2 + p.b2
+
+                d_out = (sigmoid(logits) - yb) / float(bs)
+                dw2 = f.T @ d_out
+                db2 = d_out.sum(axis=0)
+                df = d_out @ p.w2.T
+                dfir = np.sum(df[:, None, :] * h, axis=0).T
+                dh = (df[:, None, :] * p.fir.T[None, :, :]) * gelu_grad(pre)
+                dh *= vb[:, :, None]
+                dw1 = xb.reshape(-1, dim).T @ dh.reshape(-1, HIDDEN)
+                db1 = dh.sum(axis=(0, 1))
+                grads = (dw1, db1, dfir, dw2, db2)
+
+                progress = min(1.0, step / float(max(total_steps, 1)))
                 lr = (
                     LR_MIN
                     + 0.5 * (LR_MAX - LR_MIN) * (1.0 + math.cos(math.pi * progress))
-                ) * (len(idx) / ref_batch)
+                ) * (bs / float(ref_sites))
                 step += 1
-                bc1, bc2 = 1.0 - 0.9**step, 1.0 - 0.999**step
-                for k, (p, g) in enumerate(zip(params, grads, strict=True)):
+                bc1 = 1.0 - 0.9**step
+                bc2 = 1.0 - 0.999**step
+                for k, (arr, g, wd) in enumerate(zip(params, grads, wds, strict=True)):
                     m1[k] = 0.9 * m1[k] + 0.1 * g
                     m2[k] = 0.999 * m2[k] + 0.001 * g * g
-                    p *= 1.0 - lr * (WD if k % 2 == 0 else 0.0)
-                    p -= lr * (m1[k] / bc1) / (np.sqrt(m2[k] / bc2) + 1e-8)
+                    arr *= 1.0 - lr * wd
+                    arr -= lr * (m1[k] / bc1) / (np.sqrt(m2[k] / bc2) + 1e-8)
 
-    return y_target, sigmoid(gelu(xe_s @ w1 + b1) @ w2 + b2)[:, 0]
+    for h_idx in range(2):
+        if degen[h_idx]:
+            p.w2[:, h_idx] = 0.0
+            p.b2[h_idx] = DEGEN_LOGIT if (n > 0 and pos[h_idx] >= n) else -DEGEN_LOGIT
+
+    p.w1 *= inv_sd[:, None]
+    p.b1 -= mean @ p.w1
+    return p
+
+
+def _merge_labeled_sites(
+    donors: Sequence[wavelet_signal.Site],
+    acceptors: Sequence[wavelet_signal.Site],
+    background: Sequence[wavelet_signal.Site],
+) -> list[tuple[int, int, int, tuple[int, int]]]:
+    labels: dict[wavelet_signal.Site, list[int]] = {}
+    for site in background:
+        labels.setdefault(site, [0, 0])
+    for site in donors:
+        labels.setdefault(site, [0, 0])[0] = 1
+    for site in acceptors:
+        labels.setdefault(site, [0, 0])[1] = 1
+    return [(cid, s, pos, (v[0], v[1])) for (cid, s, pos), v in labels.items()]
+
+
+def load_ss_strips(
+    fasta: wavelet_signal.PathInput,
+    gff: wavelet_signal.PathInput,
+    fit_samples: int = 5000,
+    eval_samples: int = 5000,
+    seed: int = 0,
+    cfg: wavelet_signal.WaveletConfig = wavelet_signal.DEFAULT_WAVELET_CONFIG,
+) -> tuple[StripSplit, StripSplit, StripSplit]:
+    genome = wavelet_signal.read_fasta(fasta)
+    names = sorted(genome)
+    pd, pa, md, ma = wavelet_signal.read_splice_sites(gff, names, genome)
+    rng = np.random.default_rng(seed)
+    d_fit, d_eval = wavelet_signal._split_fit_eval(
+        pd, md, fit_samples, eval_samples, rng
+    )
+    a_fit, a_eval = wavelet_signal._split_fit_eval(
+        pa, ma, fit_samples, eval_samples, rng
+    )
+    bg_fit, bg_eval = wavelet_signal._sample_bg_pair(
+        names,
+        genome,
+        set(pd) | set(pa),
+        set(md) | set(ma),
+        bool(md or ma),
+        fit_samples,
+        eval_samples,
+        rng,
+    )
+    fit_split = extract_site_strips(
+        names, genome, _merge_labeled_sites(d_fit, a_fit, bg_fit), cfg
+    )
+    use_eval = eval_samples > 0 and bool(d_eval or a_eval or bg_eval)
+    de, ae, be = (d_eval, a_eval, bg_eval) if use_eval else (d_fit, a_fit, bg_fit)
+    donor_eval = extract_site_strips(
+        names,
+        genome,
+        [(*s, (1, 0)) for s in de] + [(*s, (0, 0)) for s in be],
+        cfg,
+    )
+    acceptor_eval = extract_site_strips(
+        names,
+        genome,
+        [(*s, (0, 1)) for s in ae] + [(*s, (0, 0)) for s in be],
+        cfg,
+    )
+    return fit_split, donor_eval, acceptor_eval
 
 
 def plot_roc(
@@ -120,7 +459,7 @@ def plot_roc(
     for ax in axes:
         ax.plot([0.0, 1.0], [0.0, 1.0], color="#888888", lw=0.9, ls="--", zorder=1)
     for key, code, fasta, gff, color in datasets:
-        data = wavelet_signal.load_ss_binary(
+        fit_split, donor_eval, acceptor_eval = load_ss_strips(
             fasta,
             gff,
             fit_samples=fit_samples,
@@ -128,10 +467,12 @@ def plot_roc(
             seed=seed,
             cfg=cfg,
         )
-        for ax, split, site_key in zip(
-            axes, (data.donor, data.acceptor), SITE_KEYS, strict=True
+        params = fit_fir_mlp(fit_split.x, fit_split.valid, fit_split.y, seed=42)
+        for head, (ax, eval_split, site_key) in enumerate(
+            zip(axes, (donor_eval, acceptor_eval), SITE_KEYS, strict=True)
         ):
-            y_target, probs = fit_eval_mlp(split, seed=seed)
+            y_target = eval_split.y[:, head]
+            probs = predict_fir_mlp(params, eval_split.x, eval_split.valid)[:, head]
             auc = float(roc_auc_score(y_target, probs))
             ap = float(average_precision_score(y_target, probs))
             fpr, tpr, _ = roc_curve(y_target, probs)
