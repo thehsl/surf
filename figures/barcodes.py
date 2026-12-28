@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 from collections.abc import Sequence
 from itertools import pairwise
 from pathlib import Path
@@ -20,22 +21,31 @@ from _plot import (
 from numpy.typing import NDArray
 
 
-def energy_matrix(mat: NDArray[np.float32]) -> NDArray[np.float32]:
-    if mat.ndim != 2 or mat.shape[0] % 2 != 0:
-        raise ValueError(f"Expected 2D matrix with even row count, got {mat.shape}")
-    re = mat[0::2].astype(np.float64, copy=False)
-    im = mat[1::2].astype(np.float64, copy=False)
-    return (re * re + im * im).astype(np.float32)
+def minmax_columns(mat: NDArray[np.float32]) -> NDArray[np.float32]:
+    if mat.ndim != 2:
+        raise ValueError(f"Expected 2D matrix, got {mat.shape}")
+    if mat.size == 0:
+        return mat.astype(np.float32, copy=True)
+    x = mat.astype(np.float32, copy=False)
+    col_min = np.min(x, axis=0, keepdims=True)
+    span = np.max(x, axis=0, keepdims=True) - col_min
+    out = np.zeros_like(x)
+    np.divide(x - col_min, span, out=out, where=span > 0.0)
+    return out
 
 
 def sample_splice_sites(
     plus_sites: Sequence[wavelet_signal.Site],
     minus_sites: Sequence[wavelet_signal.Site],
-    n_sites: int,
+    n_sites: int | None,
     rng: np.random.Generator,
 ) -> list[wavelet_signal.Site]:
     pool = [*plus_sites, *minus_sites]
-    if n_sites <= 0 or not pool:
+    if not pool:
+        return []
+    if n_sites is None:
+        return pool
+    if n_sites <= 0:
         return []
     return [
         pool[int(i)]
@@ -73,13 +83,14 @@ def extract_species_barcodes(
     fasta: wavelet_signal.PathInput,
     gff: wavelet_signal.PathInput,
     cfg: wavelet_signal.WaveletConfig,
-    n_sites: int = 500,
+    n_sites: int | None = None,
     seed: int = 0,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
     genome = wavelet_signal.read_fasta(fasta)
     names = sorted(genome)
     donors, acceptors = read_sites_with_intron_len(gff, names, genome)
     rng = np.random.default_rng(seed)
+    chunk_size = cfg.max_window()
     mats = []
     for site_lens in (donors, acceptors):
         plus = [s for s in site_lens if s[1] == 0]
@@ -87,23 +98,30 @@ def extract_species_barcodes(
         sampled = sample_splice_sites(plus, minus, n_sites, rng)
         sampled.sort(key=lambda s: (site_lens[s], s))
         if not sampled:
-            mats.append(np.empty((cfg.dim() // 2, 0), dtype=np.float32))
+            mats.append(np.empty((cfg.dim(), 0), dtype=np.float32))
             continue
-        x_map: dict[wavelet_signal.Site, NDArray[np.float32]] = {}
-        by_cs: dict[tuple[int, int], list[wavelet_signal.Site]] = {}
-        for s in sampled:
-            by_cs.setdefault((s[0], s[1]), []).append(s)
+        mat = np.empty((cfg.dim(), len(sampled)), dtype=np.float32)
+        by_cs: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        for col_idx, s in enumerate(sampled):
+            by_cs.setdefault((s[0], s[1]), []).append((col_idx, s[2]))
         for (cid, strand), items in by_cs.items():
             tx = (
                 genome[names[cid]]
                 if strand == 0
                 else wavelet_signal.revcomp(genome[names[cid]])
             )
-            feats = wavelet_signal.wavelet_features(tx, [s[2] for s in items], cfg=cfg)
-            for s, row in zip(items, feats, strict=True):
-                x_map[s] = row
-        x = np.vstack([x_map[s] for s in sampled])
-        mats.append(energy_matrix(x.T.astype(np.float32)))
+            for start in range(0, len(items), chunk_size):
+                batch = items[start : start + chunk_size]
+                feats = wavelet_signal.wavelet_features(
+                    tx, [pos for _, pos in batch], cfg=cfg
+                )
+                cols = np.fromiter((c for c, _ in batch), dtype=np.int64)
+                mat[:, cols] = feats.T
+            del tx
+        mats.append(minmax_columns(mat))
+        del mat
+    del genome
+    gc.collect()
     return mats[0], mats[1]
 
 
@@ -112,9 +130,6 @@ def render_barcode_figure(
     datasets: Sequence[tuple[str, str, str, str, str]],
     out_path: Path,
 ) -> None:
-    all_vals = [a.ravel() for pair in matrices for a in pair if a.size]
-    vmax = float(np.percentile(np.concatenate(all_vals), 99)) if all_vals else 1.0
-    vmax = vmax if vmax > 0.0 else 1.0
     n_rows = len(datasets)
     fig, axes = plt.subplots(
         n_rows,
@@ -136,7 +151,7 @@ def render_barcode_figure(
                 interpolation="nearest",
                 cmap="viridis",
                 vmin=0.0,
-                vmax=vmax,
+                vmax=1.0,
             )
             ax.set_ylabel(code, fontsize=9) if c_idx == 0 else ax.set_yticks([])
             if r_idx == n_rows - 1:
@@ -153,7 +168,7 @@ def plot_barcodes(
     out_dir: Path,
     datasets: Sequence[tuple[str, str, str, str, str]] = SPECIES_5,
     cfg: wavelet_signal.WaveletConfig = wavelet_signal.DEFAULT_WAVELET_CONFIG,
-    n_sites: int = 500,
+    n_sites: int | None = None,
     seed: int = 0,
 ) -> Path:
     matrices = [
@@ -172,7 +187,7 @@ def plot_barcodes(
 def main(argv: Sequence[str] | None = None) -> None:
     p = argparse.ArgumentParser()
     p.add_argument("-o", "--out-dir", type=Path, default=Path("plots"))
-    p.add_argument("-n", "--sites", type=int, default=500)
+    p.add_argument("-n", "--sites", type=int, default=None)
     p.add_argument("--seed", type=int, default=0)
     add_wavelet_args(p)
     args = p.parse_args(argv)

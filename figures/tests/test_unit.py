@@ -168,6 +168,12 @@ class TestWaveletSignalUnit(unittest.TestCase):
             )
             self.assertEqual(sb.donor.x_fit.shape, (2, cfg.dim()))
             self.assertEqual(sb.acceptor.x_eval.shape, (2, cfg.dim()))
+            d_mat, a_mat = barcodes.extract_species_barcodes(
+                gz, gff, cfg, n_sites=2, seed=0
+            )
+            self.assertEqual(d_mat.shape, (cfg.dim(), 2))
+            self.assertEqual(a_mat.shape, (cfg.dim(), 2))
+            self.assertEqual(wavelet_signal.DEFAULT_WAVELET_CONFIG.dim(), 198)
 
     def test_plot_helpers(self) -> None:
         p = argparse.ArgumentParser()
@@ -179,16 +185,16 @@ class TestWaveletSignalUnit(unittest.TestCase):
             cfg, wavelet_signal.WaveletConfig(scales=(8, 16), cycles=(0, 1))
         )
         np.testing.assert_allclose(
-            barcodes.energy_matrix(
+            barcodes.minmax_columns(
                 np.array(
-                    [[3.0, 0.0], [4.0, 1.0], [1.0, -2.0], [-1.0, 2.0]],
+                    [[-2.0, 5.0], [0.0, 5.0], [2.0, 5.0]],
                     dtype=np.float32,
                 )
             ),
-            np.array([[25.0, 1.0], [2.0, 8.0]], dtype=np.float32),
+            np.array([[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]], dtype=np.float32),
         )
         with self.assertRaises(ValueError):
-            barcodes.energy_matrix(np.zeros((3, 2), dtype=np.float32))
+            barcodes.minmax_columns(np.zeros(3, dtype=np.float32))
         self.assertEqual(
             len(
                 barcodes.sample_splice_sites(
@@ -236,7 +242,7 @@ class TestStackedPlotsUnit(unittest.TestCase):
         np.testing.assert_array_equal(es, np.array([1, 10], dtype=np.int64))
         np.testing.assert_array_equal(ee, np.array([6, 12], dtype=np.int64))
 
-    def test_parse_exons_introns(self) -> None:
+    def test_parse_spliced_features(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             gff = Path(tmp) / "t.gff3"
             gff.write_text(
@@ -245,11 +251,12 @@ class TestStackedPlotsUnit(unittest.TestCase):
                 "c1\tsrc\texon\t20\t24\t.\t+\t.\tParent=t1\n"
                 "c1\tsrc\texon\t30\t33\t.\t-\t.\tParent=t2\n"
                 "c1\tsrc\texon\t40\t46\t.\t-\t.\tParent=t2\n"
+                "c1\tsrc\texon\t48\t49\t.\t+\t.\tParent=single\n"
                 "c1\tsrc\trepeat_region\t1\t4\t.\t+\t.\tID=r1\n"
-                "c1\tsrc\tmobile_element\t50\t58\t.\t.\t.\tID=m1\n",
+                "c1\tsrc\tCENTROMERIC_REPEAT\t50\t58\t.\t.\t.\tID=m1\n",
                 encoding="utf-8",
             )
-            exons, introns, repeats = stacked_plots.parse_exons_introns(
+            exons, introns, repeats = stacked_plots.parse_spliced_features(
                 gff, {"c1": 0}, [60]
             )
             self.assertEqual(
@@ -262,7 +269,7 @@ class TestStackedPlotsUnit(unittest.TestCase):
         _, codes = wavelet_signal.encode_dna("AAAAAGTAACAAAGAAAAAGGAGAAAAGTAAAA")
         es, ee = stacked_plots.merge_closed([])
         g_iv = stacked_plots.sample_motif_controls(
-            [9], es, ee, [len(codes)], [0], [codes], gtag=True, seed=0
+            [9], es, ee, es, ee, [len(codes)], [0], [codes], gtag=True, radius=0, seed=0
         )[0]
         sub = codes[g_iv[1] - 1 : g_iv[2]]
         if g_iv[3] == 1:
@@ -271,7 +278,17 @@ class TestStackedPlotsUnit(unittest.TestCase):
         np.testing.assert_array_equal(sub[-2:], np.array([0, 2], dtype=np.uint8))
 
         a_iv = stacked_plots.sample_motif_controls(
-            [4], es, ee, [len(codes)], [0], [codes], gtag=False, seed=0
+            [4],
+            es,
+            ee,
+            es,
+            ee,
+            [len(codes)],
+            [0],
+            [codes],
+            gtag=False,
+            radius=0,
+            seed=0,
         )[0]
         flk = codes[a_iv[1] - 3 : a_iv[2] + 2]
         if a_iv[3] == 1:
@@ -279,28 +296,21 @@ class TestStackedPlotsUnit(unittest.TestCase):
         np.testing.assert_array_equal(flk[:2], np.array([0, 2], dtype=np.uint8))
         np.testing.assert_array_equal(flk[-2:], np.array([2, 3], dtype=np.uint8))
 
-    def test_scalogram_matches_wavelet_features(self) -> None:
+    def test_energy_scalogram_and_render(self) -> None:
         _, codes = wavelet_signal.encode_dna("ACGTACGTTTGCAACG")
         cfg = wavelet_signal.WaveletConfig(scales=(3, 4, 8), cycles=(1,))
         feats = wavelet_signal.wavelet_features(codes, np.arange(len(codes)), cfg=cfg)
         exp_re = np.column_stack([feats[:, 0], feats[:, 2], feats[:, 4]])
         exp_im = np.column_stack([feats[:, 1], feats[:, 3], feats[:, 5]])
         np.testing.assert_allclose(
-            stacked_plots.scalogram(codes, (3, 4, 8), 1, "MK", "re"), exp_re, atol=1e-5
+            stacked_plots.energy_scalogram(codes, (3, 4, 8), 1, "MK"),
+            exp_re * exp_re + exp_im * exp_im,
+            atol=1e-5,
         )
-        np.testing.assert_allclose(
-            stacked_plots.scalogram(codes, (3, 4, 8), 1, "MK", "im"), exp_im, atol=1e-5
+        self.assertEqual(
+            stacked_plots.lowercase_spans(np.frombuffer(b"AAccgTTa", dtype=np.uint8)),
+            [(3, 5), (8, 8)],
         )
-
-    def test_aggregate_boundaries_and_render(self) -> None:
-        plus = [np.array([[-1.0], [1.0], [3.0], [5.0], [7.0]], dtype=np.float32)]
-        minus = [np.array([[1.0], [3.0], [5.0], [7.0], [9.0]], dtype=np.float32)]
-        ivs = [(0, 2, 4, 0), (0, 2, 4, 1)]
-        agg = stacked_plots.aggregate_boundaries(
-            ivs, [5], plus, minus, rows=1, radius=1
-        )
-        np.testing.assert_allclose(agg[0, 0, 0], np.array([0.0, 2.0, 4.0]), atol=1e-5)
-        np.testing.assert_allclose(agg[0, 1, 0], np.array([4.0, 6.0, 8.0]), atol=1e-5)
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "start.png"
             stacked_plots.render_stacked(

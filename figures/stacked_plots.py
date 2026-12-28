@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 from collections.abc import Sequence
 from itertools import pairwise
 from pathlib import Path
@@ -15,7 +16,6 @@ from scipy.signal import oaconvolve
 
 Interval: TypeAlias = tuple[int, int, int, int]
 PlotName: TypeAlias = Literal["introns", "exons", "controls-gtag", "controls-aggt"]
-Component: TypeAlias = Literal["re", "im"]
 
 PLOT_NAMES: tuple[PlotName, ...] = (
     "introns",
@@ -23,9 +23,15 @@ PLOT_NAMES: tuple[PlotName, ...] = (
     "controls-gtag",
     "controls-aggt",
 )
-COMPONENTS: tuple[Component, ...] = ("re", "im")
-DEFAULT_SCALES: tuple[int, ...] = (4, 8, 16, 32, 64, 128)
-REPEAT_FEATURES: tuple[str, str] = ("repeat_region", "mobile_element")
+REPEAT_FEATURES: tuple[str, ...] = (
+    "repeat_region",
+    "mobile_element",
+    "mobile_genetic_element",
+    "CENTROMERIC_REPEAT",
+    "TELOMERIC_REPEAT",
+    "LONG_TERMINAL_REPEAT",
+)
+DEFAULT_VMAX: float = 2.0
 
 
 def sort_intervals(intervals: Sequence[Interval]) -> list[Interval]:
@@ -43,88 +49,159 @@ def merge_closed(
     return arr[:, 0], arr[:, 1]
 
 
-def parse_exons_introns(
+def overlaps(
+    starts: NDArray[np.int64], ends: NDArray[np.int64], gs: int, ge: int
+) -> bool:
+    if len(starts) == 0:
+        return False
+    idx = int(np.searchsorted(starts, ge, side="right"))
+    return idx > 0 and int(ends[idx - 1]) >= gs
+
+
+def lowercase_spans(raw: NDArray[np.uint8]) -> list[tuple[int, int]]:
+    if len(raw) == 0:
+        return []
+    padded = np.zeros(len(raw) + 2, dtype=np.int8)
+    padded[1:-1] = (raw >= 97) & (raw <= 122)
+    diff = np.diff(padded)
+    starts = np.flatnonzero(diff == 1) + 1
+    ends = np.flatnonzero(diff == -1)
+    return [(int(s), int(e)) for s, e in zip(starts, ends, strict=True)]
+
+
+def read_fasta_masked(
+    path: wavelet_signal.PathInput,
+    exclude_contigs: Sequence[str] = (),
+) -> tuple[list[str], list[NDArray[np.uint8]], list[tuple[int, int, int]]]:
+    excluded = set(exclude_contigs)
+    records: dict[str, tuple[NDArray[np.uint8], list[tuple[int, int]]]] = {}
+    name: str | None = None
+    buf = bytearray()
+
+    def flush() -> None:
+        nonlocal name, buf
+        assert name is not None
+        if name not in excluded:
+            if not buf:
+                raise ValueError(f"{path}: empty FASTA record '{name}'")
+            raw = np.frombuffer(buf, np.uint8)
+            records[name] = (wavelet_signal.LUT[raw].copy(), lowercase_spans(raw))
+        name, buf = None, bytearray()
+
+    with wavelet_signal.open_text(path) as handle:
+        for lineno, line in enumerate(handle, 1):
+            t = line.strip()
+            if t.startswith(">"):
+                if name is not None:
+                    flush()
+                parts = t[1:].split()
+                if not parts or parts[0] in records:
+                    raise ValueError(f"{path}:{lineno}: missing or duplicate FASTA ID")
+                name = parts[0]
+            elif t:
+                if name is None:
+                    raise ValueError(f"{path}:{lineno}: expected a FASTA header")
+                if name not in excluded:
+                    buf.extend("".join(t.split()).encode("ascii"))
+    if name is None:
+        raise ValueError(f"{path}: no FASTA records")
+    flush()
+    names = sorted(records)
+    if not names:
+        raise ValueError("No contigs remaining after exclusion")
+    seqs = [records[n][0] for n in names]
+    soft_repeats = [
+        (cid, s, e) for cid, n in enumerate(names) for s, e in records[n][1]
+    ]
+    return names, seqs, soft_repeats
+
+
+def parse_spliced_features(
     gff: wavelet_signal.PathInput,
     name_to_id: dict[str, int],
     lens: Sequence[int],
 ) -> tuple[list[Interval], list[Interval], list[tuple[int, int, int]]]:
-    exons, txs, repeats = wavelet_signal.read_gff_exons(
+    _, txs, repeats = wavelet_signal.read_gff_exons(
         gff, name_to_id, lens, REPEAT_FEATURES
     )
-    if not exons:
-        raise ValueError("No exon features found in GFF3")
+    exons = {
+        (cid, s, e, strand) for (cid, _, strand), spans in txs.items() for s, e in spans
+    }
     introns = {
         (cid, a_end + 1, b_start - 1, strand)
         for (cid, _, strand), spans in txs.items()
         for (_, a_end), (b_start, _) in pairwise(spans)
         if b_start - 1 >= a_end + 1
     }
-    return sort_intervals(exons), sort_intervals(list(introns)), repeats
+    if not exons:
+        raise ValueError("No spliced exon features found in GFF3")
+    return sort_intervals(list(exons)), sort_intervals(list(introns)), repeats
 
 
 def sample_motif_controls(
     target_lengths: Sequence[int],
     excl_s: NDArray[np.int64],
     excl_e: NDArray[np.int64],
+    rep_s: NDArray[np.int64],
+    rep_e: NDArray[np.int64],
     lens: Sequence[int],
     offs: Sequence[int],
     seqs: Sequence[NDArray[np.uint8]],
     gtag: bool,
+    radius: int = 300,
     seed: int = 42,
 ) -> list[Interval]:
     motifs = ((2, 3, 0, 2), (1, 3, 0, 1)) if gtag else ((0, 2, 2, 3), (0, 1, 1, 3))
     start_shift, end_shift, end_margin = (1, 2, 0) if gtag else (3, 0, 2)
-    cand_cid, cand_pos, end_sites = [], [], []
-    for s0, s1, e0, e1 in motifs:
-        cc, cp, es = [], [], []
-        for cid, seq in enumerate(seqs):
-            if len(seq) < 3:
-                continue
-            starts = np.flatnonzero((seq[:-1] == s0) & (seq[1:] == s1)) + start_shift
-            starts = starts[starts <= len(seq)]
-            if len(starts):
-                cc.append(np.full(len(starts), cid, dtype=np.int64))
-                cp.append(starts)
-            ends = np.flatnonzero((seq[:-1] == e0) & (seq[1:] == e1)) + (
-                end_shift + offs[cid]
-            )
-            if len(ends):
-                es.append(ends)
-        cand_cid.append(np.concatenate(cc) if cc else np.empty(0, dtype=np.int64))
-        cand_pos.append(np.concatenate(cp) if cp else np.empty(0, dtype=np.int64))
-        arr_e = np.concatenate(es) if es else np.empty(0, dtype=np.int64)
-        arr_e.sort()
-        end_sites.append(arr_e)
-
     rng = np.random.default_rng(seed)
+    valid_cids = [cid for cid, clen in enumerate(lens) if clen >= 3]
+    if not valid_cids or not target_lengths:
+        raise ValueError("Could not place any control intervals")
+    weights = np.asarray([lens[cid] for cid in valid_cids], dtype=np.float64)
+    weights /= weights.sum()
+    chosen_cids = rng.choice(valid_cids, size=len(target_lengths), p=weights)
+    by_cid: dict[int, list[int]] = {}
+    for ri, cid in enumerate(chosen_cids):
+        by_cid.setdefault(int(cid), []).append(ri)
+
     result: list[Interval | None] = [None] * len(target_lengths)
-    remaining = list(range(len(target_lengths)))
-    for _ in range(200):
-        if not remaining:
-            break
-        nxt: list[int] = []
-        for ri in remaining:
-            si = int(rng.random() >= 0.5)
-            placed: Interval | None = None
-            if len(cand_pos[si]) and len(end_sites[si]):
-                pick = int(rng.integers(0, len(cand_pos[si])))
-                cid, start = int(cand_cid[si][pick]), int(cand_pos[si][pick])
-                end = start + target_lengths[ri] - 1
-                gs, ge = offs[cid] + start, offs[cid] + end
-                if end + end_margin <= lens[cid]:
-                    ei = int(np.searchsorted(end_sites[si], ge))
-                    ex_i = int(np.searchsorted(excl_s, ge, side="right"))
-                    if (
-                        ei < len(end_sites[si])
-                        and int(end_sites[si][ei]) == ge
-                        and (ex_i == 0 or int(excl_e[ex_i - 1]) < gs)
-                    ):
-                        placed = (cid, start, end, si)
-            if placed is not None:
-                result[ri] = placed
-            else:
-                nxt.append(ri)
-        remaining = nxt
+    for cid, ris in by_cid.items():
+        seq = seqs[cid]
+        clen = lens[cid]
+        off = offs[cid]
+        cand_pos = []
+        for s0, s1, _, _ in motifs:
+            starts = np.flatnonzero((seq[:-1] == s0) & (seq[1:] == s1)) + start_shift
+            starts = starts[starts <= clen].astype(np.int32, copy=False)
+            cand_pos.append(starts)
+        remaining = list(ris)
+        for _ in range(200):
+            if not remaining:
+                break
+            nxt: list[int] = []
+            for ri in remaining:
+                si = int(rng.random() >= 0.5)
+                starts = cand_pos[si]
+                placed: Interval | None = None
+                if len(starts):
+                    start = int(starts[int(rng.integers(0, len(starts)))])
+                    end = start + target_lengths[ri] - 1
+                    e_idx = end - end_shift
+                    if end + end_margin <= clen and 0 <= e_idx and e_idx + 1 < clen:
+                        _, _, e0, e1 = motifs[si]
+                        if int(seq[e_idx]) == e0 and int(seq[e_idx + 1]) == e1:
+                            gs, ge = off + start, off + end
+                            if (
+                                not overlaps(excl_s, excl_e, gs, ge)
+                                and not overlaps(rep_s, rep_e, gs - radius, gs + radius)
+                                and not overlaps(rep_s, rep_e, ge - radius, ge + radius)
+                            ):
+                                placed = (cid, start, end, si)
+                if placed is not None:
+                    result[ri] = placed
+                else:
+                    nxt.append(ri)
+            remaining = nxt
 
     out = [iv for iv in result if iv is not None]
     if not out:
@@ -132,58 +209,25 @@ def sample_motif_controls(
     return sort_intervals(out)
 
 
-def scalogram(
+def energy_scalogram(
     codes: NDArray[np.uint8],
     scales: Sequence[int],
     cycle: int = 1,
     mapping: wavelet_signal.ComplexMapping = "MK",
-    component: Component = "re",
 ) -> NDArray[np.float32]:
     if len(codes) == 0 or not scales:
         return np.empty((len(codes), len(scales)), dtype=np.float32)
-    sig = wavelet_signal.map_table(mapping)[codes]
+    sig = wavelet_signal.map_table(mapping).astype(np.complex64)[codes]
     out = np.empty((len(codes), len(scales)), dtype=np.float32)
     for j, w in enumerate(scales):
-        kernel = wavelet_signal.cycle_wavelet(w, cycle)[::-1].conj()
+        kernel = (
+            wavelet_signal.cycle_wavelet(w, cycle)[::-1].conj().astype(np.complex64)
+        )
         off = w // 2
         coeff = oaconvolve(sig, kernel, mode="full")[off : off + len(codes)]
-        out[:, j] = (coeff.imag if component == "im" else coeff.real).astype(np.float32)
-    return out
-
-
-def aggregate_boundaries(
-    intervals: Sequence[Interval],
-    lens: Sequence[int],
-    plus_mats: Sequence[NDArray[np.float32]],
-    minus_mats: Sequence[NDArray[np.float32]],
-    rows: int,
-    radius: int,
-) -> NDArray[np.float32]:
-    if not intervals:
-        raise ValueError("intervals must be non-empty")
-    ordered = sort_intervals(intervals)
-    n_iv, rc = len(ordered), min(rows, len(ordered))
-    n_w, win = plus_mats[0].shape[1], 2 * radius + 1
-    out = np.full((rc, 2, n_w, win), np.nan, dtype=np.float32)
-    for ri in range(rc):
-        batch = ordered[(ri * n_iv) // rc : ((ri + 1) * n_iv) // rc]
-        cnt = np.zeros((2, n_w, win), dtype=np.int64)
-        tot = np.zeros((2, n_w, win), dtype=np.float64)
-        for cid, start, end, strand in batch:
-            clen = lens[cid]
-            first = start - 1 if strand == 0 else clen - end
-            mat = plus_mats[cid] if strand == 0 else minus_mats[cid]
-            for bi, center in ((0, first), (1, first + end - start)):
-                cl, cr = max(0, center - radius), min(clen, center + radius + 1)
-                if cr <= cl:
-                    continue
-                vals = mat[cl:cr].astype(np.float64).T
-                dx0, dx1 = cl - (center - radius), cr - (center - radius)
-                finite = np.isfinite(vals)
-                cnt[bi, :, dx0:dx1] += finite
-                tot[bi, :, dx0:dx1] += np.where(finite, vals, 0.0)
-        nz = cnt > 0
-        out[ri, nz] = (tot[nz] / cnt[nz]).astype(np.float32)
+        out[:, j] = (coeff.real * coeff.real + coeff.imag * coeff.imag).astype(
+            np.float32
+        )
     return out
 
 
@@ -195,11 +239,9 @@ def render_stacked(
     boundary: Literal["start", "end"],
     out_path: Path,
     dpi: int = 300,
+    vmax: float = DEFAULT_VMAX,
 ) -> None:
     extent = (-radius - 0.5, radius + 0.5, 0, interval_count)
-    finite = data[np.isfinite(data)]
-    vlim = float(np.max(np.abs(finite))) if finite.size else 1.0
-    vlim = vlim if vlim > 0.0 else 1.0
     fig, axes = plt.subplots(
         1,
         len(scales),
@@ -214,9 +256,9 @@ def render_stacked(
             origin="lower",
             interpolation="nearest",
             extent=extent,
-            cmap="RdBu_r",
-            vmin=-vlim,
-            vmax=vlim,
+            cmap="viridis",
+            vmin=0.0,
+            vmax=vmax,
         )
         fig.colorbar(im, ax=ax, pad=0.01)
         ax.set(
@@ -238,76 +280,135 @@ def plot_stacked(
     gff: wavelet_signal.PathInput,
     out_dir: Path,
     plots: Sequence[PlotName] = PLOT_NAMES,
-    components: Sequence[Component] = COMPONENTS,
-    scales: Sequence[int] = DEFAULT_SCALES,
+    scales: Sequence[int] = (4,),
     cycle: int = 1,
     mapping: wavelet_signal.ComplexMapping = "MK",
     rows: int = 1500,
     radius: int = 300,
     seed: int = 42,
     dpi: int = 300,
+    vmax: float = DEFAULT_VMAX,
+    exclude_contigs: Sequence[str] = (),
 ) -> list[Path]:
-    genome = wavelet_signal.read_fasta(fasta)
-    names = sorted(genome)
-    seqs = [genome[n] for n in names]
+    names, seqs, soft_repeats = read_fasta_masked(fasta, exclude_contigs)
     lens = [len(c) for c in seqs]
     offs = [0]
     for clen in lens[:-1]:
         offs.append(offs[-1] + clen)
 
-    exons, introns, repeats = parse_exons_introns(
+    exons, introns, gff_repeats = parse_spliced_features(
         gff, {n: i for i, n in enumerate(names)}, lens
     )
     ex_spans = [(offs[c] + s, offs[c] + e) for c, s, e, _ in exons]
     in_spans = [(offs[c] + s, offs[c] + e) for c, s, e, _ in introns]
-    rep_spans = [(offs[c] + s, offs[c] + e) for c, s, e in repeats]
+    rep_s, rep_e = merge_closed(
+        [(offs[c] + s, offs[c] + e) for c, s, e in gff_repeats + soft_repeats]
+    )
+    del gff_repeats, soft_repeats
 
     groups: dict[PlotName, list[Interval]] = {}
     for name in plots:
         if name == "exons":
             groups[name] = exons
-        elif name in ("introns", "controls-gtag"):
+        elif name == "introns":
             if not introns:
                 raise ValueError("No intron features found in GFF3")
-            groups[name] = (
-                introns
-                if name == "introns"
-                else sample_motif_controls(
-                    [e - s + 1 for _, s, e, _ in introns],
-                    *merge_closed(ex_spans + in_spans + rep_spans),
-                    lens,
-                    offs,
-                    seqs,
-                    gtag=True,
-                    seed=seed,
-                )
+            groups[name] = introns
+        elif name == "controls-gtag":
+            if not introns:
+                raise ValueError("No intron features found in GFF3")
+            ex_in_s, ex_in_e = merge_closed(ex_spans + in_spans)
+            groups[name] = sample_motif_controls(
+                [e - s + 1 for _, s, e, _ in introns],
+                ex_in_s,
+                ex_in_e,
+                rep_s,
+                rep_e,
+                lens,
+                offs,
+                seqs,
+                gtag=True,
+                radius=radius,
+                seed=seed,
             )
         elif name == "controls-aggt":
+            ex_s, ex_e = merge_closed(ex_spans)
             groups[name] = sample_motif_controls(
                 [e - s + 1 for _, s, e, _ in exons],
-                *merge_closed(ex_spans + rep_spans),
+                ex_s,
+                ex_e,
+                rep_s,
+                rep_e,
                 lens,
                 offs,
                 seqs,
                 gtag=False,
+                radius=radius,
                 seed=seed,
             )
 
+    n_w, win = len(scales), 2 * radius + 1
+    by_cs: dict[tuple[int, int], list[tuple[PlotName, int, int, int]]] = {}
+    cnts: dict[PlotName, NDArray[np.int64]] = {}
+    tots: dict[PlotName, NDArray[np.float64]] = {}
+    iv_counts: dict[PlotName, int] = {}
+    for plot_name, ivs in groups.items():
+        if not ivs:
+            raise ValueError("intervals must be non-empty")
+        ordered = sort_intervals(ivs)
+        n_iv, rc = len(ordered), min(rows, len(ordered))
+        iv_counts[plot_name] = n_iv
+        cnts[plot_name] = np.zeros((rc, 2, n_w, win), dtype=np.int64)
+        tots[plot_name] = np.zeros((rc, 2, n_w, win), dtype=np.float64)
+        for ri in range(rc):
+            for cid, start, end, strand in ordered[
+                (ri * n_iv) // rc : ((ri + 1) * n_iv) // rc
+            ]:
+                by_cs.setdefault((cid, strand), []).append((plot_name, ri, start, end))
+
+    del exons, introns, ex_spans, in_spans, rep_s, rep_e, groups
+    gc.collect()
+
+    for (cid, strand), items in sorted(by_cs.items()):
+        clen = lens[cid]
+        codes = seqs[cid] if strand == 0 else wavelet_signal.revcomp(seqs[cid])
+        mat = energy_scalogram(codes, scales, cycle, mapping)
+        for plot_name, ri, start, end in items:
+            first = start - 1 if strand == 0 else clen - end
+            cnt = cnts[plot_name]
+            tot = tots[plot_name]
+            for bi, center in ((0, first), (1, first + end - start)):
+                cl, cr = max(0, center - radius), min(clen, center + radius + 1)
+                if cr <= cl:
+                    continue
+                vals = mat[cl:cr].astype(np.float64).T
+                dx0, dx1 = cl - (center - radius), cr - (center - radius)
+                finite = np.isfinite(vals)
+                cnt[ri, bi, :, dx0:dx1] += finite
+                tot[ri, bi, :, dx0:dx1] += np.where(finite, vals, 0.0)
+        del mat, codes
+        gc.collect()
+
     written: list[Path] = []
-    for component in components:
-        plus_mats = [scalogram(c, scales, cycle, mapping, component) for c in seqs]
-        minus_mats = [
-            scalogram(wavelet_signal.revcomp(c), scales, cycle, mapping, component)
-            for c in seqs
-        ]
-        for plot_name, ivs in groups.items():
-            agg = aggregate_boundaries(ivs, lens, plus_mats, minus_mats, rows, radius)
-            for bi, boundary in ((0, "start"), (1, "end")):
-                path = out_dir / plot_name / component / f"{boundary}.png"
-                render_stacked(
-                    agg[:, bi], len(ivs), scales, radius, boundary, path, dpi
-                )
-                written.append(path)
+    for plot_name, iv_count in iv_counts.items():
+        cnt = cnts[plot_name]
+        tot = tots[plot_name]
+        agg = np.full(cnt.shape, np.nan, dtype=np.float32)
+        nz = cnt > 0
+        agg[nz] = (tot[nz] / cnt[nz]).astype(np.float32)
+        for bi, boundary in ((0, "start"), (1, "end")):
+            path = out_dir / plot_name / f"{boundary}.png"
+            render_stacked(
+                agg[:, bi],
+                iv_count,
+                scales,
+                radius,
+                boundary,
+                path,
+                dpi=dpi,
+                vmax=vmax,
+            )
+            written.append(path)
     return written
 
 
@@ -322,13 +423,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("-n", "--rows", type=int, default=1500)
     p.add_argument("--radius", type=int, default=300)
     p.add_argument("-s", "--seed", type=int, default=42)
-    p.add_argument(
-        "--components", nargs="+", choices=COMPONENTS, default=list(COMPONENTS)
-    )
-    p.add_argument("--scales", default=",".join(str(w) for w in DEFAULT_SCALES))
+    p.add_argument("--scales", default="4")
     p.add_argument("--cycle", type=int, default=1)
     p.add_argument("-m", "--mapping", choices=("MK", "WS", "RY"), default="MK")
+    p.add_argument("--vmax", type=float, default=DEFAULT_VMAX)
     p.add_argument("--dpi", type=int, default=300)
+    p.add_argument("--exclude-contigs", nargs="*", default=())
     args = p.parse_args(argv)
     selected: list[PlotName] = (
         list(PLOT_NAMES)
@@ -340,7 +440,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.gff,
         args.out,
         plots=selected,
-        components=args.components,
         scales=wavelet_signal.parse_ints(args.scales),
         cycle=args.cycle,
         mapping=args.mapping,
@@ -348,6 +447,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         radius=args.radius,
         seed=args.seed,
         dpi=args.dpi,
+        vmax=args.vmax,
+        exclude_contigs=args.exclude_contigs,
     )
 
 

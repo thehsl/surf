@@ -113,14 +113,13 @@ class TestFiguresIntegration(unittest.TestCase):
                 gff,
                 root / "stacked",
                 plots=("introns", "exons", "controls-gtag", "controls-aggt"),
-                components=("re", "im"),
                 scales=(4, 8),
                 rows=4,
                 radius=6,
                 seed=0,
                 dpi=72,
             )
-            self.assertEqual(len(written), 16)
+            self.assertEqual(len(written), 8)
             for path in written:
                 self.assertTrue(path.exists())
 
