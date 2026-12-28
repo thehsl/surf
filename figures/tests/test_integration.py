@@ -86,12 +86,10 @@ class TestFiguresIntegration(unittest.TestCase):
             )
             self.assertTrue(roc_out.exists())
 
-            bc_paths = barcodes.plot_barcodes(
+            bc_path = barcodes.plot_barcodes(
                 root / "bc", datasets=ds, cfg=cfg, n_sites=4, seed=0
             )
-            self.assertEqual(len(bc_paths), 2)
-            for p in bc_paths:
-                self.assertTrue(p.exists() and p.with_suffix(".png").exists())
+            self.assertTrue(bc_path.exists() and bc_path.with_suffix(".png").exists())
 
     def test_stacked_plots_render(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

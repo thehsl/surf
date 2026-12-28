@@ -178,18 +178,17 @@ class TestWaveletSignalUnit(unittest.TestCase):
         self.assertEqual(
             cfg, wavelet_signal.WaveletConfig(scales=(8, 16), cycles=(0, 1))
         )
-        self.assertEqual(
-            barcodes.component_columns(
-                wavelet_signal.WaveletConfig(scales=(4, 8), cycles=(1,)), "re"
+        np.testing.assert_allclose(
+            barcodes.energy_matrix(
+                np.array(
+                    [[3.0, 0.0], [4.0, 1.0], [1.0, -2.0], [-1.0, 2.0]],
+                    dtype=np.float32,
+                )
             ),
-            [0, 2, 4, 6, 8, 10],
+            np.array([[25.0, 1.0], [2.0, 8.0]], dtype=np.float32),
         )
-        self.assertEqual(
-            barcodes.component_columns(
-                wavelet_signal.WaveletConfig(scales=(4, 8), cycles=(1,)), "im"
-            ),
-            [1, 3, 5, 7, 9, 11],
-        )
+        with self.assertRaises(ValueError):
+            barcodes.energy_matrix(np.zeros((3, 2), dtype=np.float32))
         self.assertEqual(
             len(
                 barcodes.sample_splice_sites(
