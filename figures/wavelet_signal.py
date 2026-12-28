@@ -27,9 +27,9 @@ for _ch, _val in zip(b"ACGTacgt", (0, 1, 2, 3, 0, 1, 2, 3), strict=True):
 COMPLEMENT = np.array([3, 2, 1, 0, 4], np.uint8)
 
 COMPLEX_TABLES: dict[ComplexMapping, NDArray[np.complex128]] = {
-    "MK": np.array([1.0, -1.0, 1.0j, -1.0j, 0.0], dtype=np.complex128),
-    "WS": np.array([1.0, -1.0j, 1.0j, -1.0, 0.0], dtype=np.complex128),
-    "RY": np.array([1.0, 1.0j, -1.0, -1.0j, 0.0], dtype=np.complex128),
+    "MK": np.array([1.0, 1.0j, -1.0, -1.0j, 0.0], dtype=np.complex128),
+    "WS": np.array([1.0, -1.0j, -1.0, 1.0j, 0.0], dtype=np.complex128),
+    "RY": np.array([1.0, -1.0, 1.0j, -1.0j, 0.0], dtype=np.complex128),
 }
 
 

@@ -42,7 +42,11 @@ class TestWaveletSignalUnit(unittest.TestCase):
     def test_encode_map_revcomp(self) -> None:
         clean, sig = wavelet_signal.map_signal("acgtn", mapping="MK")
         self.assertEqual(clean, "ACGTN")
-        np.testing.assert_allclose(sig, np.array([1.0, -1.0, 1.0j, -1.0j, 0.0]))
+        np.testing.assert_allclose(sig, np.array([1.0, 1.0j, -1.0, -1.0j, 0.0]))
+        _, sig_ws = wavelet_signal.map_signal("acgtn", mapping="WS")
+        np.testing.assert_allclose(sig_ws, np.array([1.0, -1.0j, -1.0, 1.0j, 0.0]))
+        _, sig_ry = wavelet_signal.map_signal("acgtn", mapping="RY")
+        np.testing.assert_allclose(sig_ry, np.array([1.0, -1.0, 1.0j, -1.0j, 0.0]))
         _, codes = wavelet_signal.encode_dna(" AcGtN ")
         np.testing.assert_array_equal(codes, np.array([0, 1, 2, 3, 4], dtype=np.uint8))
         np.testing.assert_array_equal(

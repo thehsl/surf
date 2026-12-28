@@ -213,7 +213,7 @@ def energy_scalogram(
     codes: NDArray[np.uint8],
     scales: Sequence[int],
     cycle: int = 1,
-    mapping: wavelet_signal.ComplexMapping = "MK",
+    mapping: wavelet_signal.ComplexMapping = "WS",
 ) -> NDArray[np.float32]:
     if len(codes) == 0 or not scales:
         return np.empty((len(codes), len(scales)), dtype=np.float32)
@@ -282,7 +282,7 @@ def plot_stacked(
     plots: Sequence[PlotName] = PLOT_NAMES,
     scales: Sequence[int] = (4,),
     cycle: int = 1,
-    mapping: wavelet_signal.ComplexMapping = "MK",
+    mapping: wavelet_signal.ComplexMapping = "WS",
     rows: int = 1500,
     radius: int = 300,
     seed: int = 42,
@@ -425,7 +425,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("-s", "--seed", type=int, default=42)
     p.add_argument("--scales", default="4")
     p.add_argument("--cycle", type=int, default=1)
-    p.add_argument("-m", "--mapping", choices=("MK", "WS", "RY"), default="MK")
+    p.add_argument("-m", "--mapping", choices=("MK", "WS", "RY"), default="WS")
     p.add_argument("--vmax", type=float, default=DEFAULT_VMAX)
     p.add_argument("--dpi", type=int, default=300)
     p.add_argument("--exclude-contigs", nargs="*", default=())

@@ -153,9 +153,9 @@ fn unit_write_bed_and_io_gzip() {
 #[test]
 fn unit_wavelet_extractor_hand_calculated() {
     assert_eq!(map_base(0, 0), [1.0, 0.0]);
-    assert_eq!(map_base(0, 1), [-1.0, 0.0]);
-    assert_eq!(map_base(1, 3), [-1.0, 0.0]);
-    assert_eq!(map_base(2, 2), [-1.0, 0.0]);
+    assert_eq!(map_base(0, 1), [0.0, 1.0]);
+    assert_eq!(map_base(1, 3), [0.0, 1.0]);
+    assert_eq!(map_base(2, 2), [0.0, 1.0]);
     assert_eq!(map_base(0, 4), [0.0, 0.0]);
 
     let cfg = WaveletConfig {
