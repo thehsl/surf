@@ -4,8 +4,7 @@ set -euo pipefail
 ROOT="/data1/HS/261227-surf-figure3-bench"
 cd "$ROOT"
 
-mkdir -p "$ROOT"/{data/splits,pbs,results/{human,arabidopsis,rice},.uv_cache,.tmp}
-mkdir -p /home/hyunsu.lim/log
+mkdir -p "$ROOT"/{data/splits,logs,pbs,results/{human,arabidopsis,rice,svp},.uv_cache,.tmp}
 
 if [ ! -x "$ROOT/time" ]; then
   cp -f /usr/bin/time "$ROOT/time"
@@ -25,13 +24,14 @@ cat > "$ROOT/pbs/01a_hs_surf_21_no21.pbs" <<"PBSEOF"
 #PBS -l select=1:ncpus=64:mem=64gb
 #PBS -l walltime=72:00:00
 #PBS -j oe
-#PBS -o /home/hyunsu.lim/log/f3_01a_hs1.log
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_01a_hs1.log
 
-cd "$PBS_O_WORKDIR"
 set -euo pipefail
 ROOT="/data1/HS/261227-surf-figure3-bench"
+cd "$ROOT"
 export TMPDIR="$ROOT/.tmp"
 export RAYON_NUM_THREADS=64
+mkdir -p "$TMPDIR" "$ROOT/results/human" "$ROOT/logs"
 TIME_BIN="$ROOT/time"
 SURF="$ROOT/surf/target/release/surf"
 ACC="$ROOT/surf/scripts/accuracy.py"
@@ -65,13 +65,14 @@ cat > "$ROOT/pbs/01b_hs_surf_all.pbs" <<"PBSEOF"
 #PBS -l select=1:ncpus=64:mem=64gb
 #PBS -l walltime=72:00:00
 #PBS -j oe
-#PBS -o /home/hyunsu.lim/log/f3_01b_hsall.log
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_01b_hsall.log
 
-cd "$PBS_O_WORKDIR"
 set -euo pipefail
 ROOT="/data1/HS/261227-surf-figure3-bench"
+cd "$ROOT"
 export TMPDIR="$ROOT/.tmp"
 export RAYON_NUM_THREADS=64
+mkdir -p "$TMPDIR" "$ROOT/results/human" "$ROOT/logs"
 TIME_BIN="$ROOT/time"
 SURF="$ROOT/surf/target/release/surf"
 ACC="$ROOT/surf/scripts/accuracy.py"
@@ -98,14 +99,15 @@ cat > "$ROOT/pbs/01c_hs_competitors.pbs" <<"PBSEOF"
 #PBS -l select=1:ncpus=80:mem=128gb
 #PBS -l walltime=24:00:00
 #PBS -j oe
-#PBS -o /home/hyunsu.lim/log/f3_01c_hscomp.log
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_01c_hscomp.log
 
-cd "$PBS_O_WORKDIR"
 set -euo pipefail
 export PATH="/home/hyunsu.lim/.local/bin:$PATH"
 ROOT="/data1/HS/261227-surf-figure3-bench"
+cd "$ROOT"
 export UV_CACHE_DIR="$ROOT/.uv_cache"
 export TMPDIR="$ROOT/.tmp"
+mkdir -p "$TMPDIR" "$ROOT/results/human" "$ROOT/logs"
 TIME_BIN="$ROOT/time"
 ACC="$ROOT/surf/scripts/accuracy.py"
 IG="$ROOT/scripts/eval_ig.py"
@@ -160,15 +162,16 @@ cat > "$ROOT/pbs/02_arabidopsis_chr5.pbs" <<"PBSEOF"
 #PBS -l select=1:ncpus=64:mem=64gb
 #PBS -l walltime=24:00:00
 #PBS -j oe
-#PBS -o /home/hyunsu.lim/log/f3_02_at5.log
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_02_at5.log
 
-cd "$PBS_O_WORKDIR"
 set -euo pipefail
 export PATH="/home/hyunsu.lim/.local/bin:$PATH"
 ROOT="/data1/HS/261227-surf-figure3-bench"
+cd "$ROOT"
 export UV_CACHE_DIR="$ROOT/.uv_cache"
 export TMPDIR="$ROOT/.tmp"
 export RAYON_NUM_THREADS=64
+mkdir -p "$TMPDIR" "$ROOT/results/arabidopsis" "$ROOT/logs"
 TIME_BIN="$ROOT/time"
 SURF="$ROOT/surf/target/release/surf"
 ACC="$ROOT/surf/scripts/accuracy.py"
@@ -220,15 +223,16 @@ cat > "$ROOT/pbs/03a_os_chr12_comp.pbs" <<"PBSEOF"
 #PBS -l select=1:ncpus=64:mem=64gb
 #PBS -l walltime=12:00:00
 #PBS -j oe
-#PBS -o /home/hyunsu.lim/log/f3_03a_os12.log
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_03a_os12.log
 
-cd "$PBS_O_WORKDIR"
 set -euo pipefail
 export PATH="/home/hyunsu.lim/.local/bin:$PATH"
 ROOT="/data1/HS/261227-surf-figure3-bench"
+cd "$ROOT"
 export UV_CACHE_DIR="$ROOT/.uv_cache"
 export TMPDIR="$ROOT/.tmp"
 export RAYON_NUM_THREADS=64
+mkdir -p "$TMPDIR" "$ROOT/results/rice" "$ROOT/logs"
 TIME_BIN="$ROOT/time"
 SURF="$ROOT/surf/target/release/surf"
 ACC="$ROOT/surf/scripts/accuracy.py"
@@ -270,13 +274,14 @@ cat > "$ROOT/pbs/03b_os_no12.pbs" <<"PBSEOF"
 #PBS -l select=1:ncpus=64:mem=64gb
 #PBS -l walltime=12:00:00
 #PBS -j oe
-#PBS -o /home/hyunsu.lim/log/f3_03b_osno12.log
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_03b_osno12.log
 
-cd "$PBS_O_WORKDIR"
 set -euo pipefail
 ROOT="/data1/HS/261227-surf-figure3-bench"
+cd "$ROOT"
 export TMPDIR="$ROOT/.tmp"
 export RAYON_NUM_THREADS=64
+mkdir -p "$TMPDIR" "$ROOT/results/rice" "$ROOT/logs"
 TIME_BIN="$ROOT/time"
 SURF="$ROOT/surf/target/release/surf"
 ACC="$ROOT/surf/scripts/accuracy.py"
@@ -301,13 +306,14 @@ cat > "$ROOT/pbs/03c_os_all.pbs" <<"PBSEOF"
 #PBS -l select=1:ncpus=64:mem=64gb
 #PBS -l walltime=12:00:00
 #PBS -j oe
-#PBS -o /home/hyunsu.lim/log/f3_03c_osall.log
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_03c_osall.log
 
-cd "$PBS_O_WORKDIR"
 set -euo pipefail
 ROOT="/data1/HS/261227-surf-figure3-bench"
+cd "$ROOT"
 export TMPDIR="$ROOT/.tmp"
 export RAYON_NUM_THREADS=64
+mkdir -p "$TMPDIR" "$ROOT/results/rice" "$ROOT/logs"
 TIME_BIN="$ROOT/time"
 SURF="$ROOT/surf/target/release/surf"
 ACC="$ROOT/surf/scripts/accuracy.py"
@@ -327,17 +333,44 @@ C12_GFF="$SPL/rice_chr12.gff3"
 echo "DONE 03c_os_all"
 PBSEOF
 
-cat > "$ROOT/pbs/04_summarize.pbs" <<"PBSEOF"
+cat > "$ROOT/pbs/04_at_rep_svp.pbs" <<"PBSEOF"
 #!/usr/bin/env bash
-#PBS -N f3_04_summary
+#PBS -N f3_04_svp
+#PBS -q workq
+#PBS -l select=1:ncpus=64:mem=32gb
+#PBS -l walltime=06:00:00
+#PBS -j oe
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_04_svp.log
+
+set -euo pipefail
+ROOT="/data1/HS/261227-surf-figure3-bench"
+cd "$ROOT"
+export TMPDIR="$ROOT/.tmp"
+export RAYON_NUM_THREADS=64
+mkdir -p "$TMPDIR" "$ROOT/results/svp" "$ROOT/logs"
+TIME_BIN="$ROOT/time"
+SURF="$ROOT/surf/target/release/surf"
+RES="$ROOT/results/svp"
+AT_FA="$ROOT/data/arabidopsis.col-cc.fasta.gz"
+REP_GFF="$ROOT/data/splits/arabidopsis_rep.gff3"
+
+"$TIME_BIN" -v -o "$RES/surf_at_rep_train.time.txt" "$SURF" --train "$AT_FA" -g "$REP_GFF" -o "$RES/surf_at_rep.model"
+"$TIME_BIN" -v -o "$RES/surf_at_rep_pred.time.txt" "$SURF" "$AT_FA" --model "$RES/surf_at_rep.model" -o "$RES/surf_at_rep_pred.bed"
+awk '$1=="OZ408684.1" && $6=="+" && $2>=17655000 && $2<=17659300' "$RES/surf_at_rep_pred.bed" > "$RES/svp_surf_rep.bed"
+echo "DONE 04_at_rep_svp"
+PBSEOF
+
+cat > "$ROOT/pbs/05_summarize.pbs" <<"PBSEOF"
+#!/usr/bin/env bash
+#PBS -N f3_05_summary
 #PBS -q workq
 #PBS -l select=1:ncpus=1:mem=4gb
 #PBS -l walltime=00:30:00
 #PBS -j oe
-#PBS -o /home/hyunsu.lim/log/f3_04_summary.log
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_05_summary.log
 
-cd "$PBS_O_WORKDIR"
 set -euo pipefail
+cd /data1/HS/261227-surf-figure3-bench
 /data1/HS/micromamba/envs/edta/bin/python /data1/HS/261227-surf-figure3-bench/scripts/summarize_bench.py
 PBSEOF
 
@@ -345,11 +378,11 @@ chmod +x "$ROOT/pbs/"*.pbs
 
 cd "$ROOT"
 JIDS=()
-for pbs in pbs/01a_hs_surf_21_no21.pbs pbs/01b_hs_surf_all.pbs pbs/01c_hs_competitors.pbs pbs/02_arabidopsis_chr5.pbs pbs/03a_os_chr12_comp.pbs pbs/03b_os_no12.pbs pbs/03c_os_all.pbs; do
+for pbs in pbs/01a_hs_surf_21_no21.pbs pbs/01b_hs_surf_all.pbs pbs/01c_hs_competitors.pbs pbs/02_arabidopsis_chr5.pbs pbs/03a_os_chr12_comp.pbs pbs/03b_os_no12.pbs pbs/03c_os_all.pbs pbs/04_at_rep_svp.pbs; do
   jid=$(qsub "$pbs")
   JIDS+=("$jid")
   echo "Submitted $pbs -> $jid"
 done
 DEPS=$(IFS=:; echo "${JIDS[*]}")
-sum_jid=$(qsub -W "depend=afterok:$DEPS" pbs/04_summarize.pbs)
-echo "Submitted pbs/04_summarize.pbs -> $sum_jid (afterok:$DEPS)"
+sum_jid=$(qsub -W "depend=afterok:$DEPS" pbs/05_summarize.pbs)
+echo "Submitted pbs/05_summarize.pbs -> $sum_jid (afterok:$DEPS)"
