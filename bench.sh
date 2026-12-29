@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="/data1/HS/261227-surf-figure3-bench"
 cd "$ROOT"
 
-mkdir -p "$ROOT"/{data/splits,logs,pbs,results/{human,arabidopsis,rice,svp},.uv_cache,.tmp}
+mkdir -p "$ROOT"/{data/splits,logs,pbs,results/{human,arabidopsis,rice,flm},.uv_cache,.tmp}
 
 if [ ! -x "$ROOT/time" ]; then
   cp -f /usr/bin/time "$ROOT/time"
@@ -21,7 +21,7 @@ cat > "$ROOT/pbs/01a_hs_surf_21_no21.pbs" <<"PBSEOF"
 #!/usr/bin/env bash
 #PBS -N f3_01a_hs1
 #PBS -q workq
-#PBS -l select=1:ncpus=64:mem=64gb
+#PBS -l select=1:ncpus=64:mem=48gb
 #PBS -l walltime=72:00:00
 #PBS -j oe
 #PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_01a_hs1.log
@@ -62,7 +62,7 @@ cat > "$ROOT/pbs/01b_hs_surf_all.pbs" <<"PBSEOF"
 #!/usr/bin/env bash
 #PBS -N f3_01b_hsall
 #PBS -q workq
-#PBS -l select=1:ncpus=64:mem=64gb
+#PBS -l select=1:ncpus=64:mem=48gb
 #PBS -l walltime=72:00:00
 #PBS -j oe
 #PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_01b_hsall.log
@@ -155,20 +155,18 @@ eval_both "spliceai2" "$RES/spliceai2.bed"
 echo "DONE 01c_hs_competitors"
 PBSEOF
 
-cat > "$ROOT/pbs/02_arabidopsis_chr5.pbs" <<"PBSEOF"
+cat > "$ROOT/pbs/02a_at_surf.pbs" <<"PBSEOF"
 #!/usr/bin/env bash
-#PBS -N f3_02_at5
+#PBS -N f3_02a_atsurf
 #PBS -q workq
-#PBS -l select=1:ncpus=64:mem=64gb
-#PBS -l walltime=24:00:00
+#PBS -l select=1:ncpus=64:mem=48gb
+#PBS -l walltime=12:00:00
 #PBS -j oe
-#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_02_at5.log
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_02a_atsurf.log
 
 set -euo pipefail
-export PATH="/home/hyunsu.lim/.local/bin:$PATH"
 ROOT="/data1/HS/261227-surf-figure3-bench"
 cd "$ROOT"
-export UV_CACHE_DIR="$ROOT/.uv_cache"
 export TMPDIR="$ROOT/.tmp"
 export RAYON_NUM_THREADS=64
 mkdir -p "$TMPDIR" "$ROOT/results/arabidopsis" "$ROOT/logs"
@@ -177,7 +175,6 @@ SURF="$ROOT/surf/target/release/surf"
 ACC="$ROOT/surf/scripts/accuracy.py"
 IG="$ROOT/scripts/eval_ig.py"
 PY_EVAL="/data1/HS/micromamba/envs/edta/bin/python"
-PY_SM="/data1/HS/micromamba/envs/smsplice/bin/python"
 RES="$ROOT/results/arabidopsis"
 SPL="$ROOT/data/splits"
 AT_FA="$ROOT/data/arabidopsis.col-cc.fasta.gz"
@@ -202,6 +199,40 @@ eval_both "surf_no5_pred5" "$RES/surf_no5_pred5.bed"
 "$TIME_BIN" -v -o "$RES/surf_all_train.time.txt" "$SURF" --train "$AT_FA" -g "$AT_GFF" -o "$RES/surf_all.model"
 "$TIME_BIN" -v -o "$RES/surf_all_pred5.time.txt" "$SURF" "$C5_FA" --model "$RES/surf_all.model" -o "$RES/surf_all_pred5.bed"
 eval_both "surf_all_pred5" "$RES/surf_all_pred5.bed"
+echo "DONE 02a_at_surf"
+PBSEOF
+
+cat > "$ROOT/pbs/02b_at_competitors.pbs" <<"PBSEOF"
+#!/usr/bin/env bash
+#PBS -N f3_02b_atcomp
+#PBS -q workq
+#PBS -l select=1:ncpus=64:mem=64gb
+#PBS -l walltime=24:00:00
+#PBS -j oe
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_02b_atcomp.log
+
+set -euo pipefail
+export PATH="/home/hyunsu.lim/.local/bin:$PATH"
+ROOT="/data1/HS/261227-surf-figure3-bench"
+cd "$ROOT"
+export UV_CACHE_DIR="$ROOT/.uv_cache"
+export TMPDIR="$ROOT/.tmp"
+mkdir -p "$TMPDIR" "$ROOT/results/arabidopsis" "$ROOT/logs"
+TIME_BIN="$ROOT/time"
+ACC="$ROOT/surf/scripts/accuracy.py"
+IG="$ROOT/scripts/eval_ig.py"
+PY_EVAL="/data1/HS/micromamba/envs/edta/bin/python"
+PY_SM="/data1/HS/micromamba/envs/smsplice/bin/python"
+RES="$ROOT/results/arabidopsis"
+SPL="$ROOT/data/splits"
+C5_FA="$SPL/arabidopsis_chr5.fasta"
+C5_GFF="$SPL/arabidopsis_chr5.gff3"
+
+eval_both() {
+  local name="$1" bed="$2"
+  "$PY_EVAL" "$ACC" -r "$C5_GFF" -q "$bed" -f "$C5_FA" --format json > "$RES/${name}.acc.json"
+  "$PY_EVAL" "$IG" -r "$C5_GFF" -q "$bed" -f "$C5_FA" > "$RES/${name}.ig.acc.json"
+}
 
 "$TIME_BIN" -v -o "$RES/smsplice.time.txt" \
   "$PY_SM" "$ROOT/scripts/bench_smsplice_wg.py" \
@@ -213,23 +244,21 @@ eval_both "smsplice" "$RES/smsplice.bed"
     --fasta "$C5_FA" --model-dir "$ROOT/models/openspliceai_at_10k" \
     --bed "$RES/openspliceai.bed" --meta "$RES/openspliceai.meta.json" --threads 64 --batch 64 --threshold 0.5
 eval_both "openspliceai" "$RES/openspliceai.bed"
-echo "DONE 02_arabidopsis_chr5"
+echo "DONE 02b_at_competitors"
 PBSEOF
 
-cat > "$ROOT/pbs/03a_os_chr12_comp.pbs" <<"PBSEOF"
+cat > "$ROOT/pbs/03a_os_surf_12_no12.pbs" <<"PBSEOF"
 #!/usr/bin/env bash
-#PBS -N f3_03a_os12
+#PBS -N f3_03a_os1
 #PBS -q workq
-#PBS -l select=1:ncpus=64:mem=64gb
+#PBS -l select=1:ncpus=64:mem=48gb
 #PBS -l walltime=12:00:00
 #PBS -j oe
-#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_03a_os12.log
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_03a_os1.log
 
 set -euo pipefail
-export PATH="/home/hyunsu.lim/.local/bin:$PATH"
 ROOT="/data1/HS/261227-surf-figure3-bench"
 cd "$ROOT"
-export UV_CACHE_DIR="$ROOT/.uv_cache"
 export TMPDIR="$ROOT/.tmp"
 export RAYON_NUM_THREADS=64
 mkdir -p "$TMPDIR" "$ROOT/results/rice" "$ROOT/logs"
@@ -238,7 +267,6 @@ SURF="$ROOT/surf/target/release/surf"
 ACC="$ROOT/surf/scripts/accuracy.py"
 IG="$ROOT/scripts/eval_ig.py"
 PY_EVAL="/data1/HS/micromamba/envs/edta/bin/python"
-PY_SM="/data1/HS/micromamba/envs/smsplice/bin/python"
 RES="$ROOT/results/rice"
 SPL="$ROOT/data/splits"
 C12_FA="$SPL/rice_chr12.fasta"
@@ -254,59 +282,20 @@ eval_both() {
 "$TIME_BIN" -v -o "$RES/surf_chr12_self.time.txt" "$SURF" "$C12_FA" --model "$RES/surf_chr12.model" -o "$RES/surf_chr12_self.bed"
 eval_both "surf_chr12_self" "$RES/surf_chr12_self.bed"
 
-"$TIME_BIN" -v -o "$RES/smsplice.time.txt" \
-  "$PY_SM" "$ROOT/scripts/bench_smsplice_wg.py" \
-    --organism arabidopsis --fasta "$C12_FA" --bed "$RES/smsplice.bed" --meta "$RES/smsplice.meta.json" --threads 64
-eval_both "smsplice" "$RES/smsplice.bed"
-
-"$TIME_BIN" -v -o "$RES/openspliceai.time.txt" \
-  uv run --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match --with torch --with numpy python3 "$ROOT/scripts/bench_openspliceai_wg.py" \
-    --fasta "$C12_FA" --model-dir "$ROOT/models/openspliceai_at_10k" \
-    --bed "$RES/openspliceai.bed" --meta "$RES/openspliceai.meta.json" --threads 64 --batch 64 --threshold 0.5
-eval_both "openspliceai" "$RES/openspliceai.bed"
-echo "DONE 03a_os_chr12_comp"
-PBSEOF
-
-cat > "$ROOT/pbs/03b_os_no12.pbs" <<"PBSEOF"
-#!/usr/bin/env bash
-#PBS -N f3_03b_osno12
-#PBS -q workq
-#PBS -l select=1:ncpus=64:mem=64gb
-#PBS -l walltime=12:00:00
-#PBS -j oe
-#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_03b_osno12.log
-
-set -euo pipefail
-ROOT="/data1/HS/261227-surf-figure3-bench"
-cd "$ROOT"
-export TMPDIR="$ROOT/.tmp"
-export RAYON_NUM_THREADS=64
-mkdir -p "$TMPDIR" "$ROOT/results/rice" "$ROOT/logs"
-TIME_BIN="$ROOT/time"
-SURF="$ROOT/surf/target/release/surf"
-ACC="$ROOT/surf/scripts/accuracy.py"
-IG="$ROOT/scripts/eval_ig.py"
-PY_EVAL="/data1/HS/micromamba/envs/edta/bin/python"
-RES="$ROOT/results/rice"
-SPL="$ROOT/data/splits"
-C12_FA="$SPL/rice_chr12.fasta"
-C12_GFF="$SPL/rice_chr12.gff3"
-
 "$TIME_BIN" -v -o "$RES/surf_no12_train.time.txt" "$SURF" --train "$SPL/rice_no12.fasta" -g "$SPL/rice_no12.gff3" -o "$RES/surf_no12.model"
 "$TIME_BIN" -v -o "$RES/surf_no12_pred12.time.txt" "$SURF" "$C12_FA" --model "$RES/surf_no12.model" -o "$RES/surf_no12_pred12.bed"
-"$PY_EVAL" "$ACC" -r "$C12_GFF" -q "$RES/surf_no12_pred12.bed" -f "$C12_FA" --format json > "$RES/surf_no12_pred12.acc.json"
-"$PY_EVAL" "$IG" -r "$C12_GFF" -q "$RES/surf_no12_pred12.bed" -f "$C12_FA" > "$RES/surf_no12_pred12.ig.acc.json"
-echo "DONE 03b_os_no12"
+eval_both "surf_no12_pred12" "$RES/surf_no12_pred12.bed"
+echo "DONE 03a_os_surf_12_no12"
 PBSEOF
 
-cat > "$ROOT/pbs/03c_os_all.pbs" <<"PBSEOF"
+cat > "$ROOT/pbs/03b_os_surf_all.pbs" <<"PBSEOF"
 #!/usr/bin/env bash
-#PBS -N f3_03c_osall
+#PBS -N f3_03b_osall
 #PBS -q workq
-#PBS -l select=1:ncpus=64:mem=64gb
+#PBS -l select=1:ncpus=64:mem=48gb
 #PBS -l walltime=12:00:00
 #PBS -j oe
-#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_03c_osall.log
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_03b_osall.log
 
 set -euo pipefail
 ROOT="/data1/HS/261227-surf-figure3-bench"
@@ -330,34 +319,79 @@ C12_GFF="$SPL/rice_chr12.gff3"
 "$TIME_BIN" -v -o "$RES/surf_all_pred12.time.txt" "$SURF" "$C12_FA" --model "$RES/surf_all.model" -o "$RES/surf_all_pred12.bed"
 "$PY_EVAL" "$ACC" -r "$C12_GFF" -q "$RES/surf_all_pred12.bed" -f "$C12_FA" --format json > "$RES/surf_all_pred12.acc.json"
 "$PY_EVAL" "$IG" -r "$C12_GFF" -q "$RES/surf_all_pred12.bed" -f "$C12_FA" > "$RES/surf_all_pred12.ig.acc.json"
-echo "DONE 03c_os_all"
+echo "DONE 03b_os_surf_all"
 PBSEOF
 
-cat > "$ROOT/pbs/04_at_rep_svp.pbs" <<"PBSEOF"
+cat > "$ROOT/pbs/03c_os_competitors.pbs" <<"PBSEOF"
 #!/usr/bin/env bash
-#PBS -N f3_04_svp
+#PBS -N f3_03c_oscomp
 #PBS -q workq
-#PBS -l select=1:ncpus=64:mem=32gb
+#PBS -l select=1:ncpus=64:mem=64gb
+#PBS -l walltime=12:00:00
+#PBS -j oe
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_03c_oscomp.log
+
+set -euo pipefail
+export PATH="/home/hyunsu.lim/.local/bin:$PATH"
+ROOT="/data1/HS/261227-surf-figure3-bench"
+cd "$ROOT"
+export UV_CACHE_DIR="$ROOT/.uv_cache"
+export TMPDIR="$ROOT/.tmp"
+mkdir -p "$TMPDIR" "$ROOT/results/rice" "$ROOT/logs"
+TIME_BIN="$ROOT/time"
+ACC="$ROOT/surf/scripts/accuracy.py"
+IG="$ROOT/scripts/eval_ig.py"
+PY_EVAL="/data1/HS/micromamba/envs/edta/bin/python"
+PY_SM="/data1/HS/micromamba/envs/smsplice/bin/python"
+RES="$ROOT/results/rice"
+SPL="$ROOT/data/splits"
+C12_FA="$SPL/rice_chr12.fasta"
+C12_GFF="$SPL/rice_chr12.gff3"
+
+eval_both() {
+  local name="$1" bed="$2"
+  "$PY_EVAL" "$ACC" -r "$C12_GFF" -q "$bed" -f "$C12_FA" --format json > "$RES/${name}.acc.json"
+  "$PY_EVAL" "$IG" -r "$C12_GFF" -q "$bed" -f "$C12_FA" > "$RES/${name}.ig.acc.json"
+}
+
+"$TIME_BIN" -v -o "$RES/smsplice.time.txt" \
+  "$PY_SM" "$ROOT/scripts/bench_smsplice_wg.py" \
+    --organism arabidopsis --fasta "$C12_FA" --bed "$RES/smsplice.bed" --meta "$RES/smsplice.meta.json" --threads 64
+eval_both "smsplice" "$RES/smsplice.bed"
+
+"$TIME_BIN" -v -o "$RES/openspliceai.time.txt" \
+  uv run --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match --with torch --with numpy python3 "$ROOT/scripts/bench_openspliceai_wg.py" \
+    --fasta "$C12_FA" --model-dir "$ROOT/models/openspliceai_at_10k" \
+    --bed "$RES/openspliceai.bed" --meta "$RES/openspliceai.meta.json" --threads 64 --batch 64 --threshold 0.5
+eval_both "openspliceai" "$RES/openspliceai.bed"
+echo "DONE 03c_os_competitors"
+PBSEOF
+
+cat > "$ROOT/pbs/04_at_rep_flm.pbs" <<"PBSEOF"
+#!/usr/bin/env bash
+#PBS -N f3_04_flm
+#PBS -q workq
+#PBS -l select=1:ncpus=64:mem=48gb
 #PBS -l walltime=06:00:00
 #PBS -j oe
-#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_04_svp.log
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_04_flm.log
 
 set -euo pipefail
 ROOT="/data1/HS/261227-surf-figure3-bench"
 cd "$ROOT"
 export TMPDIR="$ROOT/.tmp"
 export RAYON_NUM_THREADS=64
-mkdir -p "$TMPDIR" "$ROOT/results/svp" "$ROOT/logs"
+mkdir -p "$TMPDIR" "$ROOT/results/flm" "$ROOT/logs"
 TIME_BIN="$ROOT/time"
 SURF="$ROOT/surf/target/release/surf"
-RES="$ROOT/results/svp"
+RES="$ROOT/results/flm"
 AT_FA="$ROOT/data/arabidopsis.col-cc.fasta.gz"
 REP_GFF="$ROOT/data/splits/arabidopsis_rep.gff3"
 
 "$TIME_BIN" -v -o "$RES/surf_at_rep_train.time.txt" "$SURF" --train "$AT_FA" -g "$REP_GFF" -o "$RES/surf_at_rep.model"
 "$TIME_BIN" -v -o "$RES/surf_at_rep_pred.time.txt" "$SURF" "$AT_FA" --model "$RES/surf_at_rep.model" -o "$RES/surf_at_rep_pred.bed"
-awk '$1=="OZ408684.1" && $6=="+" && $2>=17655000 && $2<=17659300' "$RES/surf_at_rep_pred.bed" > "$RES/svp_surf_rep.bed"
-echo "DONE 04_at_rep_svp"
+awk '$1=="OZ408683.1" && $6=="+" && $2>=31155900 && $2<=31160700' "$RES/surf_at_rep_pred.bed" > "$RES/flm_surf_rep.bed"
+echo "DONE 04_at_rep_flm"
 PBSEOF
 
 cat > "$ROOT/pbs/05_summarize.pbs" <<"PBSEOF"
@@ -378,7 +412,7 @@ chmod +x "$ROOT/pbs/"*.pbs
 
 cd "$ROOT"
 JIDS=()
-for pbs in pbs/01a_hs_surf_21_no21.pbs pbs/01b_hs_surf_all.pbs pbs/01c_hs_competitors.pbs pbs/02_arabidopsis_chr5.pbs pbs/03a_os_chr12_comp.pbs pbs/03b_os_no12.pbs pbs/03c_os_all.pbs pbs/04_at_rep_svp.pbs; do
+for pbs in pbs/02a_at_surf.pbs pbs/04_at_rep_flm.pbs pbs/03a_os_surf_12_no12.pbs pbs/03b_os_surf_all.pbs pbs/01a_hs_surf_21_no21.pbs pbs/01b_hs_surf_all.pbs pbs/01c_hs_competitors.pbs pbs/02b_at_competitors.pbs pbs/03c_os_competitors.pbs; do
   jid=$(qsub "$pbs")
   JIDS+=("$jid")
   echo "Submitted $pbs -> $jid"

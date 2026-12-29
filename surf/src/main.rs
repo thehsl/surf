@@ -1,10 +1,9 @@
 use std::process::ExitCode;
 
-use surf::annotate::{ModelStore as _, SpliceTrainer, TrainingContig};
 use surf::bed::write_bed;
 use surf::gff3::{SiteLabels, read_splice_sites};
 use surf::io::{CliCommand, default_output, parse_cli};
-use surf::nn::{ModelStore, Trainer};
+use surf::nn::{Model, TrainingContig};
 use surf::seq::{Genome, Strand, read_fasta};
 use surf::wavelet::new_extractor;
 
@@ -15,7 +14,6 @@ fn sorted_seqids(genome: &Genome) -> Vec<&String> {
 }
 
 fn run(cmd: CliCommand) -> Result<(), (ExitCode, String)> {
-    let store = ModelStore;
     let fail = |e| (ExitCode::FAILURE, e);
     let usage = |e| (ExitCode::from(2), e);
     match cmd {
@@ -29,7 +27,6 @@ fn run(cmd: CliCommand) -> Result<(), (ExitCode, String)> {
                 .flat_map(|seqid| {
                     let seq = &genome[seqid];
                     [Strand::Plus, Strand::Minus].map(|strand| TrainingContig {
-                        seqid,
                         seq,
                         strand,
                         labels: labels.get(&(seqid.clone(), strand)).unwrap_or(&empty),
@@ -42,17 +39,17 @@ fn run(cmd: CliCommand) -> Result<(), (ExitCode, String)> {
             {
                 return Err(fail("no exon splice sites matched FASTA/GFF3".into()));
             }
-            let model = Trainer.train(&contigs, &ext);
+            let model = Model::train(&contigs, &ext);
             let out = args
                 .output
                 .unwrap_or_else(|| default_output(&args.fasta, ".surf.model"));
-            store.save(model.as_ref(), &out).map_err(fail)
+            model.save(&out).map_err(fail)
         }
         CliCommand::Predict(args) => {
-            let model = store.load(&args.model).map_err(fail)?;
+            let model = Model::load(&args.model).map_err(fail)?;
             let cfg = args
                 .overrides
-                .resolve_for_model(model.wavelet_config())
+                .resolve_for_model(Some(model.wavelet_config()))
                 .map_err(usage)?;
             let ext = new_extractor(cfg).map_err(usage)?;
             let genome = read_fasta(&args.fasta).map_err(fail)?;
@@ -74,21 +71,20 @@ fn run(cmd: CliCommand) -> Result<(), (ExitCode, String)> {
 }
 
 fn main() -> ExitCode {
-    let cmd = match parse_cli() {
-        Ok(c) => c,
+    match parse_cli() {
+        Ok(cmd) => match run(cmd) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err((code, err)) => {
+                eprintln!("error: {err}");
+                code
+            }
+        },
         Err(err) => {
             eprint!("{err}");
             if !err.ends_with('\n') {
                 eprintln!();
             }
-            return ExitCode::from(2);
-        }
-    };
-    match run(cmd) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err((code, err)) => {
-            eprintln!("error: {err}");
-            code
+            ExitCode::from(2)
         }
     }
 }

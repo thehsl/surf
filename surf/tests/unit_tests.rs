@@ -2,19 +2,16 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use surf::annotate::{ModelStore as _, SpliceTrainer, TrainingContig};
 use surf::bed::{PredictedSpliceSite, SpliceSiteKind, write_bed, write_bed_to};
 use surf::gff3::{SiteLabels, read_splice_sites, read_splice_sites_from};
 use surf::io::{
     CliCommand, WaveletOverrides, default_output, parse_cli_from, with_reader, with_writer,
 };
-use surf::nn::{ModelStore, Trainer};
+use surf::nn::{Model, TrainingContig};
 use surf::seq::{
     PackedSeq, Strand, base_code, complement_code, num_site_positions, read_fasta, read_fasta_from,
 };
-use surf::wavelet::{
-    DEFAULT_CYCLES, DEFAULT_SCALES, FeatureExtractor, WaveletConfig, map_base, new_extractor,
-};
+use surf::wavelet::{DEFAULT_CYCLES, DEFAULT_SCALES, WaveletConfig, map_base, new_extractor};
 
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("surf_unit_{}_{}", std::process::id(), name))
@@ -88,6 +85,9 @@ fn unit_read_gff3() {
         SiteLabels {
             donors: vec![20],
             acceptors: vec![28],
+            introns: vec![8],
+            exons: vec![],
+            genes: 1,
         },
     );
     exp.insert(
@@ -95,6 +95,9 @@ fn unit_read_gff3() {
         SiteLabels {
             donors: vec![28],
             acceptors: vec![20],
+            introns: vec![8],
+            exons: vec![],
+            genes: 1,
         },
     );
     assert_eq!(labels, exp);
@@ -270,17 +273,19 @@ fn unit_nn_trainer_model_and_store() {
     let labels = SiteLabels {
         donors: vec![6],
         acceptors: vec![23],
+        introns: vec![17],
+        exons: vec![],
+        genes: 1,
     };
-    let model = Trainer.train(
+    let model = Model::train(
         &[TrainingContig {
-            seqid: "chr1",
             seq: &seq,
             strand: Strand::Plus,
             labels: &labels,
         }],
         &ext,
     );
-    assert_eq!(model.wavelet_config(), Some(&cfg));
+    assert_eq!(model.wavelet_config(), &cfg);
     let plus_sites = model.predict_strand("chr1", &seq, Strand::Plus, &ext);
     assert!(
         plus_sites
@@ -291,6 +296,20 @@ fn unit_nn_trainer_model_and_store() {
         plus_sites
             .iter()
             .any(|s| s.kind == SpliceSiteKind::Acceptor && s.pos == 23)
+    );
+    let unpaired: Vec<u8> = b"CCGCCGGTAAGTTTTTTTTTTTTTTTTTTTT"
+        .iter()
+        .map(|&b| base_code(b))
+        .collect();
+    assert!(
+        model
+            .predict_strand(
+                "chr1",
+                &PackedSeq::from_codes(&unpaired),
+                Strand::Plus,
+                &ext
+            )
+            .is_empty()
     );
 
     let rc_codes: Vec<u8> = codes.iter().rev().map(|&c| complement_code(c)).collect();
@@ -309,14 +328,16 @@ fn unit_nn_trainer_model_and_store() {
             .any(|s| s.kind == SpliceSiteKind::Acceptor && s.pos == ma)
     );
 
-    let minus_model = Trainer.train(
+    let minus_model = Model::train(
         &[TrainingContig {
-            seqid: "chr1",
             seq: &rc_seq,
             strand: Strand::Minus,
             labels: &SiteLabels {
                 donors: vec![md],
                 acceptors: vec![ma],
+                introns: vec![17],
+                exons: vec![],
+                genes: 1,
             },
         }],
         &ext,
@@ -328,9 +349,8 @@ fn unit_nn_trainer_model_and_store() {
         assert!((a.score - b.score).abs() < 1e-6);
     }
 
-    let empty_model = Trainer.train(
+    let empty_model = Model::train(
         &[TrainingContig {
-            seqid: "chr1",
             seq: &seq,
             strand: Strand::Plus,
             labels: &SiteLabels::default(),
@@ -344,14 +364,16 @@ fn unit_nn_trainer_model_and_store() {
     );
 
     let const_seq = PackedSeq::from_codes(&[0; 1000]);
-    let flat_model = Trainer.train(
+    let flat_model = Model::train(
         &[TrainingContig {
-            seqid: "flat",
             seq: &const_seq,
             strand: Strand::Plus,
             labels: &SiteLabels {
                 donors: vec![500],
                 acceptors: vec![],
+                introns: vec![],
+                exons: vec![],
+                genes: 0,
             },
         }],
         &ext,
@@ -364,10 +386,10 @@ fn unit_nn_trainer_model_and_store() {
 
     for suffix in ["nn.surf.model", "nn.surf.model.gz"] {
         let p = temp_path(suffix);
-        ModelStore.save(model.as_ref(), &p).unwrap();
-        let loaded = ModelStore.load(&p).unwrap();
+        model.save(&p).unwrap();
+        let loaded = Model::load(&p).unwrap();
         let _ = std::fs::remove_file(&p);
-        assert_eq!(loaded.wavelet_config(), Some(&cfg));
+        assert_eq!(loaded.wavelet_config(), &cfg);
         assert_eq!(
             loaded.predict_strand("chr1", &seq, Strand::Plus, &ext),
             plus_sites
@@ -376,8 +398,8 @@ fn unit_nn_trainer_model_and_store() {
 
     let bad_p = temp_path("bad.surf.model");
     std::fs::write(&bad_p, "corrupt\n").unwrap();
-    assert!(ModelStore.load(&bad_p).is_err());
+    assert!(Model::load(&bad_p).is_err());
     std::fs::write(&bad_p, "surf-cnn\nscales=4\n").unwrap();
-    assert!(ModelStore.load(&bad_p).is_err());
+    assert!(Model::load(&bad_p).is_err());
     let _ = std::fs::remove_file(&bad_p);
 }

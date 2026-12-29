@@ -10,17 +10,13 @@ use crate::wavelet::WaveletConfig;
 
 const IO_BUF: usize = 1 << 20;
 
-fn is_gzip(path: &Path) -> bool {
-    path.to_str().is_some_and(|s| s.ends_with(".gz"))
-}
-
-fn finish_gzip(child: Option<Child>, op: &str, ok: bool) -> io::Result<()> {
+fn finish_gzip(child: Option<Child>, ok: bool) -> io::Result<()> {
     if let Some(mut c) = child {
         if !ok {
             let _ = c.kill();
             let _ = c.wait();
         } else if !c.wait()?.success() {
-            return Err(io::Error::other(format!("gzip {op} failed")));
+            return Err(io::Error::other("gzip failed"));
         }
     }
     Ok(())
@@ -31,26 +27,26 @@ pub fn with_reader<T>(
     f: impl FnOnce(&mut dyn BufRead, &str) -> Result<T, String>,
 ) -> Result<T, String> {
     let label = path.display().to_string();
-    let (mut reader, child): (Box<dyn BufRead>, Option<Child>) = if is_gzip(path) {
-        let mut c = Command::new("gzip")
-            .args(["-dc"])
-            .arg(path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("{label}: {e}"))?;
-        let out = c
-            .stdout
-            .take()
-            .ok_or_else(|| format!("{label}: gzip pipe"))?;
-        (Box::new(BufReader::with_capacity(IO_BUF, out)), Some(c))
-    } else {
-        let file = File::open(path).map_err(|e| format!("{label}: {e}"))?;
-        (Box::new(BufReader::with_capacity(IO_BUF, file)), None)
-    };
+    let (mut reader, child): (Box<dyn BufRead>, Option<Child>) =
+        if path.to_str().is_some_and(|s| s.ends_with(".gz")) {
+            let mut c = Command::new("gzip")
+                .arg("-dc")
+                .arg(path)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|e| format!("{label}: {e}"))?;
+            (
+                Box::new(BufReader::with_capacity(IO_BUF, c.stdout.take().unwrap())),
+                Some(c),
+            )
+        } else {
+            let file = File::open(path).map_err(|e| format!("{label}: {e}"))?;
+            (Box::new(BufReader::with_capacity(IO_BUF, file)), None)
+        };
     let res = f(&mut *reader, &label);
     drop(reader);
-    finish_gzip(child, "decompression", res.is_ok()).map_err(|e| format!("{label}: {e}"))?;
+    finish_gzip(child, res.is_ok()).map_err(|e| format!("{label}: {e}"))?;
     res
 }
 
@@ -60,26 +56,26 @@ pub fn with_writer(
 ) -> Result<(), String> {
     let label = path.display().to_string();
     let file = File::create(path).map_err(|e| format!("{label}: {e}"))?;
-    let (mut writer, child): (Box<dyn Write>, Option<Child>) = if is_gzip(path) {
-        let mut c = Command::new("gzip")
-            .arg("-c")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("{label}: {e}"))?;
-        let stdin = c
-            .stdin
-            .take()
-            .ok_or_else(|| format!("{label}: gzip pipe"))?;
-        (Box::new(BufWriter::with_capacity(IO_BUF, stdin)), Some(c))
-    } else {
-        (Box::new(BufWriter::with_capacity(IO_BUF, file)), None)
-    };
+    let (mut writer, child): (Box<dyn Write>, Option<Child>) =
+        if path.to_str().is_some_and(|s| s.ends_with(".gz")) {
+            let mut c = Command::new("gzip")
+                .arg("-c")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(file))
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|e| format!("{label}: {e}"))?;
+            (
+                Box::new(BufWriter::with_capacity(IO_BUF, c.stdin.take().unwrap())),
+                Some(c),
+            )
+        } else {
+            (Box::new(BufWriter::with_capacity(IO_BUF, file)), None)
+        };
     let res =
         f(&mut *writer, &label).and_then(|()| writer.flush().map_err(|e| format!("{label}: {e}")));
     drop(writer);
-    finish_gzip(child, "compression", res.is_ok()).map_err(|e| format!("{label}: {e}"))?;
+    finish_gzip(child, res.is_ok()).map_err(|e| format!("{label}: {e}"))?;
     res
 }
 
@@ -168,25 +164,24 @@ pub enum CliCommand {
     Predict(PredictArgs),
 }
 
-fn parse_usize_list(raw: &str, name: &str) -> Result<Vec<usize>, String> {
+fn parse_list(raw: &str) -> Result<Vec<usize>, String> {
     raw.split(',')
         .map(|s| {
             s.trim()
-                .parse::<usize>()
-                .map_err(|_| format!("invalid {name} value: '{}'", s.trim()))
+                .parse()
+                .map_err(|_| format!("invalid int: '{}'", s.trim()))
         })
         .collect()
 }
 
 fn build_cli(raw: RawCli) -> Result<CliCommand, String> {
-    let scales = match raw.scales {
-        Some(s) => Some(parse_usize_list(&s, "scales")?),
-        None => raw.window.map(|w| vec![w]),
-    };
-    let cycles = raw
-        .cycles
-        .map(|c| parse_usize_list(&c, "cycles"))
-        .transpose()?;
+    let scales = raw
+        .scales
+        .as_deref()
+        .map(parse_list)
+        .transpose()?
+        .or_else(|| raw.window.map(|w| vec![w]));
+    let cycles = raw.cycles.as_deref().map(parse_list).transpose()?;
     let overrides = WaveletOverrides { scales, cycles };
     let wavelet = overrides.apply_or_default()?;
     if raw.train {

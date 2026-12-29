@@ -6,8 +6,6 @@ use crate::io::with_reader;
 
 pub type Genome = HashMap<String, PackedSeq>;
 
-const COMP: [u8; 5] = [3, 2, 1, 0, 4];
-
 #[inline]
 pub fn base_code(base: u8) -> u8 {
     match base | 32 {
@@ -21,7 +19,7 @@ pub fn base_code(base: u8) -> u8 {
 
 #[inline]
 pub fn complement_code(code: u8) -> u8 {
-    COMP[usize::from(code.min(4))]
+    [3, 2, 1, 0, 4][usize::from(code.min(4))]
 }
 
 #[inline]
@@ -76,20 +74,18 @@ impl PackedSeq {
 
     pub fn unpack_range(&self, start: usize, end: usize, dst: &mut Vec<u8>) {
         dst.clear();
-        let (lo, hi) = (start.min(self.len), end.min(self.len));
-        if lo >= hi {
+        let (mut idx, hi) = (start.min(self.len), end.min(self.len));
+        if idx >= hi {
             return;
         }
-        dst.reserve(hi - lo);
-        let mut idx = lo;
+        dst.reserve(hi - idx);
         if !idx.is_multiple_of(2) {
             dst.push(self.data[idx >> 1] >> 4);
             idx += 1;
         }
         let pair_end = hi & !1;
-        for b in &self.data[(idx >> 1)..(pair_end >> 1)] {
-            dst.push(b & 0x0f);
-            dst.push(b >> 4);
+        for &b in &self.data[(idx >> 1)..(pair_end >> 1)] {
+            dst.extend([b & 0x0f, b >> 4]);
         }
         if pair_end < hi {
             dst.push(self.data[pair_end >> 1] & 0x0f);
@@ -98,20 +94,18 @@ impl PackedSeq {
 
     pub fn unpack_revcomp_range(&self, start: usize, end: usize, dst: &mut Vec<u8>) {
         dst.clear();
-        let (lo, hi) = (start.min(self.len), end.min(self.len));
-        if lo >= hi {
+        let (lo, mut idx) = (start.min(self.len), end.min(self.len));
+        if lo >= idx {
             return;
         }
-        dst.reserve(hi - lo);
-        let mut idx = hi;
+        dst.reserve(idx - lo);
         if !idx.is_multiple_of(2) {
             idx -= 1;
             dst.push(complement_code(self.data[idx >> 1] & 0x0f));
         }
         let pair_lo = (lo + 1) & !1;
         for &b in self.data[(pair_lo >> 1)..(idx >> 1)].iter().rev() {
-            dst.push(complement_code(b >> 4));
-            dst.push(complement_code(b & 0x0f));
+            dst.extend([complement_code(b >> 4), complement_code(b & 0x0f)]);
         }
         if lo < pair_lo {
             dst.push(complement_code(self.data[lo >> 1] >> 4));
@@ -133,13 +127,13 @@ pub fn read_fasta_from<R: BufRead + ?Sized>(
         m.insert(id, std::mem::take(b));
         Ok(())
     };
-    let (mut line, mut line_no) = (String::new(), 0usize);
+    let (mut line, mut n) = (String::new(), 0usize);
     while reader
         .read_line(&mut line)
         .map_err(|e| format!("{source}: {e}"))?
         > 0
     {
-        line_no += 1;
+        n += 1;
         let t = line.trim();
         if let Some(h) = t.strip_prefix('>') {
             if cur.is_some() {
@@ -147,15 +141,15 @@ pub fn read_fasta_from<R: BufRead + ?Sized>(
             }
             match h.split_whitespace().next() {
                 Some(id) if !seqs.contains_key(id) => cur = Some(id.to_owned()),
-                _ => return Err(format!("{source}:{line_no}: missing or duplicate FASTA ID")),
+                _ => return Err(format!("{source}:{n}: missing or duplicate FASTA ID")),
             }
         } else if !t.is_empty() {
             if cur.is_none() {
-                return Err(format!("{source}:{line_no}: expected FASTA header"));
+                return Err(format!("{source}:{n}: expected FASTA header"));
             }
-            for b in t.bytes().filter(|b| !b.is_ascii_whitespace()) {
-                bases.push(base_code(b));
-            }
+            t.bytes()
+                .filter(|b| !b.is_ascii_whitespace())
+                .for_each(|b| bases.push(base_code(b)));
         }
         line.clear();
     }

@@ -9,6 +9,9 @@ use crate::seq::Strand;
 pub struct SiteLabels {
     pub donors: Vec<usize>,
     pub acceptors: Vec<usize>,
+    pub introns: Vec<usize>,
+    pub exons: Vec<usize>,
+    pub genes: usize,
 }
 
 fn attr_values<'a>(attrs: &'a str, key: &str) -> Vec<&'a str> {
@@ -58,32 +61,30 @@ pub fn read_splice_sites_from<R: BufRead + ?Sized>(
         if t.starts_with("##FASTA") {
             break;
         }
-        let cols: Vec<&str> = if t.is_empty() || t.starts_with('#') {
-            Vec::new()
-        } else {
-            t.split('\t').collect()
-        };
-        if cols.len() == 9 {
-            if matches!(cols[2], "gene" | "pseudogene") {
-                skip.extend(attr_values(cols[8], "ID").into_iter().map(str::to_owned));
-            } else if cols[2] == "exon"
-                && let Some(strand) = match cols[6] {
-                    "+" => Some(Strand::Plus),
-                    "-" => Some(Strand::Minus),
-                    _ => None,
-                }
-            {
-                let start = cols[3]
-                    .parse::<usize>()
-                    .map_err(|_| format!("{source}:{line_no}: invalid start"))?;
-                let end = cols[4]
-                    .parse::<usize>()
-                    .map_err(|_| format!("{source}:{line_no}: invalid end"))?;
-                if start >= 1 && start <= end {
-                    for parent in attr_values(cols[8], "Parent") {
-                        txs.entry((cols[0].to_owned(), parent.to_owned(), strand))
-                            .or_default()
-                            .push((start, end));
+        if !t.is_empty() && !t.starts_with('#') {
+            let cols: Vec<&str> = t.split('\t').collect();
+            if cols.len() == 9 {
+                if matches!(cols[2], "gene" | "pseudogene") {
+                    skip.extend(attr_values(cols[8], "ID").into_iter().map(str::to_owned));
+                } else if cols[2] == "exon"
+                    && let Some(strand) = match cols[6] {
+                        "+" => Some(Strand::Plus),
+                        "-" => Some(Strand::Minus),
+                        _ => None,
+                    }
+                {
+                    let start = cols[3]
+                        .parse::<usize>()
+                        .map_err(|_| format!("{source}:{line_no}: invalid start"))?;
+                    let end = cols[4]
+                        .parse::<usize>()
+                        .map_err(|_| format!("{source}:{line_no}: invalid end"))?;
+                    if start >= 1 && start <= end {
+                        for parent in attr_values(cols[8], "Parent") {
+                            txs.entry((cols[0].to_owned(), parent.to_owned(), strand))
+                                .or_default()
+                                .push((start, end));
+                        }
                     }
                 }
             }
@@ -95,17 +96,30 @@ pub fn read_splice_sites_from<R: BufRead + ?Sized>(
         if skip.contains(&parent) || raw.len() < 2 {
             continue;
         }
+        let merged = merge_spans(raw);
+        let pairs: Vec<_> = merged
+            .windows(2)
+            .filter(|w| w[1].0 >= w[0].1 + 3)
+            .map(|w| (w[0].1, w[1].0))
+            .collect();
+        if pairs.is_empty() {
+            continue;
+        }
         let entry = out.entry((seqid, strand)).or_default();
-        for w in merge_spans(raw).windows(2) {
-            let ((_, a_end), (b_start, _)) = (w[0], w[1]);
-            if b_start >= a_end + 3 {
-                let (d, a) = match strand {
-                    Strand::Plus => (a_end, b_start - 3),
-                    Strand::Minus => (b_start - 3, a_end),
-                };
-                entry.donors.push(d);
-                entry.acceptors.push(a);
+        entry.genes += 1;
+        for (a_end, b_start) in pairs {
+            let (d, a) = match strand {
+                Strand::Plus => (a_end, b_start - 3),
+                Strand::Minus => (b_start - 3, a_end),
+            };
+            entry.donors.push(d);
+            entry.acceptors.push(a);
+            if b_start > a_end + 3 {
+                entry.introns.push(b_start - 3 - a_end);
             }
+        }
+        for &(s, e) in &merged[1..merged.len() - 1] {
+            entry.exons.push(e + 3 - s);
         }
     }
     for labels in out.values_mut() {
@@ -113,6 +127,8 @@ pub fn read_splice_sites_from<R: BufRead + ?Sized>(
         labels.donors.dedup();
         labels.acceptors.sort_unstable();
         labels.acceptors.dedup();
+        labels.introns.sort_unstable();
+        labels.exons.sort_unstable();
     }
     Ok(out)
 }

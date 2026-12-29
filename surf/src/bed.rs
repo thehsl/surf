@@ -25,18 +25,16 @@ pub fn write_bed_to<W: Write + ?Sized>(
     label: &str,
 ) -> Result<(), String> {
     for s in sites {
-        let name = match s.kind {
-            SpliceSiteKind::Donor => "donor",
-            SpliceSiteKind::Acceptor => "acceptor",
+        let name = if s.kind == SpliceSiteKind::Donor {
+            "donor"
+        } else {
+            "acceptor"
         };
-        let strand = match s.strand {
-            Strand::Plus => "+",
-            Strand::Minus => "-",
-        };
+        let strand = if s.strand == Strand::Plus { "+" } else { "-" };
         let score = if s.score.is_finite() {
             format!("{:.6}", s.score)
         } else {
-            ".".to_owned()
+            ".".into()
         };
         writeln!(
             writer,

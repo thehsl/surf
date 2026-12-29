@@ -70,19 +70,6 @@ impl WaveletConfig {
     }
 }
 
-pub trait FeatureExtractor: Sync {
-    fn config(&self) -> &WaveletConfig;
-    fn dim(&self) -> usize;
-    fn extract_chunk(
-        &self,
-        seq: &PackedSeq,
-        start_site: usize,
-        len: usize,
-        strand: Strand,
-        out: &mut [f64],
-    );
-}
-
 struct KernelPlan {
     w: usize,
     left_shift: usize,
@@ -190,98 +177,16 @@ pub fn new_extractor(cfg: WaveletConfig) -> Result<WaveletExtractor, String> {
     })
 }
 
-fn fill_chunk(
-    ext: &WaveletExtractor,
-    scratch: &mut WaveletScratch,
-    span: (usize, usize, Strand, usize, usize),
-    out: &mut [f64],
-) {
-    let (start_site, len, strand, buf_lo, buf_hi) = span;
-    let codes = &scratch.codes;
-    let buf_len_i = codes.len() as isize;
-    let (dim, map_dim) = (ext.dim, ext.dim / NUM_MAPPINGS);
-    let pref = &mut scratch.pref;
-    let pref_len = (codes.len() + 1) * 2;
-
-    for m_idx in 0..NUM_MAPPINGS {
-        let map_off = m_idx * map_dim;
-        for carrier in &ext.carriers {
-            pref.clear();
-            pref.resize(pref_len, 0.0);
-            let (mut acc, den, mut phase) = ([0.0f64; 2], carrier.fwd.len(), 0usize);
-            for (u, &code) in codes.iter().enumerate() {
-                if code < 4 {
-                    let z = map_base(m_idx, code);
-                    if carrier.is_dc {
-                        acc[0] += z[0];
-                        acc[1] += z[1];
-                    } else {
-                        let f = carrier.fwd[phase];
-                        acc[0] += z[0] * f[0] - z[1] * f[1];
-                        acc[1] += z[0] * f[1] + z[1] * f[0];
-                    }
-                }
-                let off = (u + 1) * 2;
-                (pref[off], pref[off + 1]) = (acc[0], acc[1]);
-                if !carrier.is_dc {
-                    phase = (phase + 1) % den;
-                }
-            }
-            for kp in &carrier.kernels {
-                let (w, w_i) = (kp.w, kp.w as isize);
-                let mut local_l = match strand {
-                    Strand::Plus => start_site as isize - kp.left_shift as isize - buf_lo as isize,
-                    Strand::Minus => {
-                        buf_hi as isize - 2 - start_site as isize - kp.left_shift as isize
-                    }
-                };
-                let mut tw_idx = if carrier.is_dc {
-                    0
-                } else {
-                    local_l.rem_euclid(w_i) as usize
-                };
-                for r in 0..len {
-                    let a_off = (local_l.clamp(0, buf_len_i) as usize) * 2;
-                    let b_off = ((local_l + w_i).clamp(0, buf_len_i) as usize) * 2;
-                    let tw = if carrier.is_dc {
-                        [kp.inv_sqrt_w, 0.0]
-                    } else {
-                        kp.twiddle[tw_idx]
-                    };
-                    let o = r * dim + map_off + kp.col_off;
-                    let (dr, di) = (pref[b_off] - pref[a_off], pref[b_off + 1] - pref[a_off + 1]);
-                    out[o] = dr * tw[0] - di * tw[1];
-                    out[o + 1] = dr * tw[1] + di * tw[0];
-                    match strand {
-                        Strand::Plus => {
-                            local_l += 1;
-                            if !carrier.is_dc {
-                                tw_idx = if tw_idx + 1 == w { 0 } else { tw_idx + 1 };
-                            }
-                        }
-                        Strand::Minus => {
-                            local_l -= 1;
-                            if !carrier.is_dc {
-                                tw_idx = if tw_idx == 0 { w - 1 } else { tw_idx - 1 };
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl FeatureExtractor for WaveletExtractor {
-    fn config(&self) -> &WaveletConfig {
+impl WaveletExtractor {
+    pub fn config(&self) -> &WaveletConfig {
         &self.cfg
     }
 
-    fn dim(&self) -> usize {
+    pub fn dim(&self) -> usize {
         self.dim
     }
 
-    fn extract_chunk(
+    pub fn extract_chunk(
         &self,
         seq: &PackedSeq,
         start_site: usize,
@@ -312,12 +217,81 @@ impl FeatureExtractor for WaveletExtractor {
                 Strand::Plus => seq.unpack_range(buf_lo, buf_hi, &mut scratch.codes),
                 Strand::Minus => seq.unpack_revcomp_range(buf_lo, buf_hi, &mut scratch.codes),
             }
-            fill_chunk(
-                self,
-                &mut scratch,
-                (start_site, len, strand, buf_lo, buf_hi),
-                out,
-            );
+            let WaveletScratch { codes, pref } = &mut *scratch;
+            let buf_len_i = codes.len() as isize;
+            let (dim, map_dim) = (self.dim, self.dim / NUM_MAPPINGS);
+            let pref_len = (codes.len() + 1) * 2;
+
+            for m_idx in 0..NUM_MAPPINGS {
+                let map_off = m_idx * map_dim;
+                for carrier in &self.carriers {
+                    pref.clear();
+                    pref.resize(pref_len, 0.0);
+                    let (mut acc, den, mut phase) = ([0.0f64; 2], carrier.fwd.len(), 0usize);
+                    for (u, &code) in codes.iter().enumerate() {
+                        if code < 4 {
+                            let z = map_base(m_idx, code);
+                            if carrier.is_dc {
+                                acc[0] += z[0];
+                                acc[1] += z[1];
+                            } else {
+                                let f = carrier.fwd[phase];
+                                acc[0] += z[0] * f[0] - z[1] * f[1];
+                                acc[1] += z[0] * f[1] + z[1] * f[0];
+                            }
+                        }
+                        let off = (u + 1) * 2;
+                        (pref[off], pref[off + 1]) = (acc[0], acc[1]);
+                        if !carrier.is_dc {
+                            phase = (phase + 1) % den;
+                        }
+                    }
+                    for kp in &carrier.kernels {
+                        let (w, w_i) = (kp.w, kp.w as isize);
+                        let mut local_l = match strand {
+                            Strand::Plus => {
+                                start_site as isize - kp.left_shift as isize - buf_lo as isize
+                            }
+                            Strand::Minus => {
+                                buf_hi as isize - 2 - start_site as isize - kp.left_shift as isize
+                            }
+                        };
+                        let mut tw_idx = if carrier.is_dc {
+                            0
+                        } else {
+                            local_l.rem_euclid(w_i) as usize
+                        };
+                        for r in 0..len {
+                            let a_off = (local_l.clamp(0, buf_len_i) as usize) * 2;
+                            let b_off = ((local_l + w_i).clamp(0, buf_len_i) as usize) * 2;
+                            let tw = if carrier.is_dc {
+                                [kp.inv_sqrt_w, 0.0]
+                            } else {
+                                kp.twiddle[tw_idx]
+                            };
+                            let o = r * dim + map_off + kp.col_off;
+                            let (dr, di) =
+                                (pref[b_off] - pref[a_off], pref[b_off + 1] - pref[a_off + 1]);
+                            out[o] = dr * tw[0] - di * tw[1];
+                            out[o + 1] = dr * tw[1] + di * tw[0];
+                            match strand {
+                                Strand::Plus => {
+                                    local_l += 1;
+                                    if !carrier.is_dc {
+                                        tw_idx = if tw_idx + 1 == w { 0 } else { tw_idx + 1 };
+                                    }
+                                }
+                                Strand::Minus => {
+                                    local_l -= 1;
+                                    if !carrier.is_dc {
+                                        tw_idx = if tw_idx == 0 { w - 1 } else { tw_idx - 1 };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         });
     }
 }
