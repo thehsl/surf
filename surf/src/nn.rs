@@ -59,18 +59,15 @@ impl Hist {
         }
     }
 
-    fn fit(vals: &mut [usize]) -> Self {
-        if vals.is_empty() {
+    fn fit(vals: &[usize]) -> Self {
+        let (Some(&lo), Some(&hi)) = (vals.iter().min(), vals.iter().max()) else {
             return Self::new(1, 0, [0.0; BINS]);
-        }
-        vals.sort_unstable();
-        let n = vals.len();
-        let lo = vals[(n as f64 * 0.001) as usize].max(1);
-        let hi = vals[((n as f64 * 0.999) as usize).min(n - 1)];
-        let mut h = Self::new(lo, hi, [0.0; BINS]);
+        };
+        let mut h = Self::new(lo.max(1), hi, [0.0; BINS]);
         let mut c = [1.0; BINS];
-        for &v in vals.iter().filter(|&&v| v >= lo && v <= hi) {
-            c[(((v as f64).ln() - h.l0) / h.step).clamp(0.0, (BINS - 1) as f64) as usize] += 1.0;
+        for &v in vals {
+            c[(((v.max(1) as f64).ln() - h.l0) / h.step).clamp(0.0, (BINS - 1) as f64) as usize] +=
+                1.0;
         }
         let tot: f64 = c.iter().sum();
         for (b, &cb) in c.iter().enumerate() {
@@ -113,8 +110,8 @@ struct Hmm {
 
 impl Hmm {
     fn fit(
-        introns: &mut [usize],
-        exons: &mut [usize],
+        introns: &[usize],
+        exons: &[usize],
         genes: usize,
         total: usize,
         pos: [usize; 2],
@@ -789,17 +786,17 @@ impl Model {
         let hmm = if degen[0] || degen[1] {
             None
         } else {
-            let mut introns: Vec<_> = contigs
+            let introns: Vec<_> = contigs
                 .iter()
                 .flat_map(|c| c.labels.introns.iter().copied())
                 .collect();
-            let mut exons: Vec<_> = contigs
+            let exons: Vec<_> = contigs
                 .iter()
                 .flat_map(|c| c.labels.exons.iter().copied())
                 .collect();
             Hmm::fit(
-                &mut introns,
-                &mut exons,
+                &introns,
+                &exons,
                 contigs.iter().map(|c| c.labels.genes).sum(),
                 total,
                 pos,

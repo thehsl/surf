@@ -13,9 +13,9 @@ DEFAULT_BENCHMARK_CSV = Path("splice_benchmark_results.csv")
 SURF_COLOR = "#de600f"
 
 MODEL_STYLES: dict[str, tuple[str, str]] = {
-    "surf_chr21_self": (SURF_COLOR, "D"),
-    "surf_no21_pred21": ("#f0944d", "s"),
-    "surf_all_pred21": ("#a63d04", "^"),
+    "surf_chr21_self": ("#f0944d", "s"),
+    "surf_no21_pred21": ("#a63d04", "^"),
+    "surf_all_pred21": (SURF_COLOR, "D"),
     "surf_chr5_self": ("#f0944d", "s"),
     "surf_no5_pred5": ("#a63d04", "^"),
     "surf_all_pred5": (SURF_COLOR, "D"),
