@@ -22,14 +22,15 @@ from _plot import (
 from numpy.typing import NDArray
 from sklearn.metrics import average_precision_score, roc_auc_score, roc_curve
 
-HIDDEN = 16
-FIR_RADIUS = 32
-FIR_LEN = 2 * FIR_RADIUS + 1
+HIDDEN = 32
+KERNEL = 9
+KERNEL_R = KERNEL // 2
+DILATIONS: tuple[int, ...] = (1, 4, 16, 64)
+HALO = KERNEL_R * sum(DILATIONS)
+STRIP_LEN = 2 * HALO + 1
 EPOCHS = 12
 MIN_STEPS = 200
-CHUNK = 2048
-CHUNKS_PER_BATCH = 4
-BATCH = CHUNK * CHUNKS_PER_BATCH
+BATCH = 256
 LR_MAX = 3e-3
 LR_MIN = 1e-4
 WD = 1e-2
@@ -41,10 +42,17 @@ U64_MASK = (1 << 64) - 1
 
 
 @dataclass
-class FirParams:
+class CnnBlock:
+    dw: NDArray[np.float64]
+    pw: NDArray[np.float64]
+    pb: NDArray[np.float64]
+
+
+@dataclass
+class CnnParams:
     w1: NDArray[np.float64]
     b1: NDArray[np.float64]
-    fir: NDArray[np.float64]
+    blks: list[CnnBlock]
     w2: NDArray[np.float64]
     b2: NDArray[np.float64]
 
@@ -102,14 +110,24 @@ def init_params(
     total: int,
     pos: tuple[int, int],
     seed: int = 42,
-) -> FirParams:
+) -> CnnParams:
     state = [seed & U64_MASK]
     s1 = math.sqrt(2.0 / float(max(dim, 1)))
     w1 = np.array(
         [rng_normal(state) * s1 for _ in range(dim * HIDDEN)], dtype=np.float64
     ).reshape(dim, HIDDEN)
-    fir = np.zeros((HIDDEN, FIR_LEN), dtype=np.float64)
-    fir[:, FIR_RADIUS] = 1.0
+    blks: list[CnnBlock] = []
+    sdw = math.sqrt(0.25 / float(KERNEL))
+    spw = math.sqrt(0.25 / float(HIDDEN))
+    for _ in DILATIONS:
+        dw = np.array(
+            [rng_normal(state) * sdw for _ in range(KERNEL * HIDDEN)], dtype=np.float64
+        ).reshape(KERNEL, HIDDEN)
+        dw[KERNEL_R] += 0.5
+        pw = np.array(
+            [rng_normal(state) * spw for _ in range(HIDDEN * HIDDEN)], dtype=np.float64
+        ).reshape(HIDDEN, HIDDEN)
+        blks.append(CnnBlock(dw=dw, pw=pw, pb=np.zeros(HIDDEN, dtype=np.float64)))
     s2 = math.sqrt(1.0 / float(HIDDEN))
     w2 = np.array(
         [rng_normal(state) * s2 for _ in range(HIDDEN * 2)], dtype=np.float64
@@ -130,30 +148,38 @@ def init_params(
         ],
         dtype=np.float64,
     )
-    return FirParams(
+    return CnnParams(
         w1=w1,
         b1=np.zeros(HIDDEN, dtype=np.float64),
-        fir=fir,
+        blks=blks,
         w2=w2,
         b2=b2,
     )
+
+
+def step_dw(h: NDArray[np.float64], dw: NDArray[np.float64]) -> NDArray[np.float64]:
+    t_out = (h.shape[1] - KERNEL) // 4 + 1
+    out = np.zeros((h.shape[0], t_out, HIDDEN), dtype=np.float64)
+    for m in range(KERNEL):
+        out += h[:, m : m + 4 * t_out : 4, :] * dw[m]
+    return out
 
 
 def extract_wavelet_strips(
     codes: NDArray[np.uint8],
     targets: Sequence[int] | NDArray[np.int64],
     cfg: wavelet_signal.WaveletConfig = wavelet_signal.DEFAULT_WAVELET_CONFIG,
-    radius: int = FIR_RADIUS,
+    radius: int = HALO,
 ) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
     cfg.validate()
-    fir_len = 2 * radius + 1
+    strip_out = 2 * radius + 1
     dim = cfg.dim()
     t = np.asarray(targets, dtype=np.int64)
     n = len(t)
     if n == 0:
         return (
-            np.empty((0, fir_len, dim), dtype=np.float32),
-            np.empty((0, fir_len), dtype=np.bool_),
+            np.empty((0, strip_out, dim), dtype=np.float32),
+            np.empty((0, strip_out), dtype=np.bool_),
         )
 
     n_sites = max(len(codes) - 1, 0)
@@ -162,7 +188,7 @@ def extract_wavelet_strips(
 
     max_w = cfg.max_window()
     max_left = (max_w - 1) // 2
-    strip_len = fir_len + max_w - 1
+    strip_len = strip_out + max_w - 1
     pairs = cfg.valid_pairs()
     map_dim = len(pairs) * 2
 
@@ -190,17 +216,17 @@ def extract_wavelet_strips(
                 fwd = np.cos(ang_f) + 1j * np.sin(ang_f)
             else:
                 fwd = carriers[key][0]
-            r_idx = np.arange(a0, a0 + fir_len, dtype=np.float64)
+            r_idx = np.arange(a0, a0 + strip_out, dtype=np.float64)
             ang_t = -2.0 * math.pi * m * (r_idx + (w - 1) / 2.0) / float(w)
             tw = (np.cos(ang_t) + 1j * np.sin(ang_t)) * inv_sqrt_w
         if key not in carriers:
             carriers[key] = (fwd, [])
         carriers[key][1].append((pair_idx * 2, w, a0, tw))
 
-    out = np.zeros((n, fir_len, dim), dtype=np.float32)
+    out = np.zeros((n, strip_out, dim), dtype=np.float32)
     rel = np.arange(strip_len, dtype=np.int64) - radius - max_left
     seq_len = len(codes)
-    step_n = CHUNK // 4
+    step_n = 256
 
     for lo in range(0, n, step_n):
         hi = min(n, lo + step_n)
@@ -224,7 +250,8 @@ def extract_wavelet_strips(
                 np.cumsum(mod, axis=1, out=pref[:, 1:])
                 for col_off, w, a0, tw_k in kernels:
                     diff = (
-                        pref[:, a0 + w : a0 + w + fir_len] - pref[:, a0 : a0 + fir_len]
+                        pref[:, a0 + w : a0 + w + strip_out]
+                        - pref[:, a0 : a0 + strip_out]
                     )
                     c = diff * tw_k
                     col = map_off + col_off
@@ -244,13 +271,11 @@ def extract_site_strips(
     dim = cfg.dim()
     if not reqs:
         return StripSplit(
-            x=np.empty((0, FIR_LEN, dim), dtype=np.float32),
-            valid=np.empty((0, FIR_LEN), dtype=np.bool_),
+            x=np.empty((0, STRIP_LEN, dim), dtype=np.float32),
+            valid=np.empty((0, STRIP_LEN), dtype=np.bool_),
             y=np.empty((0, 2), dtype=np.int8),
         )
-    grouped: dict[tuple[int, int], list[tuple[int, tuple[int, int]]]] = defaultdict(
-        list
-    )
+    grouped: dict[tuple[int, int], list[tuple[int, tuple[int, int]]]] = defaultdict(list)
     for cid, strand, pos, lbl in reqs:
         grouped[(cid, strand)].append((pos, lbl))
     xs, vs, ys = [], [], []
@@ -272,44 +297,47 @@ def extract_site_strips(
 
 
 def forward_logits(
-    params: FirParams,
+    params: CnnParams,
     x: NDArray[np.floating],
     valid: NDArray[np.bool_],
 ) -> NDArray[np.float64]:
-    n, fir_len, dim = x.shape
+    n, t_len, dim = x.shape
     if n == 0:
         return np.empty((0, 2), dtype=np.float64)
     out = np.empty((n, 2), dtype=np.float64)
-    fir_t = params.fir.T[None, :, :]
-    for lo in range(0, n, CHUNK):
-        hi = min(n, lo + CHUNK)
+    for lo in range(0, n, BATCH):
+        hi = min(n, lo + BATCH)
+        bs = hi - lo
         xb = x[lo:hi].astype(np.float64, copy=False)
-        pre = (xb.reshape(-1, dim) @ params.w1 + params.b1).reshape(
-            hi - lo, fir_len, HIDDEN
-        )
-        h = gelu(pre)
-        h *= valid[lo:hi, :, None]
-        f = np.sum(h * fir_t, axis=1)
-        out[lo:hi] = f @ params.w2 + params.b2
+        vm = valid[lo:hi, :, None]
+        h = gelu((xb.reshape(-1, dim) @ params.w1 + params.b1).reshape(bs, t_len, HIDDEN)) * vm
+        for blk in params.blks:
+            t_out = (h.shape[1] - KERNEL) // 4 + 1
+            sl = slice(KERNEL_R, KERNEL_R + 4 * t_out, 4)
+            u = step_dw(h, blk.dw)
+            vm = vm[:, sl, :]
+            h = (h[:, sl, :] + gelu((u.reshape(-1, HIDDEN) @ blk.pw + blk.pb).reshape(bs, t_out, HIDDEN))) * vm
+        out[lo:hi] = h[:, 0, :] @ params.w2 + params.b2
     return out
 
 
-def predict_fir_mlp(
-    params: FirParams,
+def predict_cnn(
+    params: CnnParams,
     x: NDArray[np.floating],
     valid: NDArray[np.bool_],
 ) -> NDArray[np.float64]:
     return sigmoid(forward_logits(params, x, valid))
 
 
-def fit_fir_mlp(
+def fit_cnn(
     x_fit: NDArray[np.floating],
     valid_fit: NDArray[np.bool_],
     y_fit: NDArray[np.int8],
     seed: int = 42,
-) -> FirParams:
-    n, fir_len, dim = x_fit.shape
-    center = x_fit[:, FIR_RADIUS, :].astype(np.float64)
+) -> CnnParams:
+    n, t_len, dim = x_fit.shape
+    center_idx = t_len // 2
+    center = x_fit[:, center_idx, :].astype(np.float64)
     mean = center.mean(axis=0) if n > 0 else np.zeros(dim, dtype=np.float64)
     sd = center.std(axis=0) if n > 0 else np.zeros(dim, dtype=np.float64)
     inv_sd = np.divide(1.0, sd, out=np.zeros_like(sd), where=(n > 0) & (sd > EPS))
@@ -322,8 +350,14 @@ def fit_fir_mlp(
     p = init_params(dim, n, pos, seed=seed)
 
     if n > 0 and (not degen[0] or not degen[1]):
-        params = [p.w1, p.b1, p.fir, p.w2, p.b2]
-        wds = (WD, 0.0, WD, WD, 0.0)
+        params: list[NDArray[np.float64]] = [p.w1, p.b1]
+        wds: list[float] = [WD, 0.0]
+        for blk in p.blks:
+            params.extend([blk.dw, blk.pw, blk.pb])
+            wds.extend([WD, WD, 0.0])
+        params.extend([p.w2, p.b2])
+        wds.extend([WD, 0.0])
+
         m1 = [np.zeros_like(arr) for arr in params]
         m2 = [np.zeros_like(arr) for arr in params]
         spe = max(1, math.ceil(n / BATCH))
@@ -340,25 +374,63 @@ def fit_fir_mlp(
                 idx = order[i : i + BATCH]
                 bs = len(idx)
                 xb = (x_fit[idx].astype(np.float64) - mean) * inv_sd
-                vb = valid_fit[idx]
+                vm = valid_fit[idx, :, None]
                 yb = y_f[idx]
 
-                pre = (xb.reshape(-1, dim) @ p.w1 + p.b1).reshape(bs, fir_len, HIDDEN)
-                h = gelu(pre)
-                h *= vb[:, :, None]
-                f = np.sum(h * p.fir.T[None, :, :], axis=1)
-                logits = f @ p.w2 + p.b2
+                pre0 = (xb.reshape(-1, dim) @ p.w1 + p.b1).reshape(bs, t_len, HIDDEN)
+                vms = [vm]
+                hs = [gelu(pre0) * vm]
+                us: list[NDArray[np.float64]] = []
+                pres: list[NDArray[np.float64]] = []
+                for blk in p.blks:
+                    t_out = (hs[-1].shape[1] - KERNEL) // 4 + 1
+                    sl = slice(KERNEL_R, KERNEL_R + 4 * t_out, 4)
+                    u = step_dw(hs[-1], blk.dw)
+                    pre = (u.reshape(-1, HIDDEN) @ blk.pw + blk.pb).reshape(bs, t_out, HIDDEN)
+                    vm_next = vms[-1][:, sl, :]
+                    hs.append((hs[-1][:, sl, :] + gelu(pre)) * vm_next)
+                    vms.append(vm_next)
+                    us.append(u)
+                    pres.append(pre)
 
+                h_core = hs[-1][:, 0, :]
+                logits = h_core @ p.w2 + p.b2
                 d_out = (sigmoid(logits) - yb) / float(bs)
-                dw2 = f.T @ d_out
+                dw2 = h_core.T @ d_out
                 db2 = d_out.sum(axis=0)
-                df = d_out @ p.w2.T
-                dfir = np.sum(df[:, None, :] * h, axis=0).T
-                dh = (df[:, None, :] * p.fir.T[None, :, :]) * gelu_grad(pre)
-                dh *= vb[:, :, None]
-                dw1 = xb.reshape(-1, dim).T @ dh.reshape(-1, HIDDEN)
-                db1 = dh.sum(axis=(0, 1))
-                grads = (dw1, db1, dfir, dw2, db2)
+
+                dh = (d_out @ p.w2.T)[:, None, :]
+
+                blk_grads: list[tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]] = []
+                for bi in range(len(DILATIONS) - 1, -1, -1):
+                    dh *= vms[bi + 1]
+                    t_out = dh.shape[1]
+                    d_pre = dh * gelu_grad(pres[bi])
+                    dpw = us[bi].reshape(-1, HIDDEN).T @ d_pre.reshape(-1, HIDDEN)
+                    dpb = d_pre.sum(axis=(0, 1))
+                    d_u = (d_pre.reshape(-1, HIDDEN) @ p.blks[bi].pw.T).reshape(bs, t_out, HIDDEN)
+                    dw_b = p.blks[bi].dw
+                    h_in = hs[bi]
+                    ddw = np.zeros_like(dw_b)
+                    dh_in = np.zeros_like(h_in)
+                    dh_in[:, KERNEL_R : KERNEL_R + 4 * t_out : 4, :] = dh
+                    for m in range(KERNEL):
+                        sl = slice(m, m + 4 * t_out, 4)
+                        ddw[m] = np.sum(d_u * h_in[:, sl, :], axis=(0, 1))
+                        dh_in[:, sl, :] += d_u * dw_b[m]
+                    dh = dh_in
+                    blk_grads.append((ddw, dpw, dpb))
+                blk_grads.reverse()
+
+                dh *= vms[0]
+                d_pre0 = dh * gelu_grad(pre0)
+                dw1 = xb.reshape(-1, dim).T @ d_pre0.reshape(-1, HIDDEN)
+                db1 = d_pre0.sum(axis=(0, 1))
+
+                grads: list[NDArray[np.float64]] = [dw1, db1]
+                for g_dw, g_pw, g_pb in blk_grads:
+                    grads.extend([g_dw, g_pw, g_pb])
+                grads.extend([dw2, db2])
 
                 progress = min(1.0, step / float(max(total_steps, 1)))
                 lr = (
@@ -467,17 +539,18 @@ def plot_roc(
             seed=seed,
             cfg=cfg,
         )
-        params = fit_fir_mlp(fit_split.x, fit_split.valid, fit_split.y, seed=42)
+        params = fit_cnn(fit_split.x, fit_split.valid, fit_split.y, seed=42)
         for head, (ax, eval_split, site_key) in enumerate(
             zip(axes, (donor_eval, acceptor_eval), SITE_KEYS, strict=True)
         ):
             y_target = eval_split.y[:, head]
-            probs = predict_fir_mlp(params, eval_split.x, eval_split.valid)[:, head]
+            probs = predict_cnn(params, eval_split.x, eval_split.valid)[:, head]
             auc = float(roc_auc_score(y_target, probs))
             ap = float(average_precision_score(y_target, probs))
             fpr, tpr, _ = roc_curve(y_target, probs)
             print(
-                f"{key:<12} {site_key}  AUROC={auc:.4f}  PR-AUC={ap:.4f}  n_eval={len(y_target):,}"
+                f"{key:<12} {site_key}  AUROC={auc:.4f}  PR-AUC={ap:.4f}  n_eval={len(y_target):,}",
+                flush=True,
             )
             ax.plot(fpr, tpr, color=color, lw=1.6, label=f"{code} ({auc:.3f})")
     for idx, ax in enumerate(axes):

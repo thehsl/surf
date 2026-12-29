@@ -231,11 +231,11 @@ class TestWaveletSignalUnit(unittest.TestCase):
         _, codes = wavelet_signal.encode_dna("CCGCCGGTAAGTTTTTTTTTTTCAGCCGCCG")
         cfg = wavelet_signal.WaveletConfig(scales=(4, 6), cycles=(0, 1, 2))
         strips, valid = roc_ss_plots.extract_wavelet_strips(codes, [0, 6, 23], cfg=cfg)
-        self.assertEqual(strips.shape, (3, roc_ss_plots.FIR_LEN, cfg.dim()))
+        self.assertEqual(strips.shape, (3, roc_ss_plots.STRIP_LEN, cfg.dim()))
         self.assertFalse(bool(valid[0, 0]))
-        self.assertTrue(bool(valid[0, roc_ss_plots.FIR_RADIUS]))
+        self.assertTrue(bool(valid[0, roc_ss_plots.HALO]))
         ref = wavelet_signal.wavelet_features(codes, [6], cfg=cfg)[0]
-        np.testing.assert_allclose(strips[1, roc_ss_plots.FIR_RADIUS], ref, atol=1e-6)
+        np.testing.assert_allclose(strips[1, roc_ss_plots.HALO], ref, atol=1e-6)
 
         n_s = len(codes) - 1
         x_all, v_all = roc_ss_plots.extract_wavelet_strips(
@@ -244,14 +244,14 @@ class TestWaveletSignalUnit(unittest.TestCase):
         y_all = np.zeros((n_s, 2), dtype=np.int8)
         y_all[6, 0] = 1
         y_all[23, 1] = 1
-        params = roc_ss_plots.fit_fir_mlp(x_all, v_all, y_all, seed=42)
-        probs = roc_ss_plots.predict_fir_mlp(params, x_all, v_all)
+        params = roc_ss_plots.fit_cnn(x_all, v_all, y_all, seed=42)
+        probs = roc_ss_plots.predict_cnn(params, x_all, v_all)
         self.assertEqual(int(np.argmax(probs[:, 0])), 6)
         self.assertEqual(int(np.argmax(probs[:, 1])), 23)
 
         y_degen = np.zeros((n_s, 2), dtype=np.int8)
         y_degen[6, 0] = 1
-        p_degen = roc_ss_plots.fit_fir_mlp(x_all, v_all, y_degen, seed=42)
+        p_degen = roc_ss_plots.fit_cnn(x_all, v_all, y_degen, seed=42)
         np.testing.assert_array_equal(p_degen.w2[:, 1], np.zeros(roc_ss_plots.HIDDEN))
         self.assertEqual(float(p_degen.b2[1]), -roc_ss_plots.DEGEN_LOGIT)
 
