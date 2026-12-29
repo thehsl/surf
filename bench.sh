@@ -21,7 +21,7 @@ cat > "$ROOT/pbs/01a_hs_surf_21_no21.pbs" <<"PBSEOF"
 #!/usr/bin/env bash
 #PBS -N f3_01a_hs1
 #PBS -q workq
-#PBS -l select=1:ncpus=64:mem=48gb
+#PBS -l select=1:ncpus=80:mem=48gb
 #PBS -l walltime=72:00:00
 #PBS -j oe
 #PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_01a_hs1.log
@@ -30,7 +30,7 @@ set -euo pipefail
 ROOT="/data1/HS/261227-surf-figure3-bench"
 cd "$ROOT"
 export TMPDIR="$ROOT/.tmp"
-export RAYON_NUM_THREADS=64
+export RAYON_NUM_THREADS=80
 mkdir -p "$TMPDIR" "$ROOT/results/human" "$ROOT/logs"
 TIME_BIN="$ROOT/time"
 SURF="$ROOT/surf/target/release/surf"
@@ -62,7 +62,7 @@ cat > "$ROOT/pbs/01b_hs_surf_all.pbs" <<"PBSEOF"
 #!/usr/bin/env bash
 #PBS -N f3_01b_hsall
 #PBS -q workq
-#PBS -l select=1:ncpus=64:mem=48gb
+#PBS -l select=1:ncpus=80:mem=48gb
 #PBS -l walltime=72:00:00
 #PBS -j oe
 #PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_01b_hsall.log
@@ -71,7 +71,7 @@ set -euo pipefail
 ROOT="/data1/HS/261227-surf-figure3-bench"
 cd "$ROOT"
 export TMPDIR="$ROOT/.tmp"
-export RAYON_NUM_THREADS=64
+export RAYON_NUM_THREADS=80
 mkdir -p "$TMPDIR" "$ROOT/results/human" "$ROOT/logs"
 TIME_BIN="$ROOT/time"
 SURF="$ROOT/surf/target/release/surf"
