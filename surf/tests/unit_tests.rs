@@ -8,7 +8,7 @@ use surf::gff3::{SiteLabels, read_splice_sites, read_splice_sites_from};
 use surf::io::{
     CliCommand, WaveletOverrides, default_output, parse_cli_from, with_reader, with_writer,
 };
-use surf::mlp::{ModelStore, Trainer};
+use surf::nn::{ModelStore, Trainer};
 use surf::seq::{
     PackedSeq, Strand, base_code, complement_code, num_site_positions, read_fasta, read_fasta_from,
 };
@@ -258,7 +258,7 @@ fn unit_parse_cli_and_default_output() {
 }
 
 #[test]
-fn unit_mlp_trainer_model_and_store() {
+fn unit_nn_trainer_model_and_store() {
     let cfg = WaveletConfig {
         scales: vec![4, 6],
         cycles: vec![0, 1, 2],
@@ -343,14 +343,14 @@ fn unit_mlp_trainer_model_and_store() {
             .is_empty()
     );
 
-    let const_seq = PackedSeq::from_codes(&[0; 250]);
+    let const_seq = PackedSeq::from_codes(&[0; 1000]);
     let flat_model = Trainer.train(
         &[TrainingContig {
             seqid: "flat",
             seq: &const_seq,
             strand: Strand::Plus,
             labels: &SiteLabels {
-                donors: vec![125],
+                donors: vec![500],
                 acceptors: vec![],
             },
         }],
@@ -362,7 +362,7 @@ fn unit_mlp_trainer_model_and_store() {
             .is_empty()
     );
 
-    for suffix in ["mlp.surf.model", "mlp.surf.model.gz"] {
+    for suffix in ["nn.surf.model", "nn.surf.model.gz"] {
         let p = temp_path(suffix);
         ModelStore.save(model.as_ref(), &p).unwrap();
         let loaded = ModelStore.load(&p).unwrap();
@@ -377,7 +377,7 @@ fn unit_mlp_trainer_model_and_store() {
     let bad_p = temp_path("bad.surf.model");
     std::fs::write(&bad_p, "corrupt\n").unwrap();
     assert!(ModelStore.load(&bad_p).is_err());
-    std::fs::write(&bad_p, "surf-fir-v1\nscales=4\n").unwrap();
+    std::fs::write(&bad_p, "surf-cnn\nscales=4\n").unwrap();
     assert!(ModelStore.load(&bad_p).is_err());
     let _ = std::fs::remove_file(&bad_p);
 }

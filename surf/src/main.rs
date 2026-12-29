@@ -4,7 +4,7 @@ use surf::annotate::{ModelStore as _, SpliceTrainer, TrainingContig};
 use surf::bed::write_bed;
 use surf::gff3::{SiteLabels, read_splice_sites};
 use surf::io::{CliCommand, default_output, parse_cli};
-use surf::mlp::{ModelStore, Trainer};
+use surf::nn::{ModelStore, Trainer};
 use surf::seq::{Genome, Strand, read_fasta};
 use surf::wavelet::new_extractor;
 
