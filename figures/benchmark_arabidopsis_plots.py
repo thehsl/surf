@@ -25,7 +25,7 @@ def plot_arabidopsis_benchmark(
         AT_MODELS,
         csv_path=csv_path,
         pr_lim=(0.55, 1.02),
-        f1_lim=(0.65, 0.85),
+        f1_lim=(0.65, 0.93),
     )
 
 

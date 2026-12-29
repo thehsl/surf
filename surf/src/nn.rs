@@ -65,8 +65,8 @@ impl Hist {
         }
         vals.sort_unstable();
         let n = vals.len();
-        let lo = vals[(n as f64 * 0.005) as usize].max(1);
-        let hi = vals[((n as f64 * 0.995) as usize).min(n - 1)];
+        let lo = vals[(n as f64 * 0.001) as usize].max(1);
+        let hi = vals[((n as f64 * 0.999) as usize).min(n - 1)];
         let mut h = Self::new(lo, hi, [0.0; BINS]);
         let mut c = [1.0; BINS];
         for &v in vals.iter().filter(|&&v| v >= lo && v <= hi) {
@@ -343,7 +343,6 @@ pub struct Model {
     config: WaveletConfig,
     p: Params,
     hmm: Option<Hmm>,
-    thresholds: [f64; 2],
 }
 
 #[inline]
@@ -459,55 +458,6 @@ fn forward_chunk(
     h.slice(s![c0..c0 + len, ..]).dot(&p.w2) + &p.b2
 }
 
-fn score_strand(
-    p: &Params,
-    hmm: Option<&Hmm>,
-    seq: &PackedSeq,
-    strand: Strand,
-    ext: &WaveletExtractor,
-) -> Vec<(usize, usize, f64)> {
-    let n = num_site_positions(seq.len());
-    let cut = if hmm.is_some() { MIN_CAND } else { 0.01 };
-    let mut evs: Vec<(usize, usize, f64)> = (0..n.div_ceil(CHUNK))
-        .into_par_iter()
-        .map_init(Vec::<f64>::new, |buf, ci| {
-            let (start, len) = (ci * CHUNK, (n - ci * CHUNK).min(CHUNK));
-            let logits = forward_chunk(p, seq, start, len, strand, ext, buf);
-            let mut out = Vec::new();
-            for r in 0..len {
-                let (row, pos) = (
-                    if strand == Strand::Plus {
-                        r
-                    } else {
-                        len - 1 - r
-                    },
-                    start + r,
-                );
-                let x = if strand == Strand::Plus {
-                    pos
-                } else {
-                    n - 1 - pos
-                };
-                for k in 0..2 {
-                    let prob = sigmoid(logits[(row, k)]);
-                    if prob >= cut {
-                        out.push((x, k, prob));
-                    }
-                }
-            }
-            out
-        })
-        .reduce(Vec::new, |mut a, b| {
-            a.extend(b);
-            a
-        });
-    if let Some(h) = hmm {
-        evs.sort_unstable_by_key(|&(x, k, _)| (x, 1 - k));
-        h.decode(&mut evs);
-    }
-    evs
-}
-
 fn chunk_grad(
     p: &Params,
     c: &TrainingContig<'_>,
@@ -599,27 +549,6 @@ fn chunk_grad(
     g
 }
 
-fn f1_threshold(pairs: &mut [(f64, bool)], total_pos: usize) -> f64 {
-    if total_pos == 0 || pairs.is_empty() {
-        return 0.5;
-    }
-    pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-    let (mut tp, mut fp, mut best_f1, mut best_t, mut i) = (0usize, 0usize, 0.0, 0.5, 0);
-    while i < pairs.len() {
-        let v = pairs[i].0;
-        while i < pairs.len() && pairs[i].0.to_bits() == v.to_bits() {
-            tp += usize::from(pairs[i].1);
-            fp += usize::from(!pairs[i].1);
-            i += 1;
-        }
-        let f1 = (2 * tp) as f64 / (total_pos + tp + fp) as f64;
-        if tp > 0 && f1 > best_f1 {
-            (best_f1, best_t) = (f1, 0.5 * (v + pairs.get(i).map_or(0.0, |x| x.0)));
-        }
-    }
-    best_t
-}
-
 impl Model {
     pub fn wavelet_config(&self) -> &WaveletConfig {
         &self.config
@@ -633,10 +562,46 @@ impl Model {
         ext: &WaveletExtractor,
     ) -> Vec<PredictedSpliceSite> {
         let n = num_site_positions(seq.len());
+        let cut = if self.hmm.is_some() { MIN_CAND } else { 0.5 };
+        let mut evs: Vec<(usize, usize, f64)> = (0..n.div_ceil(CHUNK))
+            .into_par_iter()
+            .map_init(Vec::<f64>::new, |buf, ci| {
+                let (start, len) = (ci * CHUNK, (n - ci * CHUNK).min(CHUNK));
+                let logits = forward_chunk(&self.p, seq, start, len, strand, ext, buf);
+                let mut out = Vec::new();
+                for r in 0..len {
+                    let row = if strand == Strand::Plus {
+                        r
+                    } else {
+                        len - 1 - r
+                    };
+                    let pos = start + r;
+                    let x = if strand == Strand::Plus {
+                        pos
+                    } else {
+                        n - 1 - pos
+                    };
+                    for k in 0..2 {
+                        let prob = sigmoid(logits[(row, k)]);
+                        if prob >= cut {
+                            out.push((x, k, prob));
+                        }
+                    }
+                }
+                out
+            })
+            .reduce(Vec::new, |mut a, b| {
+                a.extend(b);
+                a
+            });
+        if let Some(h) = &self.hmm {
+            evs.sort_unstable_by_key(|&(x, k, _)| (x, 1 - k));
+            h.decode(&mut evs);
+        }
         let kinds = [SpliceSiteKind::Donor, SpliceSiteKind::Acceptor];
-        let mut out: Vec<_> = score_strand(&self.p, self.hmm.as_ref(), seq, strand, ext)
+        let mut out: Vec<_> = evs
             .into_iter()
-            .filter(|&(_, k, score)| score >= self.thresholds[k])
+            .filter(|&(_, _, score)| score >= 0.5)
             .map(|(x, k, score)| PredictedSpliceSite {
                 seqid: seqid.to_owned(),
                 pos: if strand == Strand::Plus { x } else { n - 1 - x },
@@ -840,46 +805,10 @@ impl Model {
                 pos,
             )
         };
-        let mut cands = contigs
-            .par_iter()
-            .enumerate()
-            .map(|(ci, c)| {
-                let n = num_site_positions(c.seq.len());
-                let mut acc = [Vec::new(), Vec::new()];
-                for (x, k, score) in score_strand(&p, hmm.as_ref(), c.seq, c.strand, ext) {
-                    if !degen[k] && score >= 0.01 {
-                        acc[k].push((
-                            score,
-                            masks[k][ci][if c.strand == Strand::Plus {
-                                x
-                            } else {
-                                n - 1 - x
-                            }],
-                        ));
-                    }
-                }
-                acc
-            })
-            .reduce(
-                || [Vec::new(), Vec::new()],
-                |mut a, [b0, b1]| {
-                    a[0].extend(b0);
-                    a[1].extend(b1);
-                    a
-                },
-            );
-        let thresholds = [0, 1].map(|k| {
-            if degen[k] {
-                0.5
-            } else {
-                f1_threshold(&mut cands[k], pos[k])
-            }
-        });
         Self {
             config: ext.config().clone(),
             p,
             hmm,
-            thresholds,
         }
     }
 
@@ -906,7 +835,6 @@ impl Model {
                 MAGIC.into(),
                 ju(&self.config.scales),
                 ju(&self.config.cycles),
-                jf(&self.thresholds),
                 hstr,
                 jf(&flat),
             ] {
@@ -940,12 +868,6 @@ impl Model {
                 cycles: next()?.split(',').map(pu).collect::<Result<_, _>>()?,
             };
             cfg.validate().map_err(|e| format!("{l}: {e}"))?;
-            let th: [f64; 2] = next()?
-                .split(',')
-                .map(pf)
-                .collect::<Result<Vec<_>, _>>()?
-                .try_into()
-                .map_err(|_| format!("{l}: bad thresholds"))?;
             let hl = next()?;
             let hmm = if hl.trim() == "none" {
                 None
@@ -970,7 +892,6 @@ impl Model {
                 config: cfg,
                 p,
                 hmm,
-                thresholds: th,
             })
         })
     }

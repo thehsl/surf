@@ -25,7 +25,7 @@ def plot_rice_benchmark(
         RICE_MODELS,
         csv_path=csv_path,
         pr_lim=(0.25, 1.02),
-        f1_lim=(0.35, 0.70),
+        f1_lim=(0.35, 0.82),
     )
 
 

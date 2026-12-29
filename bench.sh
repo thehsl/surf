@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="/data1/HS/261227-surf-figure3-bench"
 cd "$ROOT"
 
-mkdir -p "$ROOT"/{data/splits,logs,pbs,results/{human,arabidopsis,rice,flm},.uv_cache,.tmp}
+mkdir -p "$ROOT"/{data/splits,logs,pbs,results/{human,arabidopsis,rice,svp},.uv_cache,.tmp}
 
 if [ ! -x "$ROOT/time" ]; then
   cp -f /usr/bin/time "$ROOT/time"
@@ -367,31 +367,31 @@ eval_both "openspliceai" "$RES/openspliceai.bed"
 echo "DONE 03c_os_competitors"
 PBSEOF
 
-cat > "$ROOT/pbs/04_at_rep_flm.pbs" <<"PBSEOF"
+cat > "$ROOT/pbs/04_at_rep_svp.pbs" <<"PBSEOF"
 #!/usr/bin/env bash
-#PBS -N f3_04_flm
+#PBS -N f3_04_svp
 #PBS -q workq
 #PBS -l select=1:ncpus=64:mem=48gb
 #PBS -l walltime=06:00:00
 #PBS -j oe
-#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_04_flm.log
+#PBS -o /data1/HS/261227-surf-figure3-bench/logs/f3_04_svp.log
 
 set -euo pipefail
 ROOT="/data1/HS/261227-surf-figure3-bench"
 cd "$ROOT"
 export TMPDIR="$ROOT/.tmp"
 export RAYON_NUM_THREADS=64
-mkdir -p "$TMPDIR" "$ROOT/results/flm" "$ROOT/logs"
+mkdir -p "$TMPDIR" "$ROOT/results/svp" "$ROOT/logs"
 TIME_BIN="$ROOT/time"
 SURF="$ROOT/surf/target/release/surf"
-RES="$ROOT/results/flm"
+RES="$ROOT/results/svp"
 AT_FA="$ROOT/data/arabidopsis.col-cc.fasta.gz"
 REP_GFF="$ROOT/data/splits/arabidopsis_rep.gff3"
 
 "$TIME_BIN" -v -o "$RES/surf_at_rep_train.time.txt" "$SURF" --train "$AT_FA" -g "$REP_GFF" -o "$RES/surf_at_rep.model"
 "$TIME_BIN" -v -o "$RES/surf_at_rep_pred.time.txt" "$SURF" "$AT_FA" --model "$RES/surf_at_rep.model" -o "$RES/surf_at_rep_pred.bed"
-awk '$1=="OZ408683.1" && $6=="+" && $2>=31155900 && $2<=31160700' "$RES/surf_at_rep_pred.bed" > "$RES/flm_surf_rep.bed"
-echo "DONE 04_at_rep_flm"
+awk '$1=="OZ408684.1" && $6=="+" && $2>=17655000 && $2<=17659300' "$RES/surf_at_rep_pred.bed" > "$RES/svp_surf_rep.bed"
+echo "DONE 04_at_rep_svp"
 PBSEOF
 
 cat > "$ROOT/pbs/05_summarize.pbs" <<"PBSEOF"
@@ -412,7 +412,7 @@ chmod +x "$ROOT/pbs/"*.pbs
 
 cd "$ROOT"
 JIDS=()
-for pbs in pbs/02a_at_surf.pbs pbs/04_at_rep_flm.pbs pbs/03a_os_surf_12_no12.pbs pbs/03b_os_surf_all.pbs pbs/01a_hs_surf_21_no21.pbs pbs/01b_hs_surf_all.pbs pbs/01c_hs_competitors.pbs pbs/02b_at_competitors.pbs pbs/03c_os_competitors.pbs; do
+for pbs in pbs/02a_at_surf.pbs pbs/04_at_rep_svp.pbs pbs/03a_os_surf_12_no12.pbs pbs/03b_os_surf_all.pbs pbs/01a_hs_surf_21_no21.pbs pbs/01b_hs_surf_all.pbs pbs/01c_hs_competitors.pbs pbs/02b_at_competitors.pbs pbs/03c_os_competitors.pbs; do
   jid=$(qsub "$pbs")
   JIDS+=("$jid")
   echo "Submitted $pbs -> $jid"
