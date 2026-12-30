@@ -103,6 +103,8 @@ struct RawCli {
     window: Option<usize>,
     #[arg(long)]
     cycles: Option<String>,
+    #[arg(long, conflicts_with = "train")]
+    threshold: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -150,15 +152,14 @@ pub struct TrainArgs {
     pub wavelet: WaveletConfig,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PredictArgs {
     pub fasta: PathBuf,
     pub model: PathBuf,
     pub output: Option<PathBuf>,
     pub overrides: WaveletOverrides,
+    pub threshold: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliCommand {
     Train(TrainArgs),
     Predict(PredictArgs),
@@ -192,6 +193,10 @@ fn build_cli(raw: RawCli) -> Result<CliCommand, String> {
             wavelet,
         }))
     } else {
+        let threshold = raw.threshold.unwrap_or(0.5);
+        if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+            return Err("argument --threshold must be between 0.0 and 1.0".into());
+        }
         Ok(CliCommand::Predict(PredictArgs {
             fasta: raw.fasta,
             model: raw
@@ -199,6 +204,7 @@ fn build_cli(raw: RawCli) -> Result<CliCommand, String> {
                 .ok_or("argument --model is required for prediction")?,
             output: raw.output,
             overrides,
+            threshold,
         }))
     }
 }

@@ -557,9 +557,14 @@ impl Model {
         seq: &PackedSeq,
         strand: Strand,
         ext: &WaveletExtractor,
+        threshold: f64,
     ) -> Vec<PredictedSpliceSite> {
         let n = num_site_positions(seq.len());
-        let cut = if self.hmm.is_some() { MIN_CAND } else { 0.5 };
+        let cut = if self.hmm.is_some() {
+            MIN_CAND.min(threshold)
+        } else {
+            threshold
+        };
         let mut evs: Vec<(usize, usize, f64)> = (0..n.div_ceil(CHUNK))
             .into_par_iter()
             .map_init(Vec::<f64>::new, |buf, ci| {
@@ -598,7 +603,7 @@ impl Model {
         let kinds = [SpliceSiteKind::Donor, SpliceSiteKind::Acceptor];
         let mut out: Vec<_> = evs
             .into_iter()
-            .filter(|&(_, _, score)| score >= 0.5)
+            .filter(|&(_, _, score)| score >= threshold)
             .map(|(x, k, score)| PredictedSpliceSite {
                 seqid: seqid.to_owned(),
                 pos: if strand == Strand::Plus { x } else { n - 1 - x },

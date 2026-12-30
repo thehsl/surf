@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -21,11 +22,69 @@ DONOR_COLOR = "#de600f"
 ACCEPTOR_COLOR = "#169243"
 
 
-def load_svp_isoforms(
+@dataclass(frozen=True)
+class GeneSpec:
+    symbol: str
+    seqid: str
+    strand: str
+    gene_tag: str
+    rep_name: str
+    window: tuple[int, int]
+    bed_path: Path
+    out_path: Path
+
+
+GENE_SPECS: dict[str, GeneSpec] = {
+    "svp": GeneSpec(
+        symbol="SVP",
+        seqid=SVP_SEQID,
+        strand="+",
+        gene_tag=SVP_GENE,
+        rep_name=SVP_REP_NAME,
+        window=SVP_WINDOW,
+        bed_path=DEFAULT_BED,
+        out_path=Path("plots/benchmark_svp.svg"),
+    ),
+    "flc": GeneSpec(
+        symbol="FLC",
+        seqid="OZ408687.1",
+        strand="-",
+        gene_tag="AT5G10140",
+        rep_name="AT5G10140.1",
+        window=(3_178_500, 3_185_000),
+        bed_path=Path("plots/flc_surf_rep.bed"),
+        out_path=Path("plots/benchmark_flc.svg"),
+    ),
+    "flm": GeneSpec(
+        symbol="FLM",
+        seqid="OZ408683.1",
+        strand="+",
+        gene_tag="AT1G77080",
+        rep_name="AT1G77080.6",
+        window=(31_155_900, 31_160_700),
+        bed_path=Path("plots/flm_surf_rep.bed"),
+        out_path=Path("plots/benchmark_flm.svg"),
+    ),
+    "cca1": GeneSpec(
+        symbol="CCA1",
+        seqid="OZ408684.1",
+        strand="+",
+        gene_tag="AT2G46830",
+        rep_name="AT2G46830.1",
+        window=(27_326_900, 27_330_500),
+        bed_path=Path("plots/cca1_surf_rep.bed"),
+        out_path=Path("plots/benchmark_cca1.svg"),
+    ),
+}
+
+
+def load_gene_isoforms(
     gff_path: Path,
-    seqid: str = SVP_SEQID,
-    gene_tag: str = SVP_GENE,
-    rep_name: str = SVP_REP_NAME,
+    seqid: str,
+    gene_tag: str,
+    rep_name: str,
+    symbol: str,
+    strand: str = "+",
 ) -> list[tuple[str, bool, list[tuple[int, int]]]]:
     tx_exons: dict[str, list[tuple[int, int]]] = defaultdict(list)
     tx_names: dict[str, str] = {}
@@ -36,7 +95,7 @@ def load_svp_isoforms(
             if not line or line.startswith("#") or gene_tag not in line:
                 continue
             cols = line.rstrip("\r\n").split("\t")
-            if len(cols) != 9 or cols[0] != seqid or cols[6] != "+":
+            if len(cols) != 9 or cols[0] != seqid or cols[6] != strand:
                 continue
             attrs = parse_attrs(cols[8])
             if cols[2] == "mRNA":
@@ -60,16 +119,17 @@ def load_svp_isoforms(
     ):
         name = tx_names.get(tx_id, tx_id)
         is_rep = name == rep_name
-        short = name.replace(f"{gene_tag}.", "SVP.")
+        short = name.replace(f"{gene_tag}.", f"{symbol}.")
         label = f"{short} (rep)" if is_rep else short
         isoforms.append((label, is_rep, sorted(exons)))
     return isoforms
 
 
-def load_svp_predictions(
+def load_gene_predictions(
     bed_path: Path,
-    seqid: str = SVP_SEQID,
-    window: tuple[int, int] = SVP_WINDOW,
+    seqid: str,
+    window: tuple[int, int],
+    strand: str = "+",
 ) -> list[tuple[str, int, float]]:
     lo, hi = window
     preds: list[tuple[str, int, float]] = []
@@ -78,7 +138,7 @@ def load_svp_predictions(
             if not line or line.startswith("#"):
                 continue
             cols = line.rstrip("\r\n").split("\t")
-            if len(cols) < 6 or cols[0] != seqid or cols[5] != "+":
+            if len(cols) < 6 or cols[0] != seqid or cols[5] != strand:
                 continue
             pos = int(cols[1])
             if lo <= pos <= hi:
@@ -86,23 +146,37 @@ def load_svp_predictions(
     return preds
 
 
-def plot_svp_benchmark(
-    out_path: Path,
+def plot_gene_benchmark(
+    spec: GeneSpec,
+    out_path: Path | None = None,
     gff_path: Path = DEFAULT_GFF,
-    bed_path: Path = DEFAULT_BED,
-    seqid: str = SVP_SEQID,
-    window: tuple[int, int] = SVP_WINDOW,
+    bed_path: Path | None = None,
 ) -> None:
-    isoforms = load_svp_isoforms(gff_path, seqid=seqid)
-    preds = load_svp_predictions(bed_path, seqid=seqid, window=window)
-    lo_kb, hi_kb = window[0] / 1000.0, window[1] / 1000.0
+    isoforms = load_gene_isoforms(
+        gff_path,
+        seqid=spec.seqid,
+        gene_tag=spec.gene_tag,
+        rep_name=spec.rep_name,
+        symbol=spec.symbol,
+        strand=spec.strand,
+    )
+    preds = load_gene_predictions(
+        bed_path or spec.bed_path,
+        seqid=spec.seqid,
+        window=spec.window,
+        strand=spec.strand,
+    )
+    lo_kb, hi_kb = spec.window[0] / 1000.0, spec.window[1] / 1000.0
+    n_iso = max(1, len(isoforms))
+    top_h = max(0.75, 0.30 * n_iso)
+    fig_h = 2.55 + top_h
 
     fig, (ax_g, ax_s) = plt.subplots(
         2,
         1,
-        figsize=(8.0, 3.3),
+        figsize=(8.0, fig_h),
         sharex=True,
-        gridspec_kw={"height_ratios": [0.75, 1.55]},
+        gridspec_kw={"height_ratios": [top_h, 1.55]},
     )
 
     for idx, (_label, is_rep, exons) in enumerate(isoforms):
@@ -139,7 +213,7 @@ def plot_svp_benchmark(
     ax_s.set(
         xlim=(lo_kb, hi_kb),
         ylim=(0.0, 1.05),
-        xlabel=f"{seqid} (kb)",
+        xlabel=f"{spec.seqid} ({spec.strand}, kb)",
         ylabel="Surf score",
     )
     ax_s.ticklabel_format(axis="x", useOffset=False, style="plain")
@@ -171,22 +245,46 @@ def plot_svp_benchmark(
             ),
         ],
         loc="upper center",
-        bbox_to_anchor=(0.5, 1.03),
+        bbox_to_anchor=(0.5, 1.02),
         ncol=2,
         frameon=False,
         fontsize=8.2,
     )
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.91))
-    save_fig(fig, out_path)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.92))
+    save_fig(fig, out_path or spec.out_path)
+
+
+def plot_svp_benchmark(
+    out_path: Path,
+    gff_path: Path = DEFAULT_GFF,
+    bed_path: Path = DEFAULT_BED,
+) -> None:
+    plot_gene_benchmark(
+        GENE_SPECS["svp"], out_path=out_path, gff_path=gff_path, bed_path=bed_path
+    )
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
+    p.add_argument(
+        "--gene",
+        nargs="+",
+        choices=("all", *GENE_SPECS),
+        default=["svp"],
+    )
     p.add_argument("--gff", type=Path, default=DEFAULT_GFF)
-    p.add_argument("--bed", type=Path, default=DEFAULT_BED)
-    p.add_argument("-o", "--out", type=Path, default=Path("plots/benchmark_svp.svg"))
+    p.add_argument("--bed", type=Path, default=None)
+    p.add_argument("-o", "--out", type=Path, default=None)
     args = p.parse_args()
-    plot_svp_benchmark(args.out, gff_path=args.gff, bed_path=args.bed)
+    selected = list(GENE_SPECS) if "all" in args.gene else args.gene
+    for key in selected:
+        spec = GENE_SPECS[key]
+        plot_gene_benchmark(
+            spec,
+            out_path=args.out if len(selected) == 1 else None,
+            gff_path=args.gff,
+            bed_path=args.bed if len(selected) == 1 else None,
+        )
 
 
 if __name__ == "__main__":

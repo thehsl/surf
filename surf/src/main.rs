@@ -59,7 +59,9 @@ fn run(cmd: CliCommand) -> Result<(), (ExitCode, String)> {
                     let seq = &genome[seqid];
                     [Strand::Plus, Strand::Minus]
                         .into_iter()
-                        .flat_map(|strand| model.predict_strand(seqid, seq, strand, &ext))
+                        .flat_map(|strand| {
+                            model.predict_strand(seqid, seq, strand, &ext, args.threshold)
+                        })
                 })
                 .collect();
             let out = args

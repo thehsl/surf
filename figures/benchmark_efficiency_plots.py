@@ -13,8 +13,8 @@ from _plot import SPECIES_5, save_fig, style_axis
 _SPECIES_COLORS: dict[str, str] = {code: color for _, code, _, _, color in SPECIES_5}
 
 SURF_TRAIN_WALL_SEC: tuple[tuple[str, float, str], ...] = (
-    ("At", 41 * 60 + 37.48, _SPECIES_COLORS["At"]),
-    ("Os", 2 * 3600 + 55 * 60 + 55.0, _SPECIES_COLORS["Os"]),
+    ("At", 40 * 60 + 21.34, _SPECIES_COLORS["At"]),
+    ("Os", 1 * 3600 + 6 * 60 + 44.0, _SPECIES_COLORS["Os"]),
     ("Hs", 4 * 3600 + 27 * 60 + 18.0, _SPECIES_COLORS["Hs"]),
 )
 

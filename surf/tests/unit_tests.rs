@@ -254,6 +254,27 @@ fn unit_parse_cli_and_default_output() {
     );
     assert!(parse_cli_from(["surf", "g.fa"]).is_err());
     assert!(parse_cli_from(["surf", "g.fa", "--model", "m", "-w", "2"]).is_err());
+    assert!(parse_cli_from(["surf", "g.fa", "--model", "m", "--threshold", "1.5"]).is_err());
+    assert!(
+        parse_cli_from([
+            "surf",
+            "--train",
+            "g.fa",
+            "-g",
+            "t.gff3",
+            "--threshold",
+            "0.1"
+        ])
+        .is_err()
+    );
+    match parse_cli_from(["surf", "g.fa", "--model", "m"]).unwrap() {
+        CliCommand::Predict(a) => assert_eq!(a.threshold, 0.5),
+        CliCommand::Train(_) => panic!("expected predict"),
+    }
+    match parse_cli_from(["surf", "g.fa", "--model", "m", "--threshold", "0.1"]).unwrap() {
+        CliCommand::Predict(a) => assert_eq!(a.threshold, 0.1),
+        CliCommand::Train(_) => panic!("expected predict"),
+    }
     assert_eq!(
         default_output(Path::new("/tmp/a.fasta.gz"), ".surf.bed"),
         PathBuf::from("/tmp/a.surf.bed")
@@ -286,7 +307,7 @@ fn unit_nn_trainer_model_and_store() {
         &ext,
     );
     assert_eq!(model.wavelet_config(), &cfg);
-    let plus_sites = model.predict_strand("chr1", &seq, Strand::Plus, &ext);
+    let plus_sites = model.predict_strand("chr1", &seq, Strand::Plus, &ext, 0.5);
     assert!(
         plus_sites
             .iter()
@@ -307,7 +328,8 @@ fn unit_nn_trainer_model_and_store() {
                 "chr1",
                 &PackedSeq::from_codes(&unpaired),
                 Strand::Plus,
-                &ext
+                &ext,
+                0.5,
             )
             .is_empty()
     );
@@ -316,7 +338,7 @@ fn unit_nn_trainer_model_and_store() {
     let rc_seq = PackedSeq::from_codes(&rc_codes);
     let md = dna.len() - 2 - 6;
     let ma = dna.len() - 2 - 23;
-    let minus_sites = model.predict_strand("chr1", &rc_seq, Strand::Minus, &ext);
+    let minus_sites = model.predict_strand("chr1", &rc_seq, Strand::Minus, &ext, 0.5);
     assert!(
         minus_sites
             .iter()
@@ -342,7 +364,7 @@ fn unit_nn_trainer_model_and_store() {
         }],
         &ext,
     );
-    let rev_plus = minus_model.predict_strand("chr1", &seq, Strand::Plus, &ext);
+    let rev_plus = minus_model.predict_strand("chr1", &seq, Strand::Plus, &ext, 0.5);
     assert_eq!(rev_plus.len(), plus_sites.len());
     for (a, b) in rev_plus.iter().zip(&plus_sites) {
         assert_eq!((a.pos, a.strand, a.kind), (b.pos, b.strand, b.kind));
@@ -359,7 +381,7 @@ fn unit_nn_trainer_model_and_store() {
     );
     assert!(
         empty_model
-            .predict_strand("chr1", &seq, Strand::Plus, &ext)
+            .predict_strand("chr1", &seq, Strand::Plus, &ext, 0.5)
             .is_empty()
     );
 
@@ -380,7 +402,7 @@ fn unit_nn_trainer_model_and_store() {
     );
     assert!(
         flat_model
-            .predict_strand("flat", &const_seq, Strand::Plus, &ext)
+            .predict_strand("flat", &const_seq, Strand::Plus, &ext, 0.5)
             .is_empty()
     );
 
@@ -391,7 +413,7 @@ fn unit_nn_trainer_model_and_store() {
         let _ = std::fs::remove_file(&p);
         assert_eq!(loaded.wavelet_config(), &cfg);
         assert_eq!(
-            loaded.predict_strand("chr1", &seq, Strand::Plus, &ext),
+            loaded.predict_strand("chr1", &seq, Strand::Plus, &ext, 0.5),
             plus_sites
         );
     }
