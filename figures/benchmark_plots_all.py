@@ -17,7 +17,14 @@ from _plot import save_fig, style_axis
 from matplotlib.lines import Line2D
 
 PANELS: tuple[
-    tuple[str, str, tuple[tuple[str, str], ...], tuple[float, float], tuple[float, float], int],
+    tuple[
+        str,
+        str,
+        tuple[tuple[str, str], ...],
+        tuple[float, float],
+        tuple[float, float],
+        int,
+    ],
     ...,
 ] = (
     (
@@ -41,6 +48,7 @@ PANELS: tuple[
             ("surf_chr12_self", "Surf (chr12)"),
             ("surf_no12_pred12", "Surf (no12)"),
             ("surf_all_pred12", "Surf (all)"),
+            ("surf_at_zeroshot", "Surf (At→Os)"),
             ("openspliceai", "OpenSpliceAI"),
             ("smsplice", "SMsplice"),
         ),
@@ -132,10 +140,17 @@ def plot_all_benchmarks(
                 )
 
         ax_pr.set_title(title, fontsize=10.0, pad=8.0)
-        ax_pr.set(xlim=pr_lim, ylim=pr_lim, xlabel="Recall (WG)", ylabel="Precision (WG)")
+        ax_pr.set(
+            xlim=pr_lim, ylim=pr_lim, xlabel="Recall (WG)", ylabel="Precision (WG)"
+        )
         style_axis(ax_pr)
         nrows = (len(handles) + ncol - 1) // ncol
-        ordered = [handles[r * ncol + c] for c in range(ncol) for r in range(nrows) if r * ncol + c < len(handles)]
+        ordered = [
+            handles[r * ncol + c]
+            for c in range(ncol)
+            for r in range(nrows)
+            if r * ncol + c < len(handles)
+        ]
         ax_pr.legend(
             handles=ordered,
             loc="upper center",

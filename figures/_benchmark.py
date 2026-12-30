@@ -22,6 +22,7 @@ MODEL_STYLES: dict[str, tuple[str, str]] = {
     "surf_chr12_self": ("#f0944d", "s"),
     "surf_no12_pred12": ("#a63d04", "^"),
     "surf_all_pred12": (SURF_COLOR, "D"),
+    "surf_at_zeroshot": ("#f7c58a", "v"),
     "openspliceai": ("#339cd1", "o"),
     "alphagenome1": ("#7b4ea3", "o"),
     "alphagenome2": ("#d5206d", "o"),
