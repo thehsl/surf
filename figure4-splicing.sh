@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="${ROOT:-/data1/HS/261230-figure4-splicing}"
 PG_FA_DIR="${PG_FA_DIR:-/data2/250325-atog-pangenome/At-pangenome/fasta}"
 PG_GFF_DIR="${PG_GFF_DIR:-/data1/250303-arabidopsis-pangenome/upload_gene_gff}"
+PG_TE_DIR="${PG_TE_DIR:-/data1/250303-arabidopsis-pangenome/upload_TE_gff}"
 BENCH_DIR="${BENCH_DIR:-/data1/HS/261227-surf-figure3-bench}"
 
 cd "$ROOT"
@@ -152,44 +153,87 @@ def _align_map(ref_seq: str, qry_seq: str) -> tuple[dict[int, int], dict[int, in
     return r2q, q2r
 
 
-def cmd_pg_variants(root: Path, acc: str, acc_fa: Path, acc_gff: Path, acc_bed: Path) -> None:
+HALO = 340  # Surf CNN receptive-field half-width: 4 * (1 + 4 + 16 + 64) in surf/src/nn.rs
+
+
+def _load_te(gff: Path | None) -> dict[str, tuple[list[int], list[int], list[str]]]:
+    if not gff or not gff.exists(): return {}
+    tmp: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
+    with ot(gff) as fh:
+        for ln in fh:
+            if not ln or ln[0] == "#": continue
+            c = ln.rstrip("\r\n").split("\t")
+            if len(c) == 9 and c[0] in CHROMS:
+                a = parse_attrs(c[8])
+                tmp[c[0]].append((int(c[3]), int(c[4]), a.get("Classification", c[2])))
+    out = {}
+    for ch, spans in tmp.items():
+        spans.sort()
+        out[ch] = ([x[0] for x in spans], [x[1] for x in spans], [x[2] for x in spans])
+    return out
+
+
+def _te_hit(te_idx, ch: str, pos: int) -> str:
+    e = te_idx.get(ch)
+    if not e: return "none"
+    ss, es, cls = e
+    lo, hi = pos - HALO, pos + HALO
+    i = bisect.bisect_right(ss, hi) - 1
+    while i >= 0 and ss[i] >= lo - 50000:
+        if es[i] >= lo and ss[i] <= hi: return cls[i]
+        i -= 1
+    return "none"
+
+
+def _dinuc(fa: dict[str, str], ch: str, pos: int, st: str) -> str:
+    if pos < 0 or ch not in fa or pos + 2 > len(fa[ch]): return "--"
+    d = fa[ch][pos:pos + 2]
+    return d.translate(RC)[::-1] if st == "-" else d
+
+
+def cmd_pg_variants(root: Path, acc: str, acc_fa: Path, acc_gff: Path, acc_bed: Path, te_dir: Path) -> None:
     out_tsv = root / f"pangenome_profile/per_acc/{acc}.variants.tsv"
     if out_tsv.exists() and out_tsv.stat().st_size > 0: return
-    col_fa = load_fa(root / "data/ref/Col-0.fasta")
-    acc_seq = load_fa(acc_fa)
-    col_genes = _load_genes(root / "data/ref/Col-0.liftoff.gff3")
-    acc_genes = _load_genes(acc_gff)
-    col_bed = _load_bed_by_chrom(root / "surf_pred/pangenome/Col-0.surf.bed")
-    a_bed = _load_bed_by_chrom(acc_bed)
+    col_fa, acc_seq = load_fa(root / "data/ref/Col-0.fasta"), load_fa(acc_fa)
+    col_genes, acc_genes = _load_genes(root / "data/ref/Col-0.liftoff.gff3"), _load_genes(acc_gff)
+    col_bed, a_bed = _load_bed_by_chrom(root / "surf_pred/pangenome/Col-0.surf.bed"), _load_bed_by_chrom(acc_bed)
+    col_te = _load_te(te_dir / "Col-0.mod.EDTA.TEanno.gff3")
+    acc_te = _load_te(te_dir / f"{acc}.mod.EDTA.TEanno.gff3")
     rows = []
     for gid in sorted(set(col_genes) & set(acc_genes)):
         cc, cs, ce, cst = col_genes[gid]
         ac, as_, ae, ast = acc_genes[gid]
         if cst != ast: continue
-        rseq = col_fa[cc][max(0, cs - 341):ce + 340]
-        qseq = acc_seq[ac][max(0, as_ - 341):ae + 340]
+        roff, qoff = max(0, cs - HALO - 1), max(0, as_ - HALO - 1)
+        rseq, qseq = col_fa[cc][roff:ce + HALO], acc_seq[ac][qoff:ae + HALO]
         if len(rseq) > 60000 or len(qseq) > 60000: continue
-        roff, qoff = max(0, cs - 341), max(0, as_ - 341)
         r2q, q2r = _align_map(rseq, qseq)
         if not r2q: continue
         for kd in ("donor", "acceptor"):
-            csites = _query_bed(col_bed, cc, cst, kd, cs, ce)
-            asites = _query_bed(a_bed, ac, ast, kd, as_, ae)
+            csites, asites = _query_bed(col_bed, cc, cst, kd, cs, ce), _query_bed(a_bed, ac, ast, kd, as_, ae)
             for ap, asc in asites.items():
                 if asc < 0.5: continue
                 rp = q2r.get(ap - qoff)
-                csc = csites.get(rp + roff, 0.0) if rp is not None else 0.0
+                cp = (rp + roff) if rp is not None else -1
+                csc = csites.get(cp, 0.0) if cp >= 0 else 0.0
                 if csc < 0.1:
-                    rows.append((acc, gid, "gain", kd, ac, ap, ast, f"{asc:.6f}", cc, (rp + roff) if rp is not None else -1, cst, f"{csc:.6f}"))
+                    ad, cd = _dinuc(acc_seq, ac, ap, ast), _dinuc(col_fa, cc, cp, cst)
+                    te = _te_hit(acc_te, ac, ap)
+                    mc = "te_associated" if te != "none" else ("sv_insertion" if cp < 0 else ("direct_motif" if ad != cd else "cis_context"))
+                    rows.append((acc, gid, "gain", kd, ac, ap, ast, f"{asc:.6f}", cc, cp, cst, f"{csc:.6f}", ad, cd, mc, te))
             for cp, csc in csites.items():
                 if csc < 0.5: continue
                 qp = r2q.get(cp - roff)
-                asc = asites.get(qp + qoff, 0.0) if qp is not None else 0.0
+                ap = (qp + qoff) if qp is not None else -1
+                asc = asites.get(ap, 0.0) if ap >= 0 else 0.0
                 if asc < 0.1:
-                    rows.append((acc, gid, "loss", kd, ac, (qp + qoff) if qp is not None else -1, ast, f"{asc:.6f}", cc, cp, cst, f"{csc:.6f}"))
+                    ad, cd = _dinuc(acc_seq, ac, ap, ast), _dinuc(col_fa, cc, cp, cst)
+                    te = _te_hit(col_te, cc, cp)
+                    mc = "te_associated" if te != "none" else ("sv_deletion" if ap < 0 else ("direct_motif" if ad != cd else "cis_context"))
+                    rows.append((acc, gid, "loss", kd, ac, ap, ast, f"{asc:.6f}", cc, cp, cst, f"{csc:.6f}", ad, cd, mc, te))
     out_tsv.parent.mkdir(parents=True, exist_ok=True)
     with open(out_tsv, "wt", encoding="utf-8", newline="\n") as fh:
-        fh.write("accession\tgene_id\tevent\tkind\tacc_chrom\tacc_pos\tacc_strand\tacc_score\tcol_chrom\tcol_pos\tcol_strand\tcol_score\n")
+        fh.write("accession\tgene_id\tevent\tkind\tacc_chrom\tacc_pos\tacc_strand\tacc_score\tcol_chrom\tcol_pos\tcol_strand\tcol_score\tacc_dinuc\tcol_dinuc\tmechanism\tte_class\n")
         for r in rows: fh.write("\t".join(map(str, r)) + "\n")
 
 
@@ -537,7 +581,7 @@ def cmd_plot(root: Path, out: Path) -> None:
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "gtf": cmd_gtf(Path(sys.argv[2]), Path(sys.argv[3]))
-    elif cmd == "pg_variants": cmd_pg_variants(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), Path(sys.argv[5]), Path(sys.argv[6]))
+    elif cmd == "pg_variants": cmd_pg_variants(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), Path(sys.argv[5]), Path(sys.argv[6]), Path(sys.argv[7]))
     elif cmd == "pr": cmd_pr(Path(sys.argv[2]))
     elif cmd == "pg_stats": cmd_pg_stats(Path(sys.argv[2]))
     elif cmd == "plot": cmd_plot(Path(sys.argv[2]), Path(sys.argv[3]))
@@ -562,6 +606,7 @@ set -euo pipefail
 ROOT="${ROOT}"
 PG_FA_DIR="${PG_FA_DIR}"
 PG_GFF_DIR="${PG_GFF_DIR}"
+PG_TE_DIR="${PG_TE_DIR}"
 BENCH_DIR="${BENCH_DIR}"
 cd "\$ROOT"
 export TMPDIR="\$ROOT/.tmp" UV_CACHE_DIR="\$ROOT/.tmp/uv_cache" RAYON_NUM_THREADS=${cpus} JAVA_HOME="\$ROOT/envs/dl"
@@ -652,7 +697,7 @@ EOF
 done
 
 # ---------------------------------------------------------------------------
-# Stage 3: 69-pangenome SURF predictions & per-ecotype Gain/Loss calling
+# Stage 3: 69-ecotype (68 pangenome + Ler) Surf predictions & Gain/Loss + Mechanism calling
 # ---------------------------------------------------------------------------
 write_pbs f4_03_pangenome.pbs f4_03_pangenome 64 64gb 12:00:00 <<'EOF'
 [ -s "$ROOT/surf_pred/pangenome/Col-0.surf.bed" ] || "$SURF" "$ROOT/data/ref/Col-0.fasta" --model "$MODEL" --threshold 0.5 -o "$ROOT/surf_pred/pangenome/Col-0.surf.bed"
@@ -664,8 +709,13 @@ for fa in "$PG_FA_DIR"/*.fasta; do
   bed="$ROOT/surf_pred/pangenome/${acc}.surf.bed"
   gff="$PG_GFF_DIR/${acc}.corr.Athaliana_447_Araport11.liftoff.gff3_polished"
   [ -s "$bed" ] || "$SURF" "$fa" --model "$MODEL" --threshold 0.5 -o "$bed"
-  [ -s "$gff" ] && "$PY" "$ROOT/scripts/fig4.py" pg_variants "$ROOT" "$acc" "$fa" "$gff" "$bed"
+  [ -s "$gff" ] && "$PY" "$ROOT/scripts/fig4.py" pg_variants "$ROOT" "$acc" "$fa" "$gff" "$bed" "$PG_TE_DIR"
 done
+if [ ! -s "$ROOT/pangenome_profile/per_acc/Ler.variants.tsv" ]; then
+  bed="$ROOT/surf_pred/pangenome/Ler.surf.bed"
+  [ -s "$bed" ] || "$SURF" "$ROOT/data/ler/Ler.fasta" --model "$MODEL" --threshold 0.5 -o "$bed"
+  "$PY" "$ROOT/scripts/fig4.py" pg_variants "$ROOT" Ler "$ROOT/data/ler/Ler.fasta" "$ROOT/data/ler/Ler.liftoff.gff3_polished" "$bed" "$PG_TE_DIR"
+fi
 echo "DONE f4_03_pangenome"
 EOF
 
