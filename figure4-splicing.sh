@@ -4,15 +4,14 @@ set -euo pipefail
 ROOT="${ROOT:-/data1/HS/261230-figure4-splicing}"
 PG_FA_DIR="${PG_FA_DIR:-/data2/250325-atog-pangenome/At-pangenome/fasta}"
 PG_GFF_DIR="${PG_GFF_DIR:-/data1/250303-arabidopsis-pangenome/upload_gene_gff}"
-LOCAL_1001G_VCF="${LOCAL_1001G_VCF:-/data2/gwas/LDs/1001genomes_snp-short-indel_only_ACGTN.vcf.gz}"
 BENCH_DIR="${BENCH_DIR:-/data1/HS/261227-surf-figure3-bench}"
 
 cd "$ROOT"
-mkdir -p "$ROOT"/{data/{ref,ler,cvi,1001g,rnaseq/{ler,cvi}},envs,logs,pbs,scripts,models,surf_pred/{pangenome,ecotypes},align/{ler,cvi},leafcutter2/{ler_const,cvi_const},pangenome_profile/per_acc,plots_data/loci,.tmp}
+mkdir -p "$ROOT"/{data/{ref,ler,cvi,rnaseq/{ler,cvi}},envs,logs,pbs,scripts,models,surf_pred/{pangenome,ecotypes},align/{ler,cvi},leafcutter2/{ler_const,cvi_const},pangenome_profile/per_acc,plots_data/loci,.tmp}
 export PATH="/home/hyunsu.lim/.cargo/bin:/home/hyunsu.lim/.local/bin:/opt/bioapps/bin:$PATH"
 
 # ---------------------------------------------------------------------------
-# 0. Build SURF & create conda environments (idempotent)
+# 0. Build Surf & create conda environments (idempotent)
 # ---------------------------------------------------------------------------
 [ -x "$ROOT/surf/target/release/surf" ] || cargo build --release --manifest-path "$ROOT/surf/Cargo.toml"
 
@@ -25,12 +24,12 @@ if [ ! -x "$ENV_DIR/bin/leafcutter2" ] || [ ! -x "$ENV_DIR/bin/regtools" ] || [ 
 fi
 
 DL_DIR="$ROOT/envs/dl"
-if [ ! -x "$DL_DIR/bin/bcftools" ] || [ ! -x "$DL_DIR/bin/snpEff" ] || [ ! -x "$DL_DIR/bin/pigz" ] || [ ! -x "$DL_DIR/bin/prefetch" ]; then
-  micromamba create -y -p "$DL_DIR" -c conda-forge -c bioconda bcftools snpeff pigz sra-tools
+if [ ! -x "$DL_DIR/bin/pigz" ] || [ ! -x "$DL_DIR/bin/prefetch" ]; then
+  micromamba create -y -p "$DL_DIR" -c conda-forge -c bioconda pigz sra-tools
 fi
 
 # ---------------------------------------------------------------------------
-# 1. Consolidated Python driver: gtf | pg_variants | pr | ids | overlap | natvar | plot
+# 1. Consolidated Python driver: gtf | pg_variants | pr | pg_stats | plot
 # ---------------------------------------------------------------------------
 cat > "$ROOT/scripts/fig4.py" <<"PYEOF"
 #!/usr/bin/env python3
@@ -282,87 +281,56 @@ def cmd_pr(root: Path) -> None:
     (root / "plots_data/pr_curves.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
 
 
-# --- Subcommand: ids / overlap (At-pangenome <-> 1001G SnpEff HIGH) ---
-def load_1001g_meta(root: Path) -> list[tuple[str, str, str]]:
-    csv_p = root / "data/1001g/1001G_1135_Accessions_1135.csv"
-    with open(csv_p, "rt", encoding="utf-8") as fh:
-        return [(r["ID"].strip(), r["Name"].strip(), r["Admixture_Group"].strip()) for r in csv.DictReader(fh)]
-
-
-def cmd_overlap(root: Path, pg_fa_dir: Path, ids_only: bool) -> None:
-    meta = load_1001g_meta(root)
-    norm = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())
-    exact, normed = {n.lower(): i for i, n, _ in meta}, {norm(n): i for i, n, _ in meta}
-    pg_names = sorted({p.name[:-6] for p in pg_fa_dir.glob("*.fasta") if not p.name.endswith(".fasta.1.fasta")})
-    matched = {}
-    for n in pg_names:
-        lo = n.lower()
-        if lo in exact: matched[n] = exact[lo]
-        elif norm(n) in normed: matched[n] = normed[norm(n)]
-        elif lo in ALIASES and ALIASES[lo] in exact: matched[n] = exact[ALIASES[lo]]
-    (root / "data/1001g/matched_1001g_ids.txt").write_text("\n".join(sorted(set(matched.values()))) + "\n")
-    if ids_only: return
-
-    surf_genes, rows = set(), []
+# --- Subcommand: pg_stats (69-ecotype Gain/Loss, Mechanisms, and Site Frequency Spectrum 1..69) ---
+def cmd_pg_stats(root: Path) -> None:
+    mech_map = {
+        "direct_motif": "direct",
+        "cis_context": "cis",
+        "sv_insertion": "indel",
+        "sv_deletion": "indel",
+        "te_associated": "te",
+    }
+    rows, mech = [], defaultdict(Counter)
+    site_accs: dict[tuple, set[str]] = defaultdict(set)
     for vf in sorted((root / "pangenome_profile/per_acc").glob("*.variants.tsv")):
         acc = vf.name.replace(".variants.tsv", "")
-        if acc in ("Col-0", "Ler"): continue
+        if acc == "Col-0": continue
         dg = ag = dl = al = 0
         with open(vf, "rt", encoding="utf-8") as fh:
             for r in csv.DictReader(fh, delimiter="\t"):
-                if AT_RE.fullmatch(r["gene_id"].strip()): surf_genes.add(r["gene_id"].strip())
-                ev, kd = r["event"], r["kind"]
+                gid = r["gene_id"].strip()
+                if not AT_RE.fullmatch(gid): continue
+                ev, kd, cp = r["event"], r["kind"], int(r["col_pos"])
                 if ev == "gain" and kd == "donor": dg += 1
                 elif ev == "gain" and kd == "acceptor": ag += 1
                 elif ev == "loss" and kd == "donor": dl += 1
                 elif ev == "loss" and kd == "acceptor": al += 1
+                mc = mech_map.get(r.get("mechanism", ""), "cis")
+                mech[ev][mc] += 1
+                if cp >= 0: site_accs[(ev, gid, kd, cp)].add(acc)
         rows.append((acc, dg, ag, dl, al, dg + ag + dl + al))
-    with open(root / "plots_data/pangenome_ecotype_gain_loss.tsv", "wt", encoding="utf-8", newline="\n") as fh:
+
+    pd = root / "plots_data"
+    pd.mkdir(parents=True, exist_ok=True)
+    with open(pd / "pangenome_ecotype_gain_loss.tsv", "wt", encoding="utf-8", newline="\n") as fh:
         fh.write("accession\td_gain\ta_gain\td_loss\ta_loss\ttotal\n")
         for acc, dg, ag, dl, al, t in sorted(rows, key=lambda x: -x[5]):
             fh.write(f"{acc}\t{dg}\t{ag}\t{dl}\t{al}\t{t}\n")
 
-    snpeff_core = set()
-    with open(root / "data/1001g/1001g_splice_snpeff.vcf", "rt", encoding="utf-8") as fh:
-        for ln in fh:
-            if ln[0] == "#": continue
-            for it in ln.rstrip("\n").split("\t")[7].split(";"):
-                if it.startswith("ANN="):
-                    for rec in it[4:].split(","):
-                        p = rec.split("|")
-                        if len(p) >= 5 and ("splice_donor_variant" in p[1] or "splice_acceptor_variant" in p[1]):
-                            m = AT_RE.search(p[4]) or AT_RE.search(p[3])
-                            if m: snpeff_core.add(m.group(0))
-    summary = {
-        "matched_1001g_accessions": len(matched),
-        "venn_core_donor_acceptor": {
-            "surf_only": len(surf_genes - snpeff_core),
-            "snpeff_only": len(snpeff_core - surf_genes),
-            "both": len(surf_genes & snpeff_core),
-        },
-    }
-    (root / "plots_data/venn_1001g_snpeff.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    with open(pd / "pangenome_mechanisms.tsv", "wt", encoding="utf-8", newline="\n") as fh:
+        fh.write("event\tdirect\tcis\tindel\tte\n")
+        for ev in ("gain", "loss"):
+            c = mech[ev]
+            fh.write(f"{ev}\t{c['direct']}\t{c['cis']}\t{c['indel']}\t{c['te']}\n")
 
-
-# --- Subcommand: natvar (FDM1 Chr1:5468951 TG->AG across official 1001G groups) ---
-def cmd_natvar(root: Path, vcf_path: Path) -> None:
-    grp = {i: g for i, _, g in load_1001g_meta(root)}
-    hdr, by_g = None, defaultdict(Counter)
-    with open(vcf_path, "rt", encoding="utf-8") as fh:
-        for ln in fh:
-            if ln.startswith("#CHROM"): hdr = ln.rstrip("\n").split("\t")
-            elif ln[0] != "#" and hdr:
-                for sid, cell in zip(hdr[9:], ln.rstrip("\n").split("\t")[9:]):
-                    gt, g = cell.split(":", 1)[0], grp.get(sid)
-                    if not g: continue
-                    if gt in ("0|0", "0/0"): by_g[g]["ref_tg"] += 1
-                    elif "1" in gt: by_g[g]["alt_ag"] += 1
-    rows = sorted(by_g.items(), key=lambda kv: -(kv[1]["alt_ag"] / max(1, kv[1]["alt_ag"] + kv[1]["ref_tg"])))
-    with open(root / "plots_data/fdm1_natural_variation.tsv", "wt", encoding="utf-8", newline="\n") as fh:
-        fh.write("group\talt_ag\tref_tg\ttotal\n")
-        for g, c in rows:
-            a, r = c["alt_ag"], c["ref_tg"]
-            fh.write(f"{g}\t{a}\t{r}\t{a + r}\n")
+    sfs = defaultdict(Counter)
+    for (ev, _, _, _), accs in site_accs.items():
+        sfs[ev][len(accs)] += 1
+    with open(pd / "pangenome_sfs.tsv", "wt", encoding="utf-8", newline="\n") as fh:
+        fh.write("k\tgain\tloss\ttotal\n")
+        for k in range(1, 70):
+            g, l = sfs["gain"][k], sfs["loss"][k]
+            fh.write(f"{k}\t{g}\t{l}\t{g + l}\n")
 
 
 # --- Subcommand: plot (Render Figure 4: 3x3 layout, Figure 3 + figures/ legend style) ---
@@ -393,7 +361,7 @@ def cmd_plot(root: Path, out: Path) -> None:
         return sorted((int(c[3]), int(c[4])) for ln in open(p) if ln[0] != "#"
                       for c in [ln.rstrip().split("\t")] if len(c) == 9 and c[2] == "exon" and ".1." in c[8])
 
-    def load_juncs(p: Path, lo: int, hi: int, shift: int = 0):
+    def load_juncs(p: Path, lo: int, hi: int, strand: str = "-", shift: int = 0):
         best = {}
         with open(p) as fh:
             fh.readline()
@@ -401,10 +369,11 @@ def cmd_plot(root: Path, out: Path) -> None:
                 c = ln.split()
                 if len(c) < 2: continue
                 k = c[0].split(":")
-                if len(k) < 4 or k[3].split("_")[-1] != "+": continue
+                if len(k) < 4 or k[3].split("_")[-1] != strand: continue
                 s, e, r = int(k[1]) + shift, int(k[2]) + shift, sum(int(x) for x in c[1:])
-                if lo <= s and e <= hi and r >= 5 and (s not in best or r > best[s][2]):
-                    best[s] = (s, e, r)
+                key = e if strand == "-" else s
+                if lo <= s and e <= hi and r >= 5 and (key not in best or r > best[key][2]):
+                    best[key] = (s, e, r)
         return sorted(best.values())
 
     def load_surf(p: Path, shift: int = 0):
@@ -459,38 +428,48 @@ def cmd_plot(root: Path, out: Path) -> None:
     ax.legend(handles=[Patch(facecolor=c, edgecolor=EDGE, lw=0.5, label=lbl) for _, c, lbl in series],
               loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=4, **LEG)
 
-    # Row 2 Col 1: Venn (SURF Pangenome vs 1001G SnpEff HIGH)
+    # Row 2 Col 1: Gain vs Loss proportion across 4 variant mechanisms (Direct, Cis, Indel, TE)
     ax = fig.add_subplot(gs[1, 0])
-    v = json.loads((pd / "venn_1001g_snpeff.json").read_text())["venn_core_donor_acceptor"]
-    ax.set(xlim=(-1.55, 1.40), ylim=(-1.08, 1.08), aspect="equal"); ax.axis("off")
-    ax.add_patch(Circle((-0.35, 0), 0.96, facecolor=ORANGE, alpha=0.42, edgecolor=EDGE, lw=0.9))
-    ax.add_patch(Circle((0.58, 0), 0.56, facecolor=SKY, alpha=0.42, edgecolor=EDGE, lw=0.9))
-    for tx, val, sz in ((-0.64, v["surf_only"], 8.0), (0.31, v["both"], 7.6), (0.87, v["snpeff_only"], 7.6)):
-        ax.text(tx, 0, f"{val:,}", ha="center", va="center", fontsize=sz, color="#111111")
+    mrows = {r["event"]: r for r in csv.DictReader(open(pd / "pangenome_mechanisms.tsv"), delimiter="\t")}
+    mkeys = [("direct", "Direct"), ("cis", "Cis"), ("indel", "Indel"), ("te", "TE")]
+    mx = np.arange(len(mkeys))
+    mg_pct, ml_pct = [], []
+    for k, _ in mkeys:
+        g, l = int(mrows["gain"][k]), int(mrows["loss"][k])
+        t = max(1, g + l)
+        mg_pct.append(100.0 * g / t); ml_pct.append(100.0 * l / t)
+    ax.bar(mx, mg_pct, width=0.58, color=ORANGE, edgecolor=EDGE, lw=0.45, zorder=2)
+    ax.bar(mx, ml_pct, width=0.58, bottom=mg_pct, color=NAVY, edgecolor=EDGE, lw=0.45, zorder=2)
+    ax.set_xticks(mx, [lbl for _, lbl in mkeys], fontsize=7.6)
+    ax.set_xlim(-0.55, len(mkeys) - 0.45)
+    ax.set(ylim=(0, 100), yticks=[0, 25, 50, 75, 100], ylabel="Proportion (%)")
+    ax.yaxis.label.set_size(8.0)
+    ax.grid(axis="y", color="#e6e6e6", ls="--", lw=0.6, zorder=0); ax.set_axisbelow(True); style(ax, 7.3)
     ax.legend(handles=[
-        Patch(facecolor=ORANGE, alpha=0.42, edgecolor=EDGE, lw=0.7, label="SURF"),
-        Patch(facecolor=SKY, alpha=0.42, edgecolor=EDGE, lw=0.7, label="SnpEff"),
-    ], loc="upper center", bbox_to_anchor=(0.5, 1.14), ncol=2, **LEG)
+        Patch(facecolor=ORANGE, edgecolor=EDGE, lw=0.5, label="Gain"),
+        Patch(facecolor=NAVY, edgecolor=EDGE, lw=0.5, label="Loss"),
+    ], loc="upper center", bbox_to_anchor=(0.5, 1.18), ncol=2, **LEG)
 
-    # Row 3 Col 1: FDM1 1001G natural variation (official CSV Admixture_Group names)
+    # Row 3 Col 1: Site Frequency Spectrum (shared ecotypes 1..69, full range up to 70)
     ax = fig.add_subplot(gs[2, 0])
-    nv = list(csv.DictReader(open(pd / "fdm1_natural_variation.tsv"), delimiter="\t"))
-    grps = [r["group"] for r in nv]
-    ag = [100.0 * int(r["alt_ag"]) / int(r["total"]) for r in nv]
-    tg = [100.0 * int(r["ref_tg"]) / int(r["total"]) for r in nv]
-    y = np.arange(len(grps))
-    ax.barh(y, ag, height=0.68, color=ORANGE, edgecolor=EDGE, lw=0.45, zorder=2)
-    ax.barh(y, tg, left=ag, height=0.68, color=NAVY, edgecolor=EDGE, lw=0.45, zorder=2)
-    ax.set_yticks(y, grps, fontsize=6.4); ax.invert_yaxis()
-    ax.set(xlim=(0, 100), xticks=[0, 25, 50, 75, 100], xlabel="1001G frequency (%)")
-    ax.xaxis.label.set_size(8.0)
-    ax.grid(axis="x", color="#e6e6e6", ls="--", lw=0.6, zorder=0); ax.set_axisbelow(True); style(ax, 7.2)
+    sfs_rows = list(csv.DictReader(open(pd / "pangenome_sfs.tsv"), delimiter="\t"))
+    ks = np.array([int(r["k"]) for r in sfs_rows])
+    sg = np.array([int(r["gain"]) for r in sfs_rows])
+    sl = np.array([int(r["loss"]) for r in sfs_rows])
+    ax.bar(ks, sg, width=0.82, color=ORANGE, edgecolor=EDGE, lw=0.25, zorder=2)
+    ax.bar(ks, sl, width=0.82, bottom=sg, color=NAVY, edgecolor=EDGE, lw=0.25, zorder=2)
+    ax.set_yscale("log")
+    ax.set_xlim(0.2, 69.8)
+    ax.set_xticks([1, 10, 20, 30, 40, 50, 60, 69])
+    ax.set_xlabel("Shared ecotypes", fontsize=8.0)
+    ax.set_ylabel("Splicing variants (log)", fontsize=8.0)
+    ax.grid(axis="y", color="#e6e6e6", ls="--", lw=0.6, zorder=0); ax.set_axisbelow(True); style(ax, 7.2)
     ax.legend(handles=[
-        Patch(facecolor=ORANGE, edgecolor=EDGE, lw=0.5, label="AG"),
-        Patch(facecolor=NAVY, edgecolor=EDGE, lw=0.5, label="TG"),
+        Patch(facecolor=ORANGE, edgecolor=EDGE, lw=0.5, label="Gain"),
+        Patch(facecolor=NAVY, edgecolor=EDGE, lw=0.5, label="Loss"),
     ], loc="upper center", bbox_to_anchor=(0.5, 1.16), ncol=2, **LEG)
 
-    # Row 2-3 Col 2-3: FDM1 (Col-0, Ler, Cvi-0) annotation + 3 RNA (black) + 3 SURF
+    # Row 2-3 Col 2-3: FDM1 (AT1G15910, + strand) Col-0, Ler, Cvi-0 annotation + 3 RNA (black) + 3 Surf
     s_ler, s_cvi = 5471939 - 5496151, 5471939 - 5513264
     col_ex = load_exons(pd / "loci/col0_fdm1.gff3")
     alt_ex = [p for s, e in col_ex for p in (((s, 5471939), (5472167, e)) if s < 5471939 < 5472166 < e else ((s, e),))]
@@ -517,9 +496,9 @@ def cmd_plot(root: Path, out: Path) -> None:
     ], loc="upper center", bbox_to_anchor=(0.5, 1.42), ncol=2, **LEG)
 
     rnas = [
-        ("Col-0", load_juncs(pd / "loci/col0_fdm1.lc2.tsv", 5468000, 5473000)),
-        ("Ler", load_juncs(pd / "loci/ler_fdm1.lc2.tsv", 5468000, 5473000, s_ler)),
-        ("Cvi-0", load_juncs(pd / "loci/cvi0_fdm1.lc2.tsv", 5468000, 5473000, s_cvi)),
+        ("Col-0", load_juncs(pd / "loci/col0_fdm1.lc2.tsv", 5468000, 5473000, "+")),
+        ("Ler", load_juncs(pd / "loci/ler_fdm1.lc2.tsv", 5468000, 5473000, "+", s_ler)),
+        ("Cvi-0", load_juncs(pd / "loci/cvi0_fdm1.lc2.tsv", 5468000, 5473000, "+", s_cvi)),
     ]
     for ax_r, (lbl, juncs) in zip(axes[1:4], rnas):
         mr = max((r for _, _, r in juncs), default=1)
@@ -560,9 +539,7 @@ if __name__ == "__main__":
     if cmd == "gtf": cmd_gtf(Path(sys.argv[2]), Path(sys.argv[3]))
     elif cmd == "pg_variants": cmd_pg_variants(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), Path(sys.argv[5]), Path(sys.argv[6]))
     elif cmd == "pr": cmd_pr(Path(sys.argv[2]))
-    elif cmd == "ids": cmd_overlap(Path(sys.argv[2]), Path(sys.argv[3]), True)
-    elif cmd == "overlap": cmd_overlap(Path(sys.argv[2]), Path(sys.argv[3]), False)
-    elif cmd == "natvar": cmd_natvar(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif cmd == "pg_stats": cmd_pg_stats(Path(sys.argv[2]))
     elif cmd == "plot": cmd_plot(Path(sys.argv[2]), Path(sys.argv[3]))
 PYEOF
 chmod +x "$ROOT/scripts/fig4.py"
@@ -585,7 +562,6 @@ set -euo pipefail
 ROOT="${ROOT}"
 PG_FA_DIR="${PG_FA_DIR}"
 PG_GFF_DIR="${PG_GFF_DIR}"
-LOCAL_1001G_VCF="${LOCAL_1001G_VCF}"
 BENCH_DIR="${BENCH_DIR}"
 cd "\$ROOT"
 export TMPDIR="\$ROOT/.tmp" UV_CACHE_DIR="\$ROOT/.tmp/uv_cache" RAYON_NUM_THREADS=${cpus} JAVA_HOME="\$ROOT/envs/dl"
@@ -598,7 +574,7 @@ HDR
 }
 
 # ---------------------------------------------------------------------------
-# Stage 1: Prep genomes, Liftoff GFF3/GTF, SURF model, 1001G CSV, and RNA-seq
+# Stage 1: Prep genomes, Liftoff GFF3/GTF, Surf model, and RNA-seq
 # ---------------------------------------------------------------------------
 write_pbs f4_01_prep.pbs f4_01_prep 32 48gb 12:00:00 <<'EOF'
 # Link Col-0 & Cvi-0 genomes/GFF3s
@@ -624,20 +600,6 @@ if [ ! -s "$MODEL" ]; then
   else
     "$SURF" --train "$ROOT/data/ref/Col-0.fasta" -g "$ROOT/data/ref/Col-0.liftoff.gff3" -o "$MODEL"
   fi
-fi
-
-# Official 1001G 1,135 accessions metadata CSV (download & normalize Title Case groups if missing)
-if [ ! -s "$ROOT/data/1001g/1001G_1135_Accessions_1135.csv" ]; then
-  curl -fL --retry 5 -o "$TMPDIR/1135.json" "https://1001genomes.org/json/1135_accessions_table.json"
-  "$PY" -c 'import csv,json,sys
-m={"asia":"Asia","relict":"Relict","south_sweden":"South Sweden","central_europe":"Central Europe","north_sweden":"North Sweden",
-   "admixed":"Admixed","spain":"Spain","western_europe":"Western Europe","italy_balkan_caucasus":"Italy Balkan Caucasus","germany":"Germany"}
-with open(sys.argv[2],"wt",encoding="utf-8",newline="\n") as f:
-  w=csv.writer(f); w.writerow(["ID","Name","Admixture_Group"])
-  for r in json.loads(open(sys.argv[1]).read()):
-    w.writerow([r["Accession_ID"],r["Accession_Name"],m.get(r["Admixture_Group"],r["Admixture_Group"])])' \
-    "$TMPDIR/1135.json" "$ROOT/data/1001g/1001G_1135_Accessions_1135.csv"
-  rm -f "$TMPDIR/1135.json"
 fi
 
 # LeafCutter2 GTFs & RNA-seq FASTQs (skipped if LeafCutter2 outputs already exist)
@@ -708,7 +670,7 @@ echo "DONE f4_03_pangenome"
 EOF
 
 # ---------------------------------------------------------------------------
-# Stage 4: PR curves, 1001G SnpEff overlap, FDM1 tracks & natural variation, plot
+# Stage 4: PR curves, pangenome mechanisms & SFS, FDM1 tracks, and plot
 # ---------------------------------------------------------------------------
 write_pbs f4_04_figure4.pbs f4_04_figure4 64 64gb 06:00:00 <<'EOF'
 # 1. Ler & Cvi-0 PR curves
@@ -718,17 +680,10 @@ for eco in Ler Cvi-0; do
 done
 [ -s "$ROOT/plots_data/pr_curves.json" ] || "$PY" "$ROOT/scripts/fig4.py" pr "$ROOT"
 
-# 2. 1001G SnpEff overlap & pangenome Gain/Loss table
-"$PY" "$ROOT/scripts/fig4.py" ids "$ROOT" "$PG_FA_DIR"
-if [ ! -s "$ROOT/data/1001g/1001g_splice_snpeff.vcf" ]; then
-  mkdir -p "$ROOT/data/1001g/snpeff_data"
-  bcftools view --threads 16 -S "$ROOT/data/1001g/matched_1001g_ids.txt" --force-samples -c 1 -G -O v "$LOCAL_1001G_VCF" \
-    | snpEff -Xmx16g -dataDir "$ROOT/data/1001g/snpeff_data" -noStats -no-downstream -no-upstream -no-intergenic Arabidopsis_thaliana \
-    | grep -E '^#CHROM|splice_(donor|acceptor|region)_variant' > "$ROOT/data/1001g/1001g_splice_snpeff.vcf"
-fi
-"$PY" "$ROOT/scripts/fig4.py" overlap "$ROOT" "$PG_FA_DIR"
+# 2. Pangenome 69-ecotype Gain/Loss, Mechanisms (Direct/Cis/Indel/TE), & SFS (1..69)
+"$PY" "$ROOT/scripts/fig4.py" pg_stats "$ROOT"
 
-# 3. FDM1 (AT1G15910) Col-0, Ler, Cvi-0 SURF + RNA-seq tracks & 1001G natural variation
+# 3. FDM1 (AT1G15910) Col-0, Ler, Cvi-0 Surf + RNA-seq tracks
 extract_locus() {
   local gid="$1" fa="$2" gff="$3" out_gff="$4" out_bed="$5"
   grep "$gid" "$gff" > "$out_gff"
@@ -748,12 +703,17 @@ zcat "$ROOT/leafcutter2/ler_const/ler_const.junction_counts.const.gz" | awk 'NR=
 zcat "$ROOT/leafcutter2/cvi_const/cvi_const.junction_counts.const.gz" | awk 'NR==1{print;next}{split($1,a,":");if(a[1]=="Chr1"&&a[2]+0>=5509000&&a[3]+0<=5514000)print}' > "$ROOT/plots_data/loci/cvi0_fdm1.lc2.tsv"
 
 if [ ! -s "$ROOT/plots_data/loci/col0_fdm1.lc2.tsv" ]; then
-  W="$TMPDIR/col0_fdm1_rna"; mkdir -p "$W"
+  W="$TMPDIR/col0_fdm1_rna"; COL_DIR="$ROOT/data/rnaseq/col0"; mkdir -p "$W" "$COL_DIR"
   samtools faidx "$ROOT/data/ref/Col-0.fasta" Chr1:5466500-5474500 | sed '1s/.*/>Chr1/' > "$W/f.fa"
   hisat2-build -p 16 "$W/f.fa" "$W/idx" >/dev/null 2>&1
-  prefetch --max-size 20G -O "$W" SRR9113088 >/dev/null 2>&1
-  fasterq-dump "$(find "$W/SRR9113088" -maxdepth 1 -name 'SRR9113088*.sra*' | head -n1)" --split-files -e 16 -t "$W" -O "$W" -f >/dev/null 2>&1
-  hisat2 -p 32 --dta --no-unal -x "$W/idx" -1 "$W/SRR9113088_1.fastq" -2 "$W/SRR9113088_2.fastq" 2>/dev/null | samtools sort -@ 8 -o "$W/c.bam" -
+  if [ ! -s "$COL_DIR/SRR9113088_1.fastq.gz" ]; then
+    prefetch --max-size 20G -O "$COL_DIR" SRR9113088 >/dev/null 2>&1
+    fasterq-dump "$(find "$COL_DIR/SRR9113088" -maxdepth 1 -name 'SRR9113088*.sra*' | head -n1)" --split-files -e 16 -t "$W" -O "$W" -f >/dev/null 2>&1
+    pigz -p 16 -c "$W/SRR9113088_1.fastq" > "$COL_DIR/SRR9113088_1.fastq.gz"
+    pigz -p 16 -c "$W/SRR9113088_2.fastq" > "$COL_DIR/SRR9113088_2.fastq.gz"
+    rm -rf "$COL_DIR/SRR9113088"
+  fi
+  hisat2 -p 32 --dta --no-unal -x "$W/idx" -1 "$COL_DIR/SRR9113088_1.fastq.gz" -2 "$COL_DIR/SRR9113088_2.fastq.gz" 2>/dev/null | samtools sort -@ 8 -o "$W/c.bam" -
   samtools index "$W/c.bam"
   "$PY" -c 'import sys,pysam;from collections import Counter;c=Counter()
 for r in pysam.AlignmentFile(sys.argv[1],"rb").fetch():
@@ -764,10 +724,6 @@ for r in pysam.AlignmentFile(sys.argv[1],"rb").fetch():
 open(sys.argv[2],"w").write("chrom SRR9113088\n"+"".join(f"Chr1:{s}:{e}:clu_col_+:PR {n}\n" for (s,e),n in sorted(c.items())))' "$W/c.bam" "$ROOT/plots_data/loci/col0_fdm1.lc2.tsv"
   rm -rf "$W"
 fi
-
-bcftools view "$LOCAL_1001G_VCF" 1:5468951-5468951 > "$TMPDIR/fdm1.vcf"
-"$PY" "$ROOT/scripts/fig4.py" natvar "$ROOT" "$TMPDIR/fdm1.vcf"
-rm -f "$TMPDIR/fdm1.vcf"
 
 # 4. Render Figure 4
 uv run --with matplotlib --with numpy python3 "$ROOT/scripts/fig4.py" plot "$ROOT" "$ROOT/plots_data/figure4.svg"
