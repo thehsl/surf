@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# ---------------------------------------------------------------------------
+# 0. Workspace setup & GNU time wrapper
+# ---------------------------------------------------------------------------
 ROOT="${ROOT:-/data1/HS/261227-surf-figure3-bench}"
 cd "$ROOT"
 
@@ -12,8 +15,9 @@ if [ ! -x "$ROOT/time" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Shared Python utilities & benchmark scripts
+# 1. Shared Python utilities & benchmark runners
 # ---------------------------------------------------------------------------
+# 1a. Common FASTA loader, one-hot encoder, dinucleotide coordinate helpers
 cat > "$ROOT/scripts/bench_common.py" <<"PYEOF"
 from __future__ import annotations
 
@@ -72,6 +76,7 @@ def write_meta(path: str, meta: dict[str, object]) -> None:
     print(json.dumps(meta, indent=2), flush=True)
 PYEOF
 
+# 1b. Split held-out chromosomes (Hs chr21, At chr5, Os chr12) & At rep GFF3
 cat > "$ROOT/scripts/split_genomes.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -198,6 +203,7 @@ if __name__ == "__main__":
     main()
 PYEOF
 
+# 1c. Intragenic (IG) Precision/Recall/F1 evaluator
 cat > "$ROOT/scripts/eval_ig.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -287,6 +293,7 @@ if __name__ == "__main__":
     raise SystemExit(main())
 PYEOF
 
+# 1d. Competitor runners (AlphaGenome v1/v2, OpenSpliceAI, SMsplice, SpliceAI 1/2)
 cat > "$ROOT/scripts/bench_alphagenome_wg.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -381,6 +388,7 @@ if __name__ == "__main__":
     main()
 PYEOF
 
+# OpenSpliceAI whole-genome runner (At chr5, Os chr12)
 cat > "$ROOT/scripts/bench_openspliceai_wg.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -526,6 +534,7 @@ if __name__ == "__main__":
     main()
 PYEOF
 
+# SMsplice whole-genome runner (Hs chr21, At chr5, Os chr12)
 cat > "$ROOT/scripts/bench_smsplice_wg.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -691,6 +700,7 @@ if __name__ == "__main__":
     main()
 PYEOF
 
+# SpliceAI v1 whole-genome runner (Hs chr21)
 cat > "$ROOT/scripts/bench_spliceai1_wg.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -775,6 +785,7 @@ if __name__ == "__main__":
     main()
 PYEOF
 
+# SpliceAI v2 (PyTorch multispecies) whole-genome runner (Hs chr21)
 cat > "$ROOT/scripts/bench_spliceai2_wg.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -849,6 +860,7 @@ if __name__ == "__main__":
     main()
 PYEOF
 
+# 1e. Aggregate WG/IG benchmark metrics & 5-species training wall times to CSV
 cat > "$ROOT/scripts/summarize_bench.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -935,6 +947,7 @@ if __name__ == "__main__":
 PYEOF
 
 # Shared PBS runtime helper (eliminates boilerplate across all PBS scripts)
+# 1f. Shared PBS environment & SURF train/eval shell helpers
 cat > "$ROOT/scripts/pbs_env.sh" <<PBSEOF
 export PATH="/home/hyunsu.lim/.local/bin:\$PATH"
 export ROOT="${ROOT}"
@@ -969,14 +982,14 @@ PBSEOF
 chmod +x "$ROOT/scripts/"*.py
 
 # ---------------------------------------------------------------------------
-# Build SURF & split genomes
+# 2. Build SURF binary & split held-out benchmark genomes
 # ---------------------------------------------------------------------------
 export PATH="/home/hyunsu.lim/.cargo/bin:$PATH"
 cargo build --release --manifest-path "$ROOT/surf/Cargo.toml"
 ROOT="$ROOT" /data1/HS/micromamba/envs/edta/bin/python "$ROOT/scripts/split_genomes.py"
 
 # ---------------------------------------------------------------------------
-# Generate PBS scripts via a single helper
+# 3. Generate PBS job scripts via write_pbs helper
 # ---------------------------------------------------------------------------
 write_pbs() {
   local file="$1" name="$2" ncpus="$3" mem="$4" wall="$5"
@@ -998,6 +1011,7 @@ HDR
   } > "$ROOT/pbs/$file"
 }
 
+# Stage 1 (Human chr21): SURF self/held-out/all & competitors (AlphaGenome, SMsplice, SpliceAI 1/2)
 write_pbs 01a_hs_surf_21_no21.pbs f3_01a_hs1 80 48gb 72:00:00 <<'EOF'
 RES="$ROOT/results/human"; mkdir -p "$RES"
 C21_FA="$SPL/human_chr21.fasta"; C21_GFF="$SPL/human_chr21.gff3"
@@ -1043,6 +1057,7 @@ eval_both "$RES" "$C21_GFF" "$C21_FA" spliceai2 "$RES/spliceai2.bed"
 echo "DONE 01c_hs_competitors"
 EOF
 
+# Stage 2 (Arabidopsis chr5): SURF self/held-out/all & competitors (SMsplice, OpenSpliceAI)
 write_pbs 02a_at_surf.pbs f3_02a_atsurf 64 48gb 12:00:00 <<'EOF'
 RES="$ROOT/results/arabidopsis"; mkdir -p "$RES"
 C5_FA="$SPL/arabidopsis_chr5.fasta"; C5_GFF="$SPL/arabidopsis_chr5.gff3"
@@ -1068,6 +1083,7 @@ eval_both "$RES" "$C5_GFF" "$C5_FA" openspliceai "$RES/openspliceai.bed"
 echo "DONE 02b_at_competitors"
 EOF
 
+# Stage 3 (Rice chr12): SURF self/held-out/all, competitors, & At->Os zero-shot
 write_pbs 03a_os_surf_12_no12.pbs f3_03a_os1 64 48gb 12:00:00 <<'EOF'
 RES="$ROOT/results/rice"; mkdir -p "$RES"
 C12_FA="$SPL/rice_chr12.fasta"; C12_GFF="$SPL/rice_chr12.gff3"
@@ -1107,6 +1123,7 @@ eval_both "$RES" "$C12_GFF" "$C12_FA" surf_at_zeroshot "$RES/surf_at_zeroshot.be
 echo "DONE 03d_os_surf_at_zs"
 EOF
 
+# Stage 4 (Figure 3e loci): Train At representative-isoform model & extract SVP/FLC/FLM/CCA1 beds
 write_pbs 04_at_rep_svp.pbs f3_04_svp 64 48gb 06:00:00 <<'EOF'
 RES="$ROOT/results/svp"; mkdir -p "$RES"
 AT_FA="$ROOT/data/arabidopsis.col-cc.fasta.gz"
@@ -1119,6 +1136,7 @@ awk '$1=="OZ408684.1" && $6=="+" && $2>=27326900 && $2<=27330500' "$RES/surf_at_
 echo "DONE 04_at_rep_svp"
 EOF
 
+# Stage 5 (Figure 3d training time): Full-genome SURF training on C. elegans & D. melanogaster
 for spec in "06a_ce_all.pbs f3_06a_ceall celegans" "06b_dm_all.pbs f3_06b_dmall fly"; do
   read -r pbs_file job_name sp <<< "$spec"
   write_pbs "$pbs_file" "$job_name" 64 32gb 04:00:00 <<EOF
@@ -1133,6 +1151,7 @@ echo "DONE ${pbs_file%.pbs}"
 EOF
 done
 
+# Stage 6 (Summary): Aggregate all benchmark metrics & training times into CSV
 write_pbs 05_summarize.pbs f3_05_summary 1 4gb 00:30:00 <<'EOF'
 ROOT="$ROOT" "$PY_EVAL" "$ROOT/scripts/summarize_bench.py"
 EOF
@@ -1140,7 +1159,7 @@ EOF
 chmod +x "$ROOT/pbs/"*.pbs
 
 # ---------------------------------------------------------------------------
-# Submit PBS jobs
+# 4. Submit PBS DAG: all species jobs -> 03d (afterok:02a) -> 05_summarize
 # ---------------------------------------------------------------------------
 cd "$ROOT"
 JIDS=()
