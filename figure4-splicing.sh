@@ -20,7 +20,7 @@ if [ ! -x "$ENV_DIR/bin/leafcutter2" ] || [ ! -x "$ENV_DIR/bin/regtools" ] || [ 
   micromamba create -y -p "$ENV_DIR" -c conda-forge -c bioconda \
     python=3.11 regtools liftoff minimap2 samtools bedtools gffread hisat2 \
     pysam numpy scipy biopython pip git
-  "$ENV_DIR/bin/pip" install --no-cache-dir "git+https://github.com/leafcutter2/leafcutter2.git"
+  "$ENV_DIR/bin/pip" install --no-cache-dir "setuptools<81" "git+https://github.com/leafcutter2/leafcutter2.git"
 fi
 
 DL_DIR="$ROOT/envs/dl"
@@ -86,8 +86,8 @@ def cmd_gtf(gff_in: Path, gtf_out: Path) -> None:
             elif ft in ("exon", "CDS"):
                 for p in a.get("Parent", "").split(","):
                     p = p.strip()
-                    if p.startswith("gene-"): continue
-                    gid, tid = tx_gene.get(p, (clean_id(p).split(".")[0], clean_id(p)))
+                    if p not in tx_gene: continue
+                    gid, tid = tx_gene[p]
                     attr = f'gene_id "{gid}"; gene_name "{gid}"; transcript_id "{tid}"; transcript_name "{tid}"; transcript_type "protein_coding";'
                     fout.write("\t".join([c[0], "Liftoff", ft, c[3], c[4], ".", c[6], c[7], attr]) + "\n")
 
@@ -666,7 +666,7 @@ for run in ${runs}; do
   printf "%s\t%s\n" "\$JUNC" "\$run" >> "\$ROOT/align/${tag}/juncfiles.txt"
 done
 leafcutter2 -j "\$ROOT/align/${tag}/juncfiles.txt" -r "\$ROOT/leafcutter2/${tag}_const" -o "${tag}_const" \
-  -G "${fa}" -A "${gtf}" -l 20000 -C -gn gene_name -tn transcript_name -t transcript_type
+  -G "${fa}" -A "${gtf}" -l 20000 -C -gn gene_id -tn transcript_id -t transcript_type
 echo "DONE f4_02_${tag}"
 EOF
 done
