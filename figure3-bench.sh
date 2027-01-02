@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ---------------------------------------------------------------------------
-# 0. Workspace setup & GNU time wrapper
-# ---------------------------------------------------------------------------
 ROOT="${ROOT:-/data1/HS/261227-surf-figure3-bench}"
 cd "$ROOT"
 
@@ -14,10 +11,6 @@ if [ ! -x "$ROOT/time" ]; then
   chmod +x "$ROOT/time"
 fi
 
-# ---------------------------------------------------------------------------
-# 1. Shared Python utilities & benchmark runners
-# ---------------------------------------------------------------------------
-# 1a. Common FASTA loader, one-hot encoder, dinucleotide coordinate helpers
 cat > "$ROOT/scripts/bench_common.py" <<"PYEOF"
 from __future__ import annotations
 
@@ -31,10 +24,8 @@ for _ch, _idx in (("A", 0), ("C", 1), ("G", 2), ("T", 3)):
     BASE_MAP[ord(_ch), _idx] = 1.0
     BASE_MAP[ord(_ch.lower()), _idx] = 1.0
 
-
 def revcomp(seq: str) -> str:
     return seq.translate(_RC)[::-1]
-
 
 def load_fasta(path: str) -> dict[str, str]:
     opener = gzip.open if path.endswith(".gz") else open
@@ -57,18 +48,11 @@ def load_fasta(path: str) -> dict[str, str]:
         seqs[cur] = "".join(chunks).upper()
     return seqs
 
-
 def dinuc_coords(p0: int, clen: int, strand: str, kind: str, offset: int) -> tuple[int, int]:
-    """Return 0-based half-open [bs, be) dinucleotide coords.
-
-    offset=1: exon-boundary index (SpliceAI 1, OpenSpliceAI)
-    offset=0: intron-boundary index (SpliceAI 2, SMsplice)
-    """
     if strand == "+":
         return (p0 + offset, p0 + offset + 2) if kind == "donor" else (p0 - 1 - offset, p0 + 1 - offset)
     g0 = clen - 1 - p0
     return (g0 - 1 - offset, g0 + 1 - offset) if kind == "donor" else (g0 + offset, g0 + offset + 2)
-
 
 def write_meta(path: str, meta: dict[str, object]) -> None:
     with open(path, "wt", encoding="utf-8") as mf:
@@ -76,7 +60,6 @@ def write_meta(path: str, meta: dict[str, object]) -> None:
     print(json.dumps(meta, indent=2), flush=True)
 PYEOF
 
-# 1b. Split held-out chromosomes (Hs chr21, At chr5, Os chr12) & At rep GFF3
 cat > "$ROOT/scripts/split_genomes.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -94,7 +77,6 @@ TX_TYPES = {
     "snRNA", "rRNA", "primary_transcript", "transcript",
 }
 
-
 def split_fasta(src: Path, target: str, out_in: Path, out_out: Path) -> None:
     with (
         gzip.open(src, "rt", encoding="utf-8") as fin,
@@ -107,7 +89,6 @@ def split_fasta(src: Path, target: str, out_in: Path, out_out: Path) -> None:
                 sink = f_in if line[1:].strip().split()[0] == target else f_out
             if sink is not None:
                 sink.write(line)
-
 
 def split_gff3(src: Path, target: str, out_in: Path, out_out: Path) -> None:
     with (
@@ -123,10 +104,8 @@ def split_gff3(src: Path, target: str, out_in: Path, out_out: Path) -> None:
             if line and not line.startswith("#"):
                 (f_in if line.split("\t", 1)[0] == target else f_out).write(line)
 
-
 def parse_attrs(raw: str) -> dict[str, str]:
     return dict(item.split("=", 1) for item in raw.split(";") if "=" in item)
-
 
 def write_representative_gff3(src: Path, out_path: Path) -> None:
     gene_tx: dict[str, list[str]] = defaultdict(list)
@@ -185,7 +164,6 @@ def write_representative_gff3(src: Path, out_path: Path) -> None:
             ):
                 fout.write(line)
 
-
 def main() -> None:
     SPLITS.mkdir(parents=True, exist_ok=True)
     specs = (
@@ -198,12 +176,10 @@ def main() -> None:
         split_gff3(DATA / f"{stem}.gff3.gz", chrom, SPLITS / f"{in_stem}.gff3", SPLITS / f"{out_stem}.gff3")
     write_representative_gff3(DATA / "arabidopsis.col-cc.gff3.gz", SPLITS / "arabidopsis_rep.gff3")
 
-
 if __name__ == "__main__":
     main()
 PYEOF
 
-# 1c. Intragenic (IG) Precision/Recall/F1 evaluator
 cat > "$ROOT/scripts/eval_ig.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -219,7 +195,6 @@ from pathlib import Path
 ROOT = Path(os.environ.get("ROOT", "/data1/HS/261227-surf-figure3-bench"))
 sys.path.insert(0, str(ROOT / "surf/scripts"))
 import accuracy
-
 
 def load_gene_spans(gff: str | Path) -> dict[tuple[str, str], tuple[list[int], list[int]]]:
     raw: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
@@ -241,7 +216,6 @@ def load_gene_spans(gff: str | Path) -> dict[tuple[str, str], tuple[list[int], l
         for merged in (accuracy.merge_spans(spans),)
     }
 
-
 def in_gene(spans: dict[tuple[str, str], tuple[list[int], list[int]]], site: accuracy.SiteKey) -> bool:
     seqid, strand, _, s, e = site
     entry = spans.get((seqid, strand))
@@ -250,7 +224,6 @@ def in_gene(spans: dict[tuple[str, str], tuple[list[int], list[int]]], site: acc
     starts, ends = entry
     i = bisect.bisect_right(starts, s) - 1
     return i >= 0 and e <= ends[i]
-
 
 def main() -> int:
     p = argparse.ArgumentParser()
@@ -288,12 +261,10 @@ def main() -> int:
     )
     return 0
 
-
 if __name__ == "__main__":
     raise SystemExit(main())
 PYEOF
 
-# 1d. Competitor runners (AlphaGenome v1/v2, OpenSpliceAI, SMsplice, SpliceAI 1/2)
 cat > "$ROOT/scripts/bench_alphagenome_wg.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -312,7 +283,6 @@ from bench_common import load_fasta, write_meta
 WIN = 1048576
 FLANK = 131072
 CORE = WIN - 2 * FLANK
-
 
 def main() -> None:
     ap = argparse.ArgumentParser()
@@ -383,12 +353,10 @@ def main() -> None:
         "threshold": args.threshold,
     })
 
-
 if __name__ == "__main__":
     main()
 PYEOF
 
-# OpenSpliceAI whole-genome runner (At chr5, Os chr12)
 cat > "$ROOT/scripts/bench_openspliceai_wg.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -411,7 +379,6 @@ CONTEXT, HALF_CTX, CHUNK = 10000, 5000, 5000
 W_10K = np.asarray([11] * 8 + [21] * 4 + [41] * 4)
 AR_10K = np.asarray([1] * 4 + [4] * 4 + [10] * 4 + [25] * 4)
 
-
 class ResidualUnit(nn.Module):
     def __init__(self, l: int, w: int, ar: int):
         super().__init__()
@@ -427,7 +394,6 @@ class ResidualUnit(nn.Module):
         out = self.conv2(self.relu2(self.batchnorm2(out)))
         return x + out, y
 
-
 class Skip(nn.Module):
     def __init__(self, l: int):
         super().__init__()
@@ -436,7 +402,6 @@ class Skip(nn.Module):
     def forward(self, x, y):
         return x, self.conv(x) + y
 
-
 class Cropping1D(nn.Module):
     def __init__(self, cropping: tuple[int, int]):
         super().__init__()
@@ -444,7 +409,6 @@ class Cropping1D(nn.Module):
 
     def forward(self, x):
         return x[:, :, self.cropping[0] : -self.cropping[1]] if self.cropping[1] > 0 else x[:, :, self.cropping[0] :]
-
 
 class SpliceAI(nn.Module):
     def __init__(self, l: int, w, ar):
@@ -466,7 +430,6 @@ class SpliceAI(nn.Module):
         for m in self.residual_units:
             x, skip = m(x, skip)
         return F.softmax(self.final_conv(self.crop(skip)), dim=1)
-
 
 def main() -> None:
     ap = argparse.ArgumentParser()
@@ -529,12 +492,10 @@ def main() -> None:
         "hits": hits,
     })
 
-
 if __name__ == "__main__":
     main()
 PYEOF
 
-# SMsplice whole-genome runner (Hs chr21, At chr5, Os chr12)
 cat > "$ROOT/scripts/bench_smsplice_wg.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -555,7 +516,6 @@ from bench_common import dinuc_coords, load_fasta, revcomp, write_meta
 
 _G: dict[str, object] = {}
 
-
 def _init_worker(organism: str) -> None:
     pdir = os.path.join(ROOT, "models/SMsplice/organism_parameters", organism)
     mdir = os.path.join(ROOT, "models/SMsplice/maxEnt_models", organism) + "/"
@@ -569,7 +529,6 @@ def _init_worker(organism: str) -> None:
         sre_exon=np.load(os.path.join(pdir, "sreScores_exon.npy")),
         sre_intron=np.load(os.path.join(pdir, "sreScores_intron.npy")),
     )
-
 
 def _viterbi_single_vec(seq: str) -> tuple[np.ndarray, np.ndarray]:
     L = len(seq)
@@ -638,7 +597,6 @@ def _viterbi_single_vec(seq: str) -> tuple[np.ndarray, np.ndarray]:
         cur -= d5 + 1
     return np.asarray(donors, dtype=np.int32), np.asarray(acceptors, dtype=np.int32)
 
-
 def _run_chunk(task: tuple[str, str, int, int, int, int, str]) -> list[str]:
     seqid, strand, clen, core_s, core_e, flank_l, seg = task
     donors, acceptors = _viterbi_single_vec(seg)
@@ -652,7 +610,6 @@ def _run_chunk(task: tuple[str, str, int, int, int, int, str]) -> list[str]:
                 if 0 <= bs and be <= clen:
                     out.append(f"{seqid}\t{bs}\t{be}\t{kind}\t1.000000\t{strand}\n")
     return out
-
 
 def main() -> None:
     ap = argparse.ArgumentParser()
@@ -695,12 +652,10 @@ def main() -> None:
         "hits": hits,
     })
 
-
 if __name__ == "__main__":
     main()
 PYEOF
 
-# SpliceAI v1 whole-genome runner (Hs chr21)
 cat > "$ROOT/scripts/bench_spliceai1_wg.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -718,7 +673,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bench_common import dinuc_coords, load_fasta, revcomp, write_meta
 
 CONTEXT, HALF_CTX, CHUNK = 10000, 5000, 5000
-
 
 def main() -> None:
     ap = argparse.ArgumentParser()
@@ -780,12 +734,10 @@ def main() -> None:
         "hits": hits,
     })
 
-
 if __name__ == "__main__":
     main()
 PYEOF
 
-# SpliceAI v2 (PyTorch multispecies) whole-genome runner (Hs chr21)
 cat > "$ROOT/scripts/bench_spliceai2_wg.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -802,14 +754,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bench_common import BASE_MAP, dinuc_coords, load_fasta, revcomp, write_meta
 from spliceai2.model import SpliceAI2
 
-
 def encode_seq(seq: str) -> np.ndarray:
     arr = np.frombuffer(seq.encode("ascii"), dtype=np.uint8)
     x = np.zeros((14, len(arr)), dtype=np.float32)
     x[:4, :] = BASE_MAP[arr].T
     x[4, :] = 1.0
     return x
-
 
 def main() -> None:
     ap = argparse.ArgumentParser()
@@ -855,12 +805,10 @@ def main() -> None:
         "crop": crop,
     })
 
-
 if __name__ == "__main__":
     main()
 PYEOF
 
-# 1e. Aggregate WG/IG benchmark metrics & 5-species training wall times to CSV
 cat > "$ROOT/scripts/summarize_bench.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -891,7 +839,6 @@ TRAINING_TARGETS = (
 HEADER = ("task", "model", "mode", "f1", "precision", "recall", "pr_auc", "donor_f1", "acceptor_f1", "cores", "wall_time", "cpu_sec", "max_rss_mb")
 TRAIN_HEADER = ("species", "cores", "wall_time", "cpu_sec", "max_rss_mb")
 
-
 def parse_gnu_time(path: pathlib.Path) -> tuple[str, str, str]:
     if not path.exists() or path.stat().st_size == 0:
         return ("NaN", "NaN", "NaN")
@@ -905,10 +852,8 @@ def parse_gnu_time(path: pathlib.Path) -> tuple[str, str, str]:
     rss = f"{int(m_rss.group(1)) / 1024.0:.1f}" if m_rss else "NaN"
     return (wall, cpu, rss)
 
-
 def fmt(val: float | None) -> str:
     return "NaN" if val is None else f"{val:.4f}"
-
 
 def main() -> None:
     rows: list[tuple[str, ...]] = [HEADER]
@@ -941,13 +886,10 @@ def main() -> None:
         csv.writer(h).writerows(train_rows)
     print(train_csv.read_text(encoding="utf-8"))
 
-
 if __name__ == "__main__":
     main()
 PYEOF
 
-# Shared PBS runtime helper (eliminates boilerplate across all PBS scripts)
-# 1f. Shared PBS environment & SURF train/eval shell helpers
 cat > "$ROOT/scripts/pbs_env.sh" <<PBSEOF
 export PATH="/home/hyunsu.lim/.local/bin:\$PATH"
 export ROOT="${ROOT}"
@@ -981,16 +923,10 @@ PBSEOF
 
 chmod +x "$ROOT/scripts/"*.py
 
-# ---------------------------------------------------------------------------
-# 2. Build SURF binary & split held-out benchmark genomes
-# ---------------------------------------------------------------------------
 export PATH="/home/hyunsu.lim/.cargo/bin:$PATH"
 cargo build --release --manifest-path "$ROOT/surf/Cargo.toml"
 ROOT="$ROOT" /data1/HS/micromamba/envs/edta/bin/python "$ROOT/scripts/split_genomes.py"
 
-# ---------------------------------------------------------------------------
-# 3. Generate PBS job scripts via write_pbs helper
-# ---------------------------------------------------------------------------
 write_pbs() {
   local file="$1" name="$2" ncpus="$3" mem="$4" wall="$5"
   {
@@ -1011,7 +947,6 @@ HDR
   } > "$ROOT/pbs/$file"
 }
 
-# Stage 1 (Human chr21): SURF self/held-out/all & competitors (AlphaGenome, SMsplice, SpliceAI 1/2)
 write_pbs 01a_hs_surf_21_no21.pbs f3_01a_hs1 80 48gb 72:00:00 <<'EOF'
 RES="$ROOT/results/human"; mkdir -p "$RES"
 C21_FA="$SPL/human_chr21.fasta"; C21_GFF="$SPL/human_chr21.gff3"
@@ -1057,7 +992,6 @@ eval_both "$RES" "$C21_GFF" "$C21_FA" spliceai2 "$RES/spliceai2.bed"
 echo "DONE 01c_hs_competitors"
 EOF
 
-# Stage 2 (Arabidopsis chr5): SURF self/held-out/all & competitors (SMsplice, OpenSpliceAI)
 write_pbs 02a_at_surf.pbs f3_02a_atsurf 64 48gb 12:00:00 <<'EOF'
 RES="$ROOT/results/arabidopsis"; mkdir -p "$RES"
 C5_FA="$SPL/arabidopsis_chr5.fasta"; C5_GFF="$SPL/arabidopsis_chr5.gff3"
@@ -1083,7 +1017,6 @@ eval_both "$RES" "$C5_GFF" "$C5_FA" openspliceai "$RES/openspliceai.bed"
 echo "DONE 02b_at_competitors"
 EOF
 
-# Stage 3 (Rice chr12): SURF self/held-out/all, competitors, & At->Os zero-shot
 write_pbs 03a_os_surf_12_no12.pbs f3_03a_os1 64 48gb 12:00:00 <<'EOF'
 RES="$ROOT/results/rice"; mkdir -p "$RES"
 C12_FA="$SPL/rice_chr12.fasta"; C12_GFF="$SPL/rice_chr12.gff3"
@@ -1123,7 +1056,6 @@ eval_both "$RES" "$C12_GFF" "$C12_FA" surf_at_zeroshot "$RES/surf_at_zeroshot.be
 echo "DONE 03d_os_surf_at_zs"
 EOF
 
-# Stage 4 (Figure 3e loci): Train At representative-isoform model & extract SVP/FLC/FLM/CCA1 beds
 write_pbs 04_at_rep_svp.pbs f3_04_svp 64 48gb 06:00:00 <<'EOF'
 RES="$ROOT/results/svp"; mkdir -p "$RES"
 AT_FA="$ROOT/data/arabidopsis.col-cc.fasta.gz"
@@ -1136,7 +1068,6 @@ awk '$1=="OZ408684.1" && $6=="+" && $2>=27326900 && $2<=27330500' "$RES/surf_at_
 echo "DONE 04_at_rep_svp"
 EOF
 
-# Stage 5 (Figure 3d training time): Full-genome SURF training on C. elegans & D. melanogaster
 for spec in "06a_ce_all.pbs f3_06a_ceall celegans" "06b_dm_all.pbs f3_06b_dmall fly"; do
   read -r pbs_file job_name sp <<< "$spec"
   write_pbs "$pbs_file" "$job_name" 64 32gb 04:00:00 <<EOF
@@ -1151,16 +1082,12 @@ echo "DONE ${pbs_file%.pbs}"
 EOF
 done
 
-# Stage 6 (Summary): Aggregate all benchmark metrics & training times into CSV
 write_pbs 05_summarize.pbs f3_05_summary 1 4gb 00:30:00 <<'EOF'
 ROOT="$ROOT" "$PY_EVAL" "$ROOT/scripts/summarize_bench.py"
 EOF
 
 chmod +x "$ROOT/pbs/"*.pbs
 
-# ---------------------------------------------------------------------------
-# 4. Submit PBS DAG: all species jobs -> 03d (afterok:02a) -> 05_summarize
-# ---------------------------------------------------------------------------
 cd "$ROOT"
 JIDS=()
 jid_02a=$(qsub pbs/02a_at_surf.pbs)

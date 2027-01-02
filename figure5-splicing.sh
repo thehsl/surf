@@ -10,9 +10,6 @@ cd "$ROOT"
 mkdir -p "$ROOT"/{data/{ref,ler,cvi,rnaseq/{col0,ler,cvi}},envs,logs,pbs,scripts,models,surf_pred/{pangenome,ecotypes},align/{col0,ler,cvi},leafcutter2/{col0_const,ler_const,cvi_const},pangenome_profile/per_acc,plots_data/loci,.tmp}
 export PATH="/home/hyunsu.lim/.cargo/bin:/home/hyunsu.lim/.local/bin:/opt/bioapps/bin:$PATH"
 
-# ---------------------------------------------------------------------------
-# 0. Build Surf & create conda environments (idempotent)
-# ---------------------------------------------------------------------------
 [ -x "$ROOT/surf/target/release/surf" ] || cargo build --release --manifest-path "$ROOT/surf/Cargo.toml"
 
 ENV_DIR="$ROOT/envs/fig4"
@@ -28,9 +25,6 @@ if [ ! -x "$DL_DIR/bin/pigz" ] || [ ! -x "$DL_DIR/bin/prefetch" ]; then
   micromamba create -y -p "$DL_DIR" -c conda-forge -c bioconda pigz sra-tools
 fi
 
-# ---------------------------------------------------------------------------
-# 1. Consolidated Python driver: gtf | pg_variants | pr | pg_stats | plot
-# ---------------------------------------------------------------------------
 cat > "$ROOT/scripts/fig4.py" <<"PYEOF"
 #!/usr/bin/env python3
 from __future__ import annotations
@@ -51,7 +45,6 @@ ot = lambda p: gzip.open(p, "rt", encoding="utf-8") if str(p).endswith(".gz") el
 parse_attrs = lambda raw: {k.strip(): v.strip() for it in raw.split(";") if "=" in it for k, v in [it.split("=", 1)]}
 clean_id = lambda s: s.strip().removesuffix(".Araport11.447").removeprefix("gene-").removeprefix("TAIR12_TAIR12_")
 
-
 def load_fa(path: Path) -> dict[str, str]:
     seqs, cur, buf = {}, None, []
     with ot(path) as fh:
@@ -65,8 +58,6 @@ def load_fa(path: Path) -> dict[str, str]:
     if cur: seqs[cur] = "".join(buf).upper()
     return seqs
 
-
-# --- Subcommand: gtf (Liftoff GFF3 -> LeafCutter2 GTF) ---
 def cmd_gtf(gff_in: Path, gtf_out: Path) -> None:
     tx_gene: dict[str, str] = {}
     with ot(gff_in) as fin, open(gtf_out, "wt", encoding="utf-8", newline="\n") as fout:
@@ -91,8 +82,6 @@ def cmd_gtf(gff_in: Path, gtf_out: Path) -> None:
                     attr = f'gene_id "{gid}"; gene_name "{gid}"; transcript_id "{tid}"; transcript_name "{tid}"; transcript_type "protein_coding";'
                     fout.write("\t".join([c[0], "Liftoff", ft, c[3], c[4], ".", c[6], c[7], attr]) + "\n")
 
-
-# --- Subcommand: pg_variants (call Col-0 vs ecotype SURF gain/loss per gene) ---
 def _load_genes(gff: Path) -> dict[str, tuple[str, int, int, str]]:
     out = {}
     with ot(gff) as fh:
@@ -107,7 +96,6 @@ def _load_genes(gff: Path) -> dict[str, tuple[str, int, int, str]]:
             if AT_RE.fullmatch(gid): out[gid] = (c[0], int(c[3]), int(c[4]), c[6])
     return out
 
-
 def _load_bed_by_chrom(bed: Path) -> dict[tuple[str, str, str], tuple[list[int], list[float]]]:
     tmp: dict[tuple[str, str, str], dict[int, float]] = defaultdict(dict)
     with ot(bed) as fh:
@@ -119,7 +107,6 @@ def _load_bed_by_chrom(bed: Path) -> dict[tuple[str, str, str], tuple[list[int],
                 if sc > tmp[k].get(p, -1.0): tmp[k][p] = sc
     return {k: (sorted(d), [d[p] for p in sorted(d)]) for k, d in tmp.items()}
 
-
 def _query_bed(idx, ch, st, kd, lo, hi):
     e = idx.get((ch, st, kd))
     if not e: return {}
@@ -127,7 +114,6 @@ def _query_bed(idx, ch, st, kd, lo, hi):
     i = bisect.bisect_left(ps, lo)
     j = bisect.bisect_right(ps, hi)
     return {ps[k]: scs[k] for k in range(i, j)}
-
 
 def _align_map(ref_seq: str, qry_seq: str) -> tuple[dict[int, int], dict[int, int]]:
     with tempfile.NamedTemporaryFile("w", suffix=".fa") as rf, tempfile.NamedTemporaryFile("w", suffix=".fa") as qf:
@@ -153,15 +139,12 @@ def _align_map(ref_seq: str, qry_seq: str) -> tuple[dict[int, int], dict[int, in
         elif op == "I": qpos += n
     return r2q, q2r
 
-
-HALO = 340  # Surf CNN receptive-field half-width: 4 * (1 + 4 + 16 + 64) in surf/src/nn.rs
-
+HALO = 340
 
 def _dinuc(fa: dict[str, str], ch: str, pos: int, st: str) -> str:
     if pos < 0 or ch not in fa or pos + 2 > len(fa[ch]): return "--"
     d = fa[ch][pos:pos + 2]
     return d.translate(RC)[::-1] if st == "-" else d
-
 
 def cmd_pg_variants(root: Path, acc: str, acc_fa: Path, acc_gff: Path, acc_bed: Path) -> None:
     out_tsv = root / f"pangenome_profile/per_acc/{acc}.variants.tsv"
@@ -204,8 +187,6 @@ def cmd_pg_variants(root: Path, acc: str, acc_fa: Path, acc_gff: Path, acc_bed: 
         fh.write("accession\tgene_id\tevent\tkind\tacc_chrom\tacc_pos\tacc_strand\tacc_score\tcol_chrom\tcol_pos\tcol_strand\tcol_score\tacc_dinuc\tcol_dinuc\tmechanism\n")
         for r in rows: fh.write("\t".join(map(str, r)) + "\n")
 
-
-# --- Subcommand: pr (Ler & Cvi-0 expressed-gene Precision-Recall) ---
 def cmd_pr(root: Path) -> None:
     def eval_eco(bed: Path, gff: Path, jclass: Path, jcounts: Path) -> dict:
         jgene = {}
@@ -296,8 +277,6 @@ def cmd_pr(root: Path) -> None:
     }
     (root / "plots_data/pr_curves.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
 
-
-# --- Subcommand: pg_stats (69-ecotype Gain/Loss, Mechanisms Sub/InDel/cis, & SFS 1..69) ---
 def cmd_pg_stats(root: Path) -> None:
     rows, mech = [], defaultdict(Counter)
     site_accs: dict[tuple, set[str]] = defaultdict(set)
@@ -342,8 +321,6 @@ def cmd_pg_stats(root: Path) -> None:
             g, l = sfs["gain"][k], sfs["loss"][k]
             fh.write(f"{k}\t{g}\t{l}\t{g + l}\n")
 
-
-# --- Subcommand: plot (Render Figure 4: 3x3 layout, Figure 3 + figures/ legend style) ---
 def cmd_plot(root: Path, out: Path) -> None:
     import matplotlib
     matplotlib.use("Agg")
@@ -394,7 +371,6 @@ def cmd_plot(root: Path, out: Path) -> None:
     fig = plt.figure(figsize=(11.8, 8.8))
     gs = GridSpec(3, 3, figure=fig, height_ratios=[1.05, 0.95, 1.05], width_ratios=[1.05, 1.0, 1.0], wspace=0.34, hspace=0.76)
 
-    # Row 1 Col 1 (square): Col-0, Ler & Cvi-0 PR curves
     ax = fig.add_subplot(gs[0, 0])
     rg = np.linspace(0.01, 1.0, 400)
     for f1 in (0.2, 0.4, 0.6, 0.8, 0.9):
@@ -416,7 +392,6 @@ def cmd_plot(root: Path, out: Path) -> None:
     ax.xaxis.label.set_size(8.2); ax.yaxis.label.set_size(8.2); style(ax)
     ax.legend(handles=pr_handles, loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=len(pr_handles), **{**LEG, "columnspacing": 0.7})
 
-    # Row 1 Col 2-3: Pangenome 5'SS/3'SS Gain + Loss (4 categories vs Col-0, Figure 3 palette)
     ax = fig.add_subplot(gs[0, 1:3])
     rows = list(csv.DictReader(open(pd / "pangenome_ecotype_gain_loss.tsv"), delimiter="\t"))
     x = np.arange(len(rows))
@@ -440,7 +415,6 @@ def cmd_plot(root: Path, out: Path) -> None:
     ax.legend(handles=[Patch(facecolor=c, edgecolor=EDGE, lw=0.5, label=lbl) for _, c, lbl in series],
               loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=4, **LEG)
 
-    # Row 2 Col 1: Gain vs Loss proportion across 3 variant mechanisms (Sub, InDel, cis)
     ax = fig.add_subplot(gs[1, 0])
     mrows = {r["event"]: r for r in csv.DictReader(open(pd / "pangenome_mechanisms.tsv"), delimiter="\t")}
     mkeys = [("sub", "Sub"), ("indel", "InDel"), ("cis", "cis")]
@@ -462,7 +436,6 @@ def cmd_plot(root: Path, out: Path) -> None:
         Patch(facecolor=NAVY, edgecolor=EDGE, lw=0.5, label="Loss"),
     ], loc="upper center", bbox_to_anchor=(0.5, 1.18), ncol=2, **LEG)
 
-    # Row 3 Col 1: Site Frequency Spectrum (shared ecotypes 1..69, full range up to 70)
     ax = fig.add_subplot(gs[2, 0])
     sfs_rows = list(csv.DictReader(open(pd / "pangenome_sfs.tsv"), delimiter="\t"))
     ks = np.array([int(r["k"]) for r in sfs_rows])
@@ -481,8 +454,6 @@ def cmd_plot(root: Path, out: Path) -> None:
         Patch(facecolor=NAVY, edgecolor=EDGE, lw=0.5, label="Loss"),
     ], loc="upper center", bbox_to_anchor=(0.5, 1.16), ncol=2, **LEG)
 
-    # Row 2-3 Col 2-3: FDM1 (AT1G15910, + strand) Col-CC, Ler, Cvi-0 annotation + 3 RNA (black) + 3 Surf
-    # Plot in Col-CC OZ408683.1 (+) frame (5469518..5473322; novel 228 bp 3' UTR intron = 5472921..5473148)
     s_ler, s_cvi = 5472921 - 5496151, 5472921 - 5513264
     col_ex = load_exons(pd / "loci/colcc_fdm1.gff3")
     alt_ex = [p for s, e in col_ex for p in (((s, 5472921), (5473149, e)) if s < 5472921 < 5473148 < e else ((s, e),))]
@@ -546,7 +517,6 @@ def cmd_plot(root: Path, out: Path) -> None:
     fig.savefig(out.with_suffix(".png"), dpi=300, bbox_inches="tight")
     plt.close(fig)
 
-
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "gtf": cmd_gtf(Path(sys.argv[2]), Path(sys.argv[3]))
@@ -557,9 +527,6 @@ if __name__ == "__main__":
 PYEOF
 chmod +x "$ROOT/scripts/fig4.py"
 
-# ---------------------------------------------------------------------------
-# 2. PBS helper
-# ---------------------------------------------------------------------------
 write_pbs() {
   local fname="$1" jname="$2" cpus="$3" mem="$4" wall="$5"
   {
@@ -586,11 +553,7 @@ HDR
   chmod +x "$ROOT/pbs/$fname"
 }
 
-# ---------------------------------------------------------------------------
-# Stage 1: Prep Col-CC reference, Ler/Cvi-0 genomes, Figure 3 Surf model, and RNA-seq
-# ---------------------------------------------------------------------------
 write_pbs f4_01_prep.pbs f4_01_prep 32 48gb 12:00:00 <<'EOF'
-# Stage Col-CC reference (same reference genome as Figure 3) & Cvi-0
 [ -e "$ROOT/data/ref/arabidopsis.col-cc.fasta.gz" ] || ln -s "$BENCH_DIR/data/arabidopsis.col-cc.fasta.gz" "$ROOT/data/ref/arabidopsis.col-cc.fasta.gz"
 [ -e "$ROOT/data/ref/arabidopsis.col-cc.gff3.gz" ] || ln -s "$BENCH_DIR/data/arabidopsis.col-cc.gff3.gz" "$ROOT/data/ref/arabidopsis.col-cc.gff3.gz"
 [ -s "$ROOT/data/ref/Col-CC.fasta" ] || zcat "$ROOT/data/ref/arabidopsis.col-cc.fasta.gz" > "$ROOT/data/ref/Col-CC.fasta"
@@ -598,7 +561,6 @@ write_pbs f4_01_prep.pbs f4_01_prep 32 48gb 12:00:00 <<'EOF'
 [ -e "$ROOT/data/cvi/Cvi-0.fasta" ] || ln -s "$PG_FA_DIR/Cvi-0.fasta" "$ROOT/data/cvi/Cvi-0.fasta"
 [ -e "$ROOT/data/cvi/Cvi-0.liftoff.gff3" ] || ln -s "$PG_GFF_DIR/Cvi-0.corr.Athaliana_447_Araport11.liftoff.gff3_polished" "$ROOT/data/cvi/Cvi-0.liftoff.gff3"
 
-# Download Ler-0 T2T assembly & run Liftoff if missing
 if [ ! -s "$ROOT/data/ler/Ler.fasta" ]; then
   curl -fL --retry 5 "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/900/660/825/GCA_900660825.1_Ler_0_v1/GCA_900660825.1_Ler_0_v1_genomic.fna.gz" \
     | gunzip -c > "$ROOT/data/ler/Ler.fasta"
@@ -608,7 +570,6 @@ if [ ! -s "$ROOT/data/ler/Ler.liftoff.gff3_polished" ]; then
     -o "$ROOT/data/ler/Ler.liftoff.gff3" "$ROOT/data/ler/Ler.fasta" "$ROOT/data/ref/Col-CC.fasta"
 fi
 
-# Use exact Figure 3 Col-CC trained Surf model (or train on Col-CC if missing)
 if [ ! -s "$MODEL" ]; then
   if [ -s "$BENCH_DIR/results/arabidopsis/surf_all.model" ]; then
     cp -f "$BENCH_DIR/results/arabidopsis/surf_all.model" "$MODEL"
@@ -617,7 +578,6 @@ if [ ! -s "$MODEL" ]; then
   fi
 fi
 
-# LeafCutter2 GTFs & RNA-seq FASTQs (skipped if LeafCutter2 outputs already exist)
 dl_srr() {
   local run="$1" outdir="$2"
   [ -s "$outdir/${run}_1.fastq.gz" ] && [ -s "$outdir/${run}_2.fastq.gz" ] && return 0
@@ -643,9 +603,6 @@ fi
 echo "DONE f4_01_prep"
 EOF
 
-# ---------------------------------------------------------------------------
-# Stage 2: Col-0, Ler & Cvi-0 HISAT2 alignment + LeafCutter2 junction clustering
-# ---------------------------------------------------------------------------
 for pair in "col0:Col-0:$ROOT/data/ref/Col-CC.fasta:$ROOT/data/ref/Col-CC.lc2.gtf:SRR9113088" \
             "ler:Ler:$ROOT/data/ler/Ler.fasta:$ROOT/data/ler/Ler.lc2.gtf:SRR9113091 SRR9113092 SRR9113093" \
             "cvi:Cvi-0:$ROOT/data/cvi/Cvi-0.fasta:$ROOT/data/cvi/Cvi-0.lc2.gtf:ERR754055 ERR754056 ERR754070 ERR754076"; do
@@ -671,9 +628,6 @@ echo "DONE f4_02_${tag}"
 EOF
 done
 
-# ---------------------------------------------------------------------------
-# Stage 3: 69-ecotype (68 pangenome + Ler) Surf predictions & Gain/Loss + Mechanism calling vs Col-CC
-# ---------------------------------------------------------------------------
 write_pbs f4_03_pangenome.pbs f4_03_pangenome 128 128gb 12:00:00 <<'EOF'
 [ -s "$ROOT/surf_pred/pangenome/Col-CC.surf.bed" ] || "$SURF" "$ROOT/data/ref/Col-CC.fasta" --model "$MODEL" --threshold 0.5 -o "$ROOT/surf_pred/pangenome/Col-CC.surf.bed"
 SJOBS="$TMPDIR/surf_jobs.txt"; JOBS="$TMPDIR/pg_jobs.txt"; : > "$SJOBS"; : > "$JOBS"
@@ -703,11 +657,7 @@ rm -f "$SJOBS" "$JOBS"
 echo "DONE f4_03_pangenome"
 EOF
 
-# ---------------------------------------------------------------------------
-# Stage 4: PR curves, pangenome mechanisms & SFS, FDM1 tracks, and plot
-# ---------------------------------------------------------------------------
 write_pbs f4_04_figure4.pbs f4_04_figure4 64 64gb 06:00:00 <<'EOF'
-# 1. Col-0, Ler & Cvi-0 PR curves
 for eco in Col-CC Ler Cvi-0; do
   case "$eco" in
     Col-CC) fa="$ROOT/data/ref/Col-CC.fasta" ;;
@@ -718,10 +668,8 @@ for eco in Col-CC Ler Cvi-0; do
 done
 [ -s "$ROOT/plots_data/pr_curves.json" ] || "$PY" "$ROOT/scripts/fig4.py" pr "$ROOT"
 
-# 2. Pangenome 69-ecotype Gain/Loss, Mechanisms (Direct/Cis/Indel/TE), & SFS (1..69)
 "$PY" "$ROOT/scripts/fig4.py" pg_stats "$ROOT"
 
-# 3. FDM1 (AT1G15910) Col-0, Ler, Cvi-0 Surf + RNA-seq tracks
 extract_locus() {
   local gid="$1" fa="$2" gff="$3" out_gff="$4" out_bed="$5"
   grep "$gid" "$gff" > "$out_gff"
@@ -763,18 +711,14 @@ open(sys.argv[2],"w").write("chrom SRR9113088\n"+"".join(f"OZ408683.1:{s}:{e}:cl
   rm -rf "$W"
 fi
 
-# 4. Render Figure 4
-uv run --with matplotlib --with numpy python3 "$ROOT/scripts/fig4.py" plot "$ROOT" "$ROOT/plots_data/figure4.svg"
+uv run --with matplotlib --with numpy python3 "$ROOT/scripts/fig4.py" plot "$ROOT" "$ROOT/plots_data/figure5.svg"
 echo "DONE f4_04_figure4"
 EOF
 
-# ---------------------------------------------------------------------------
-# 3. Submit PBS DAG: 01_prep -> (02_col0, 02_ler, 02_cvi, 03_pangenome) -> 04_figure4
-# ---------------------------------------------------------------------------
 j1=$(qsub "$ROOT/pbs/f4_01_prep.pbs")
 j2c0=$(qsub -W "depend=afterok:${j1}" "$ROOT/pbs/f4_02_col0.pbs")
 j2a=$(qsub -W "depend=afterok:${j1}" "$ROOT/pbs/f4_02_ler.pbs")
 j2b=$(qsub -W "depend=afterok:${j1}" "$ROOT/pbs/f4_02_cvi.pbs")
 j3=$(qsub -W "depend=afterok:${j1}" "$ROOT/pbs/f4_03_pangenome.pbs")
 j4=$(qsub -W "depend=afterok:${j2c0}:${j2a}:${j2b}:${j3}" "$ROOT/pbs/f4_04_figure4.pbs")
-echo "Submitted Figure 4 end-to-end DAG: prep=$j1 col0=$j2c0 ler=$j2a cvi=$j2b pg=$j3 fig4=$j4"
+echo "Submitted Figure 5 end-to-end DAG: prep=$j1 col0=$j2c0 ler=$j2a cvi=$j2b pg=$j3 fig4=$j4"
