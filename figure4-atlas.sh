@@ -697,72 +697,111 @@ def cmd_plot(root: Path, out_svg: Path) -> None:
             ax.spines[sp].set_linewidth(LW)
 
     stats_by_code: dict[str, dict] = {}
-    for row in SPECIES_PHYLO:
-        code = row[1]
-        sp_json = root / "results" / code / f"{code}.stats.json"
-        if not sp_json.exists():
-            raise FileNotFoundError(f"Missing species stats: {sp_json}")
-        stats_by_code[code] = json.loads(sp_json.read_text(encoding="utf-8"))
+    site_totals: dict[str, tuple[int, int, int, int, int]] = {}
+    csv_in = root if root.is_file() else (root / "figure4-atlas_results.csv")
+    if csv_in.exists() and not (root / "results").is_dir():
+        with open(csv_in, encoding="utf-8") as cf:
+            for r in csv.DictReader(cf):
+                code = r["code"]
+                n_rep = int(r["rep_donors"]) + int(r["rep_acceptors"])
+                tp_rep = int(r["tp05_rep"])
+                n_all = int(r["all_wg_sites"])
+                tp_all = int(r["tp05_all"])
+                n_pred = int(r["pred_wg_donors"]) + int(r["pred_wg_acceptors"])
+                site_totals[code] = (n_rep, tp_rep, n_all, tp_all, n_pred)
+                stats_by_code[code] = {
+                    "phylo_idx": int(r["phylo_idx"]),
+                    "code": code,
+                    "sci_name": r["sci_name"],
+                    "short_label": r["short_label"],
+                    "kingdom": r["kingdom"],
+                    "clade": r["clade"],
+                    "accession": r["accession"],
+                    "genome_bp": int(r["genome_bp"]),
+                    "n_rep_genes": int(r["n_rep_genes"]),
+                    "rep_donors": int(r["rep_donors"]),
+                    "rep_acceptors": int(r["rep_acceptors"]),
+                    "pred_wg_donors": int(r["pred_wg_donors"]),
+                    "pred_wg_acceptors": int(r["pred_wg_acceptors"]),
+                    "train_wall_sec": float(r["train_wall_sec"]),
+                    "pred_wall_sec": float(r["pred_wall_sec"]),
+                    "panel_b": {
+                        "donor": {"shared": int(r["d_shared"]), "rep_only": int(r["d_rep_only"]), "surf_only": int(r["d_surf_only"])},
+                        "acceptor": {"shared": int(r["a_shared"]), "rep_only": int(r["a_rep_only"]), "surf_only": int(r["a_surf_only"])},
+                    },
+                    "panel_d_6way": {
+                        "donor": {"intron_gain": int(r["d_intron_gain"]), "exon_gain": int(r["d_exon_gain"]), "loss": int(r["d_loss"])},
+                        "acceptor": {"intron_gain": int(r["a_intron_gain"]), "exon_gain": int(r["a_exon_gain"]), "loss": int(r["a_loss"])},
+                    },
+                }
+        ordered_stats = [stats_by_code[r[1]] for r in SPECIES_PHYLO]
+    else:
+        for row in SPECIES_PHYLO:
+            code = row[1]
+            sp_json = root / "results" / code / f"{code}.stats.json"
+            if not sp_json.exists():
+                raise FileNotFoundError(f"Missing species stats: {sp_json}")
+            stats_by_code[code] = json.loads(sp_json.read_text(encoding="utf-8"))
 
-    ordered_stats = [stats_by_code[r[1]] for r in SPECIES_PHYLO]
+        ordered_stats = [stats_by_code[r[1]] for r in SPECIES_PHYLO]
 
-    def resolve_site_totals(st: dict) -> tuple[int, int, int, int, int]:
-        code = st["code"]
-        n_rep = int(st["rep_donors"] + st["rep_acceptors"])
-        tp_rep = int(st["panel_b"]["donor"]["shared"] + st["panel_b"]["acceptor"]["shared"])
-        n_pred = int(st["pred_wg_donors"] + st["pred_wg_acceptors"])
-        if "all_wg_sites" in st and "tp05_all" in st:
-            return n_rep, tp_rep, int(st["all_wg_sites"]), int(st["tp05_all"]), n_pred
-        ha = st.get("heldout_alt") or {}
-        if "donors" in ha and "hit05_donors" in ha:
-            n_all = n_rep + int(ha["donors"] + ha["acceptors"])
-            tp_all = tp_rep + int(ha["hit05_donors"] + ha["hit05_acceptors"])
-            return n_rep, tp_rep, n_all, tp_all, n_pred
-        alt_p = root / "results" / code / f"{code}.heldout_alt_sites.tsv.gz"
-        n_alt = 0
-        if alt_p.exists():
-            with open_text(alt_p) as af:
-                n_alt = sum(1 for ln in af if ln.strip())
-        op = st.get("wg_op05") or ((ha.get("wg_all_pr") or {}).get("op05")) or [0.0, 0.0]
-        tp_all = int(round(float(op[1]) * n_pred))
-        return n_rep, tp_rep, n_rep + n_alt, tp_all, n_pred
+        def resolve_site_totals(st: dict) -> tuple[int, int, int, int, int]:
+            code = st["code"]
+            n_rep = int(st["rep_donors"] + st["rep_acceptors"])
+            tp_rep = int(st["panel_b"]["donor"]["shared"] + st["panel_b"]["acceptor"]["shared"])
+            n_pred = int(st["pred_wg_donors"] + st["pred_wg_acceptors"])
+            if "all_wg_sites" in st and "tp05_all" in st:
+                return n_rep, tp_rep, int(st["all_wg_sites"]), int(st["tp05_all"]), n_pred
+            ha = st.get("heldout_alt") or {}
+            if "donors" in ha and "hit05_donors" in ha:
+                n_all = n_rep + int(ha["donors"] + ha["acceptors"])
+                tp_all = tp_rep + int(ha["hit05_donors"] + ha["hit05_acceptors"])
+                return n_rep, tp_rep, n_all, tp_all, n_pred
+            alt_p = root / "results" / code / f"{code}.heldout_alt_sites.tsv.gz"
+            n_alt = 0
+            if alt_p.exists():
+                with open_text(alt_p) as af:
+                    n_alt = sum(1 for ln in af if ln.strip())
+            op = st.get("wg_op05") or ((ha.get("wg_all_pr") or {}).get("op05")) or [0.0, 0.0]
+            tp_all = int(round(float(op[1]) * n_pred))
+            return n_rep, tp_rep, n_rep + n_alt, tp_all, n_pred
 
-    site_totals = {st["code"]: resolve_site_totals(st) for st in ordered_stats}
+        site_totals = {st["code"]: resolve_site_totals(st) for st in ordered_stats}
 
-    pd_dir = root / "plots_data"
-    pd_dir.mkdir(parents=True, exist_ok=True)
-    summary_tsv = pd_dir / "atlas_40sp_summary.tsv"
-    with open(summary_tsv, "wt", encoding="utf-8", newline="\n") as sf:
-        cols = [
-            "phylo_idx", "code", "sci_name", "kingdom", "clade", "accession",
-            "genome_bp", "n_rep_genes", "rep_donors", "rep_acceptors",
-            "all_wg_sites", "tp05_rep", "tp05_all",
-            "pred_wg_donors", "pred_wg_acceptors",
-            "train_wall_sec", "pred_wall_sec",
-            "d_shared", "d_rep_only", "d_surf_only",
-            "a_shared", "a_rep_only", "a_surf_only",
-            "d_intron_gain", "d_exon_gain", "d_loss",
-            "a_intron_gain", "a_exon_gain", "a_loss",
-            "wg_rep_rec05", "wg_rep_prec05", "wg_all_rec05", "wg_all_prec05",
-        ]
-        w = csv.writer(sf, delimiter="\t")
-        w.writerow(cols)
-        for st in ordered_stats:
-            pb, p6 = st["panel_b"], st["panel_d_6way"]
-            n_rep, tp_rep, n_all, tp_all, n_pred = site_totals[st["code"]]
-            w.writerow([
-                st["phylo_idx"], st["code"], st["sci_name"], st["kingdom"], st["clade"], st["accession"],
-                st["genome_bp"], st["n_rep_genes"], st["rep_donors"], st["rep_acceptors"],
-                n_all, tp_rep, tp_all,
-                st["pred_wg_donors"], st["pred_wg_acceptors"],
-                st["train_wall_sec"], st["pred_wall_sec"],
-                pb["donor"]["shared"], pb["donor"]["rep_only"], pb["donor"]["surf_only"],
-                pb["acceptor"]["shared"], pb["acceptor"]["rep_only"], pb["acceptor"]["surf_only"],
-                p6["donor"]["intron_gain"], p6["donor"]["exon_gain"], p6["donor"]["loss"],
-                p6["acceptor"]["intron_gain"], p6["acceptor"]["exon_gain"], p6["acceptor"]["loss"],
-                round(tp_rep / max(1, n_rep), 5), round(tp_rep / max(1, n_pred), 5),
-                round(tp_all / max(1, n_all), 5), round(tp_all / max(1, n_pred), 5),
-            ])
+        pd_dir = root / "plots_data"
+        pd_dir.mkdir(parents=True, exist_ok=True)
+        summary_csv = pd_dir / "figure4-atlas_results.csv"
+        with open(summary_csv, "wt", encoding="utf-8", newline="\n") as sf:
+            cols = [
+                "phylo_idx", "code", "sci_name", "short_label", "kingdom", "clade", "accession",
+                "genome_bp", "n_rep_genes", "rep_donors", "rep_acceptors",
+                "all_wg_sites", "tp05_rep", "tp05_all",
+                "pred_wg_donors", "pred_wg_acceptors",
+                "train_wall_sec", "pred_wall_sec",
+                "d_shared", "d_rep_only", "d_surf_only",
+                "a_shared", "a_rep_only", "a_surf_only",
+                "d_intron_gain", "d_exon_gain", "d_loss",
+                "a_intron_gain", "a_exon_gain", "a_loss",
+                "wg_rep_rec05", "wg_rep_prec05", "wg_all_rec05", "wg_all_prec05",
+            ]
+            w = csv.writer(sf)
+            w.writerow(cols)
+            for st in ordered_stats:
+                pb, p6 = st["panel_b"], st["panel_d_6way"]
+                n_rep, tp_rep, n_all, tp_all, n_pred = site_totals[st["code"]]
+                w.writerow([
+                    st["phylo_idx"], st["code"], st["sci_name"], st["short_label"], st["kingdom"], st["clade"], st["accession"],
+                    st["genome_bp"], st["n_rep_genes"], st["rep_donors"], st["rep_acceptors"],
+                    n_all, tp_rep, tp_all,
+                    st["pred_wg_donors"], st["pred_wg_acceptors"],
+                    st["train_wall_sec"], st["pred_wall_sec"],
+                    pb["donor"]["shared"], pb["donor"]["rep_only"], pb["donor"]["surf_only"],
+                    pb["acceptor"]["shared"], pb["acceptor"]["rep_only"], pb["acceptor"]["surf_only"],
+                    p6["donor"]["intron_gain"], p6["donor"]["exon_gain"], p6["donor"]["loss"],
+                    p6["acceptor"]["intron_gain"], p6["acceptor"]["exon_gain"], p6["acceptor"]["loss"],
+                    round(tp_rep / max(1, n_rep), 5), round(tp_rep / max(1, n_pred), 5),
+                    round(tp_all / max(1, n_all), 5), round(tp_all / max(1, n_pred), 5),
+                ])
 
     fig = plt.figure(figsize=(8.3, 8.2))
     gs = GridSpec(

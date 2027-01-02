@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="${ROOT:-/data1/HS/261230-figure4-splicing}"
+ROOT="${ROOT:-/data1/HS/261230-figure5-splicing}"
 PG_FA_DIR="${PG_FA_DIR:-/data2/250325-atog-pangenome/At-pangenome/fasta}"
 PG_GFF_DIR="${PG_GFF_DIR:-/data1/250303-arabidopsis-pangenome/upload_gene_gff}"
 BENCH_DIR="${BENCH_DIR:-/data1/HS/261227-surf-figure3-bench}"
@@ -368,6 +368,83 @@ def cmd_plot(root: Path, out: Path) -> None:
         return [(c[3], int(c[1]) + shift, float(c[4])) for ln in open(p) if ln[0] != "#"
                 for c in [ln.rstrip().split("\t")] if len(c) >= 6]
 
+    csv_in = root if root.is_file() else (root / "figure5-splicing_results.csv")
+    if csv_in.exists() and not (pd / "pr_curves.json").exists():
+        pr_curves_d: dict[str, dict] = {}
+        rows = []
+        mrows = {}
+        sfs_rows = []
+        col_ex = []
+        rna_map: dict[str, list] = {"Col-0": [], "Ler": [], "Cvi-0": []}
+        surf_map: dict[str, list] = {"Col-CC": [], "Ler": [], "Cvi-0": []}
+        with open(csv_in, encoding="utf-8") as cf:
+            for r in csv.DictReader(cf):
+                pn, gp, it = r["panel"], r["group"], r["item"]
+                if pn == "pr_op05":
+                    pr_curves_d.setdefault(gp, {"recall": [], "precision": [], "op05": [float(r["v1"]), float(r["v2"])]})
+                elif pn == "pr_curve":
+                    d0 = pr_curves_d.setdefault(gp, {"recall": [], "precision": [], "op05": [0.0, 0.0]})
+                    d0["recall"].append(float(r["v1"]))
+                    d0["precision"].append(float(r["v2"]))
+                elif pn == "ecotype_gain_loss":
+                    rows.append({"accession": gp, "d_gain": r["v1"], "a_gain": r["v2"], "d_loss": r["v3"], "a_loss": r["v4"]})
+                elif pn == "mechanism":
+                    mrows[gp] = {"sub": r["v1"], "indel": r["v2"], "cis": r["v3"]}
+                elif pn == "sfs":
+                    sfs_rows.append({"k": r["item"], "gain": r["v1"], "loss": r["v2"]})
+                elif pn == "fdm1_exon":
+                    col_ex.append((int(r["v1"]), int(r["v2"])))
+                elif pn == "fdm1_rnaseq":
+                    rna_map[gp].append((int(r["v1"]), int(r["v2"]), int(r["v3"])))
+                elif pn == "fdm1_surf":
+                    surf_map[gp].append((it, int(r["v1"]), float(r["v2"])))
+        pr = {k: {"expressed_gene": v} for k, v in pr_curves_d.items()}
+        lo, hi = min(s for s, _ in col_ex) - 200, max(e for _, e in col_ex) + 200
+        rnas = [("Col-0", rna_map["Col-0"]), ("Ler", rna_map["Ler"]), ("Cvi-0", rna_map["Cvi-0"])]
+        surfs = [("Col-CC", surf_map["Col-CC"]), ("Ler", surf_map["Ler"]), ("Cvi-0", surf_map["Cvi-0"])]
+    else:
+        pr = json.loads((pd / "pr_curves.json").read_text())
+        rows = list(csv.DictReader(open(pd / "pangenome_ecotype_gain_loss.tsv"), delimiter="\t"))
+        mrows = {r["event"]: r for r in csv.DictReader(open(pd / "pangenome_mechanisms.tsv"), delimiter="\t")}
+        sfs_rows = list(csv.DictReader(open(pd / "pangenome_sfs.tsv"), delimiter="\t"))
+        s_ler, s_cvi = 5472921 - 5496151, 5472921 - 5513264
+        col_ex = load_exons(pd / "loci/colcc_fdm1.gff3")
+        lo, hi = min(s for s, _ in col_ex) - 200, max(e for _, e in col_ex) + 200
+        rnas = [
+            ("Col-0", load_juncs(pd / "loci/colcc_fdm1.lc2.tsv", 5469000, 5474000, "+")),
+            ("Ler", load_juncs(pd / "loci/ler_fdm1.lc2.tsv", 5469000, 5474000, "+", s_ler)),
+            ("Cvi-0", load_juncs(pd / "loci/cvi0_fdm1.lc2.tsv", 5469000, 5474000, "+", s_cvi)),
+        ]
+        surfs = [
+            ("Col-CC", load_surf(pd / "loci/colcc_fdm1.t01.bed")),
+            ("Ler", load_surf(pd / "loci/ler_fdm1.t01.bed", s_ler)),
+            ("Cvi-0", load_surf(pd / "loci/cvi0_fdm1.t01.bed", s_cvi)),
+        ]
+        out_csv5 = pd / "figure5-splicing_results.csv"
+        with open(out_csv5, "wt", encoding="utf-8", newline="\n") as cf5:
+            w5 = csv.writer(cf5)
+            w5.writerow(["panel", "group", "item", "v1", "v2", "v3", "v4"])
+            for eco in ("Col-0", "Ler", "Cvi-0"):
+                if eco not in pr: continue
+                d = pr[eco]["expressed_gene"]
+                w5.writerow(["pr_op05", eco, "0.5", d["op05"][0], d["op05"][1], "", ""])
+            for idx_e, r in enumerate(rows, 1):
+                w5.writerow(["ecotype_gain_loss", r["accession"], str(idx_e), r["d_gain"], r["a_gain"], r["d_loss"], r["a_loss"]])
+            for ev in ("gain", "loss"):
+                r = mrows[ev]
+                w5.writerow(["mechanism", ev, "all", r["sub"], r["indel"], r["cis"], ""])
+            for r in sfs_rows:
+                w5.writerow(["sfs", "shared_ecotypes", r["k"], r["gain"], r["loss"], r.get("total", ""), ""])
+            for idx_x, (s, e) in enumerate(col_ex, 1):
+                w5.writerow(["fdm1_exon", "Col-CC", str(idx_x), s, e, "", ""])
+            for lbl, juncs in rnas:
+                for idx_j, (s, e, rd) in enumerate(juncs, 1):
+                    w5.writerow(["fdm1_rnaseq", lbl, str(idx_j), s, e, rd, ""])
+            for lbl, preds in surfs:
+                for kd, pos, sc in preds:
+                    if lo <= pos <= hi:
+                        w5.writerow(["fdm1_surf", lbl, kd, pos, round(sc, 6), "", ""])
+
     fig = plt.figure(figsize=(11.8, 8.8))
     gs = GridSpec(3, 3, figure=fig, height_ratios=[1.05, 0.95, 1.05], width_ratios=[1.05, 1.0, 1.0], wspace=0.34, hspace=0.76)
 
@@ -378,7 +455,6 @@ def cmd_plot(root: Path, out: Path) -> None:
         p = (f1 * rg[m]) / (2 * rg[m] - f1)
         v = (p >= 0) & (p <= 1.02)
         ax.plot(rg[m][v], p[v], color="#dcdcdc", ls="--", lw=0.75, zorder=1)
-    pr = json.loads((pd / "pr_curves.json").read_text())
     pr_styles = [("Col-0", GREEN, "^"), ("Ler", ORANGE, "D"), ("Cvi-0", SKY, "o")]
     pr_handles = []
     for eco, col, mk in pr_styles:
@@ -387,13 +463,13 @@ def cmd_plot(root: Path, out: Path) -> None:
         ax.plot(d["recall"], d["precision"], color=col, lw=1.6, zorder=3)
         ax.scatter([d["op05"][0]], [d["op05"][1]], s=30, marker=mk, color=col, edgecolors=EDGE, lw=0.7, zorder=4)
         pr_handles.append(Line2D([0], [0], color=col, lw=1.6, marker=mk, mfc=col, mec=EDGE, mew=0.7, ms=5.0, label=eco))
-    ax.set(xlim=(0, 1.02), ylim=(0, 1.02), xticks=[0, 0.2, 0.4, 0.6, 0.8, 1.0], yticks=[0, 0.2, 0.4, 0.6, 0.8, 1.0],
+    ax.set(xlim=(0, 1.02), ylim=(0, 1.02), xticks=[0, 0.2, 0.4, 0.6, 0.8, 0.8 + 0.2][:6], yticks=[0, 0.2, 0.4, 0.6, 0.8, 1.0],
            xlabel="Recall", ylabel="Precision", box_aspect=1.0)
+    ax.set_xticks([0, 0.2, 0.4, 0.6, 0.8, 1.0])
     ax.xaxis.label.set_size(8.2); ax.yaxis.label.set_size(8.2); style(ax)
     ax.legend(handles=pr_handles, loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=len(pr_handles), **{**LEG, "columnspacing": 0.7})
 
     ax = fig.add_subplot(gs[0, 1:3])
-    rows = list(csv.DictReader(open(pd / "pangenome_ecotype_gain_loss.tsv"), delimiter="\t"))
     x = np.arange(len(rows))
     PURPLE = "#7b4ea3"
     series = [
@@ -416,7 +492,6 @@ def cmd_plot(root: Path, out: Path) -> None:
               loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=4, **LEG)
 
     ax = fig.add_subplot(gs[1, 0])
-    mrows = {r["event"]: r for r in csv.DictReader(open(pd / "pangenome_mechanisms.tsv"), delimiter="\t")}
     mkeys = [("sub", "Sub"), ("indel", "InDel"), ("cis", "cis")]
     mx = np.arange(len(mkeys))
     mg_pct, ml_pct = [], []
@@ -437,7 +512,6 @@ def cmd_plot(root: Path, out: Path) -> None:
     ], loc="upper center", bbox_to_anchor=(0.5, 1.18), ncol=2, **LEG)
 
     ax = fig.add_subplot(gs[2, 0])
-    sfs_rows = list(csv.DictReader(open(pd / "pangenome_sfs.tsv"), delimiter="\t"))
     ks = np.array([int(r["k"]) for r in sfs_rows])
     sg = np.array([int(r["gain"]) for r in sfs_rows])
     sl = np.array([int(r["loss"]) for r in sfs_rows])
@@ -454,10 +528,7 @@ def cmd_plot(root: Path, out: Path) -> None:
         Patch(facecolor=NAVY, edgecolor=EDGE, lw=0.5, label="Loss"),
     ], loc="upper center", bbox_to_anchor=(0.5, 1.16), ncol=2, **LEG)
 
-    s_ler, s_cvi = 5472921 - 5496151, 5472921 - 5513264
-    col_ex = load_exons(pd / "loci/colcc_fdm1.gff3")
     alt_ex = [p for s, e in col_ex for p in (((s, 5472921), (5473149, e)) if s < 5472921 < 5473148 < e else ((s, e),))]
-    lo, hi = min(s for s, _ in col_ex) - 200, max(e for _, e in col_ex) + 200
     inner = gs[1:3, 1:3].subgridspec(7, 1, height_ratios=[0.68, 0.56, 0.56, 0.56, 0.68, 0.68, 0.68], hspace=0.14)
     axes = [fig.add_subplot(inner[0, 0])] + [None] * 6
     for i in range(1, 7): axes[i] = fig.add_subplot(inner[i, 0], sharex=axes[0])
@@ -479,11 +550,6 @@ def cmd_plot(root: Path, out: Path) -> None:
         Line2D([0], [0], marker="o", color="none", mfc=GREEN, mec=EDGE, mew=0.6, ms=5.5, label="3'SS"),
     ], loc="upper center", bbox_to_anchor=(0.5, 1.42), ncol=2, **LEG)
 
-    rnas = [
-        ("Col-0", load_juncs(pd / "loci/colcc_fdm1.lc2.tsv", 5469000, 5474000, "+")),
-        ("Ler", load_juncs(pd / "loci/ler_fdm1.lc2.tsv", 5469000, 5474000, "+", s_ler)),
-        ("Cvi-0", load_juncs(pd / "loci/cvi0_fdm1.lc2.tsv", 5469000, 5474000, "+", s_cvi)),
-    ]
     for ax_r, (lbl, juncs) in zip(axes[1:4], rnas):
         mr = max((r for _, _, r in juncs), default=1)
         for s, e, r in juncs:
@@ -495,11 +561,6 @@ def cmd_plot(root: Path, out: Path) -> None:
         for sp in ("top", "right", "left"): ax_r.spines[sp].set_visible(False)
         ax_r.spines["bottom"].set(color=EDGE, linewidth=0.75)
 
-    surfs = [
-        ("Col-CC", load_surf(pd / "loci/colcc_fdm1.t01.bed")),
-        ("Ler", load_surf(pd / "loci/ler_fdm1.t01.bed", s_ler)),
-        ("Cvi-0", load_surf(pd / "loci/cvi0_fdm1.t01.bed", s_cvi)),
-    ]
     for idx, (ax_s, (lbl, preds)) in enumerate(zip(axes[4:7], surfs)):
         for kd, pos, sc in preds:
             if lo <= pos <= hi:

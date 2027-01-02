@@ -9,7 +9,7 @@ import numpy as np
 from _plot import save_fig, style_axis
 from matplotlib.lines import Line2D
 
-DEFAULT_BENCHMARK_CSV = Path("splice_benchmark_results.csv")
+DEFAULT_BENCHMARK_CSV = Path("figure3-splice_benchmark_results.csv")
 SURF_COLOR = "#de600f"
 
 MODEL_STYLES: dict[str, tuple[str, str]] = {
